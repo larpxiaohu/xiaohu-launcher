@@ -1167,7 +1167,7 @@ public static class XiaohuCloudTest {
     Test-That (@($c2 -like 'Native:    making the shaders crashed, log of *').Count -eq 1 -and @($c2 -like '*crash 1 of making render.pack: *some.dll+0x12').Count -ge 1 -and @($c2 -like '*Model 183*').Count -ge 1) 'the log of a crash while the shaders were made is in the report'
     # What can be the cause: by the processor, only where crashes were the end, and never as a fact.
     $rpl = 'Intel64 Family 6 Model 183 Stepping 1'
-    $cpuOld = @{ Name = 'Intel(R) Core(TM) i7-14700K'; Identifier = $rpl; Microcode = [int64]0x129 }; $cpuNew = @{ Name = $cpuOld.Name; Identifier = $rpl; Microcode = [int64]0x12B }
+    $cpuOld = @{ Name = 'Intel(R) Core(TM) i7-14700K'; Identifier = $rpl; Microcode = [int64]0x12B }; $cpuNew = @{ Name = $cpuOld.Name; Identifier = $rpl; Microcode = [int64]0x12F }
     $cpuBlind = @{ Name = '13th Gen Intel(R) Core(TM) i9-13900KF'; Identifier = $rpl; Microcode = [int64]0 }
     $cpuOther = @{ Name = 'AMD Ryzen 7 5800X 8-Core Processor'; Identifier = 'AMD64 Family 25 Model 33 Stepping 2'; Microcode = [int64]0x0A20120E }
     $cpuLaptop = @{ Name = 'Intel(R) Core(TM) i9-14900HX'; Identifier = $rpl; Microcode = [int64]0x11D }
@@ -1181,9 +1181,9 @@ public static class XiaohuCloudTest {
     $packWas = [IO.File]::Exists($packAt)
     if (-not $packWas) { Put $packAt 'XNATIVE2' }
     $packTime = [IO.File]::GetLastWriteTime($packAt)
-    $has = { @(Get-NativeReportLines @{} $repo -Cpu $cpuNew | Where-Object { $_ -match "microcode 0x12B$|Intel's support" }).Count }
+    $has = { @(Get-NativeReportLines @{} $repo -Cpu $cpuNew -ReadCrashes { @() } | Where-Object { $_ -match "microcode 0x12F$|Intel's support" }).Count }
     [IO.File]::SetLastWriteTime($packAt, (Get-Date).AddDays(-1)); $a3 = @(& $has)
-    $a4 = @(Get-NativeReportLines @{} $repo -Cpu $cpuNew | Where-Object { $_.Length -gt 215 }).Count
+    $a4 = @(Get-NativeReportLines @{} $repo -Cpu $cpuNew -ReadCrashes { @() } | Where-Object { $_.Length -gt 215 }).Count
     [IO.File]::SetLastWriteTime($packAt, (Get-Date).AddMinutes(1)); $a3 += & $has
     [IO.File]::SetLastWriteTime($packAt, (Get-Date).AddDays(-1)); [IO.File]::AppendAllText($mkLog, "then render.pack was made`n"); $a3 += & $has
     if ($packWas) { [IO.File]::SetLastWriteTime($packAt, $packTime) } else { [IO.File]::Delete($packAt) }
@@ -1195,6 +1195,14 @@ public static class XiaohuCloudTest {
         })
     Test-That ($seen.Count -eq 0) "every language has the advice whole ($($seen -join ' '))"
     [IO.File]::Delete($mkLog)
+    # Scattered in-play crashes (distinct offsets or illegal instruction) on 13th/14th-gen desktop Intel emit processor+advice in REPORT; same-offset or single 0xc0000005 stay quiet.
+    $evAt2 = [datetime]'2027-01-02 10:00'
+    $mkEv = { param($mod, $code, $off) @{ At = $evAt2; Xml = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><EventData><Data Name='AppName'>nxiaohu.exe</Data><Data Name='ModuleName'>$mod</Data><Data Name='ExceptionCode'>$code</Data><Data Name='FaultingOffset'>$off</Data></EventData></Event>" } }
+    $sc1 = @(Get-NativeReportLines @{ XIAOHU_ENGINE = 'native' } $repo 45 $evAt2 $cpuNew { param($s) & $mkEv 'nxiaohu.exe' 'c0000005' '1111'; & $mkEv 'ntdll.dll' 'c0000005' '2222' } | Where-Object { $_ -match "microcode 0x12F$|Intel's support" }).Count
+    $scSame = @(Get-NativeReportLines @{ XIAOHU_ENGINE = 'native' } $repo 45 $evAt2 $cpuNew { param($s) & $mkEv 'nvwgf2umx.dll' 'c0000005' '460b97'; & $mkEv 'nvwgf2umx.dll' 'c0000005' '460b97' } | Where-Object { $_ -match "microcode 0x12F$|Intel's support" }).Count
+    $scOne = @(Get-NativeReportLines @{ XIAOHU_ENGINE = 'native' } $repo 45 $evAt2 $cpuNew { param($s) & $mkEv 'nvwgf2umx.dll' 'c0000005' '460b97' } | Where-Object { $_ -match "microcode 0x12F$|Intel's support" }).Count
+    $scIll = @(Get-NativeReportLines @{ XIAOHU_ENGINE = 'native' } $repo 45 $evAt2 $cpuOld { param($s) & $mkEv 'nxiaohu.exe' 'c000001d' '5af751' } | Where-Object { $_ -match 'microcode 0x12B$|0x12F' }).Count
+    Test-That ("$sc1,$scSame,$scOne,$scIll" -ceq '2,0,0,2') "scattered in-play crashes on 13th/14th-gen desktop Intel trigger REPORT advice, single/same-offset stay quiet ($sc1,$scSame,$scOne,$scIll)"
     # seeded-from.txt: header above > 4 KB of checksums is still read; missing date/count leaves the line out.
     $seedFile = Join-Path $place.Title 'seeded-from.txt'
     $bigSums = (1..120 | ForEach-Object { ('0' * 64) + "  saves\0009000000000001\slot_$_\v1\blob" }) -join "`r`n"
@@ -1402,7 +1410,7 @@ public static class XiaohuCloudTest {
         $sixtyRow[0].default -eq 'off' -and (@($sixty.managed_keys) -join ' ') -ceq 'A XIAOHU_FPS60 XIAOHU_EXTRA_FPS') '60 fps is one row beside the console, off by itself'
     Test-That ((@($sixtyRow[0].values | ForEach-Object { "$($_.id):$($_.writes[0].key)=$($_.writes[0].value)" }) -join ' ') -ceq 'off:XIAOHU_FPS60=0 on:XIAOHU_FPS60=1') '60 fps writes its own line and no other'
     $extraRow = @($sixty.settings | Where-Object { $_.id -eq 'extra_fps' })
-    Test-That ($extraRow.Count -eq 1 -and $extraRow[0].section -eq 'visual' -and $extraRow[0].default -eq 'fastest' -and (@($extraRow[0].values | ForEach-Object { "$($_.id):$($_.writes[0].key)=$($_.writes[0].value)" }) -join ' ') -ceq 'off:XIAOHU_EXTRA_FPS=0 faster:XIAOHU_EXTRA_FPS=1 fastest:XIAOHU_EXTRA_FPS=2') 'Extra fps is one row behind it, Fastest by itself, and writes its own line'
+    Test-That ($extraRow.Count -eq 1 -and $extraRow[0].section -eq 'visual' -and $extraRow[0].default -eq 'faster' -and (@($extraRow[0].values | ForEach-Object { "$($_.id):$($_.writes[0].key)=$($_.writes[0].value)" }) -join ' ') -ceq 'off:XIAOHU_EXTRA_FPS=0 faster:XIAOHU_EXTRA_FPS=1 fastest:XIAOHU_EXTRA_FPS=2') 'Extra fps is one row behind it, Faster by itself, and writes its own line'
     $sixtyCards = @('NVIDIA GeForce RTX 4070', 'NVIDIA GeForce RTX 4060 Laptop GPU', 'NVIDIA GeForce RTX 4070 Ti SUPER', 'NVIDIA GeForce RTX 5080', 'NVIDIA GeForce RTX 3080', 'NVIDIA GeForce RTX 2060',
         'Quadro RTX 4000', 'Quadro RTX 5000', 'AMD Radeon RX 7800 XT', 'AMD Radeon RX 9070 XT', 'AMD Radeon(TM) RX 6800S', 'NVIDIA GeForce GTX 1660 Ti', 'Intel(R) Arc(TM) B580 Graphics',
         'AMD Radeon RX 5700 XT', 'AMD Radeon RX 580', 'AMD Radeon(TM) Graphics', 'AMD Radeon 780M Graphics', 'AMD Radeon PRO W7900', 'AMD Radeon RX', '' | ForEach-Object { [int](Test-NativeSixtyCard $_) }) -join ''

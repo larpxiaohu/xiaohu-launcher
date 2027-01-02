@@ -1474,6 +1474,65 @@ fn a_picture_nobody_writes_lies_beside_a_full_card_until_it_is_written() {
     d.quiet();
 }
 
+/// Runtime widening under `XIAOHU_NATIVE_PC_NARROW_CASTS=1` copies live texels on the GPU, hands over tracked UAV layout state,
+/// and re-binds every persistent descriptor slot pointing at the retired narrowed texture.
+#[test]
+fn narrow_casts_widen_copies_live_texels_and_rebinds_persistent_slots() {
+    let prev = super::super::textures::force_narrow_casts(true);
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::super::textures::force_narrow_casts(self.0);
+        }
+    }
+    let _reset = Reset(prev);
+    let Some(mut d) = Desk::new("widen", &[], &[]) else { return };
+    let (picture, api, shape) = d.texture(28, TARGET | UNORDERED, 1, false, 0x9_2000_0000);
+    let onto = d.onto(picture, api, false, None);
+    d.set(at::TARGETS, [onto, 0]);
+    d.set(at::TARGET_COUNT, 1u32);
+    let tracker = d.m.take(0x200);
+    let trackers = d.m.of([tracker]);
+    put(d.r.engine.trackers, trackers);
+    put(tracker + 0x84, [0.0f32, 1.0, 0.0, 1.0]);
+    // 1. Birth + clear live green texels into the narrowed R8G8B8A8_UNORM target.
+    // SAFETY: test context thread.
+    unsafe { d.rec.clear(1, false, false) };
+    d.rec.end();
+    let old = d.r.textures.get(api).expect("narrowed target");
+    assert!(old.narrowed && !old.casts.contains(&30));
+    // 2. Bind two persistent descriptor slots (SRV + UAV) to `old`, and mark `old` Written on the tracker.
+    d.r.views.own(101, api, &shape, None, false);
+    d.r.views.own(102, api, &shape, None, true);
+    assert_eq!((d.r.views.shown(101), d.r.views.shown(102)), (Some(format!("tex{}", old.id)), Some(format!("tex{}", old.id))));
+    assert!(unsafe { d.rec.begin() });
+    d.rec.tracker.state(&old, Range::whole(&old), true, true);
+    assert_eq!(d.rec.tracker.layout(&old, 0), Layout::Written);
+    // 3. Request an omitted R8G8B8A8_UINT (30) view on persistent slot 103 -> triggers runtime `widen()`.
+    let mut ask_uint = old.whole(false);
+    ask_uint[0] = 30;
+    d.r.views.own(103, api, &shape, Some(&ask_uint), false);
+    // 4. Flush widened copies & persistent rebinds on the open list and finish the list.
+    let list = d.rec.list();
+    assert!(d.rec.flush_widened(&list));
+    let new = d.r.textures.get(api).expect("widened target");
+    assert!(!new.narrowed && new.id != old.id && new.casts.contains(&30));
+    // Layout handed over cleanly to `new`; `old` is back at Home.
+    assert_eq!(d.rec.tracker.layout(&old, 0), Layout::Home);
+    assert_eq!(d.rec.tracker.layout(&new, 0), Layout::Written);
+    d.rec.end();
+    // 5. All three persistent slots now point to `new` (no stale descriptors on retired `old`).
+    let want = Some(format!("tex{}", new.id));
+    assert_eq!((d.r.views.shown(101), d.r.views.shown(102), d.r.views.shown(103)), (want.clone(), want.clone(), want));
+    // 6. GPU readback proves live green texels survived widening bit-for-bit.
+    let to = super::super::testgpu::committed(&d.gpu.device, D3D12_HEAP_TYPE_DEFAULT, 8 * 256, D3D12_RESOURCE_FLAG_NONE);
+    d.gpu.copy_rows(&new.resource, &to, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, [8, 8], 256, false);
+    let bytes = d.gpu.read_buffer(&to, 0, 8 * 256);
+    let texels: Vec<u32> = (0..64).map(|i| u32::from_le_bytes(bytes[i / 8 * 256 + i % 8 * 4..][..4].try_into().unwrap())).collect();
+    assert!(texels.iter().all(|&w| w == 0xff00_ff00), "{texels:x?}");
+    d.quiet();
+}
+
 #[test]
 fn a_texture_of_the_files_keeps_what_is_not_copied_over() {
     use super::super::handles::Loaded;
@@ -1708,6 +1767,21 @@ fn a_mesh_draw_and_a_dispatch_count_themselves_each_by_its_own_part() {
     assert!(counts_itself(2, no, yes) && !counts_itself(2, yes, no));
     let never = || -> bool { panic!("nobody asks for these") };
     assert!(!counts_itself(0, never, never) && !counts_itself(1, never, never));
+}
+
+#[test]
+fn indirect_draws_count_themselves_by_instance_count_offset_four() {
+    let (yes, no) = (|| true, || false);
+    let (inst, decal, none) = (|| Some(4), || Some(0), || None);
+    assert_eq!(indirect_count_offset(0, 64, inst, no, no), Some(68));
+    assert_eq!(indirect_count_offset(0, 64, decal, no, no), Some(64));
+    assert_eq!(indirect_count_offset(1, 80, inst, no, no), Some(84));
+    assert_eq!(indirect_count_offset(0, 64, none, yes, yes), None);
+    assert_eq!(indirect_count_offset(1, 80, none, yes, yes), None);
+    assert_eq!(indirect_count_offset(0, 66, inst, no, no), None, "unaligned offset stays plain");
+    assert_eq!(indirect_count_offset(2, 64, none, no, yes), Some(64));
+    assert_eq!(indirect_count_offset(3, 64, none, yes, no), Some(64));
+    assert_eq!(indirect_count_offset(4, 64, inst, yes, yes), None);
 }
 
 /// Where the converter sends an offset out of all bounds there are noughts too: the card copies them from there.
@@ -2587,4 +2661,209 @@ fn keep_table_cells_changes_no_call_and_saves_transient_views() {
     assert_eq!(kept_off, 0);
     assert!(kept_on >= 2, "expected unchanged transient cells to be kept on mid-list rebuild, got {kept_on}");
     assert!(ring_on < ring_off, "KEEP_TABLE_CELLS should allocate fewer ring slots ({ring_on} vs {ring_off})");
+}
+
+/// With `XIAOHU_NATIVE_PC_ASIDE_INLINE=1`, `Recorder::aside` runs inside the already-open graphics command list
+/// instead of closing before and after, turning a `work -> aside -> work` stretch from 3 submitted lists into 1
+/// while preserving `last()` and resetting cached D3D12 command-list state.
+#[test]
+fn aside_inline_keeps_open_list_and_resets_cached_state() {
+    use crate::engine::parts::TEST_ASIDE_INLINE;
+
+    let Some(mut d) = Desk::new("aside-inline", &[], &[]) else { return };
+
+    // Default / off: work -> aside -> work closes before and after aside (3 submitted lists).
+    {
+        let _guard = SwitchGuard::set(&TEST_ASIDE_INLINE, false);
+        let before = d.ran.lock().unwrap().tokens.len();
+        let mut ran_cb = 0u32;
+        // SAFETY: test context owned by `d`.
+        unsafe {
+            assert!(d.rec.begin());
+            d.rec.worked = true;
+            assert!(d.rec.aside(&[], |_| ran_cb += 1));
+            assert!(d.rec.open.is_none(), "with ASIDE_INLINE off, aside closes its own list");
+            assert!(d.rec.begin());
+            d.rec.worked = true;
+            d.rec.end();
+        }
+        assert_eq!(ran_cb, 1);
+        assert_eq!(d.ran.lock().unwrap().tokens.len() - before, 3);
+        d.rec.segment();
+    }
+
+    // With ASIDE_INLINE on: work -> aside -> work stays on 1 open list (1 submitted list).
+    {
+        let _guard = SwitchGuard::set(&TEST_ASIDE_INLINE, true);
+        let before = d.ran.lock().unwrap().tokens.len();
+        let mut ran_cb = 0u32;
+        // SAFETY: test context owned by `d`.
+        unsafe {
+            assert!(d.rec.begin());
+            let first_name = d.rec.last();
+            d.rec.worked = true;
+            d.rec.state = 0x1234;
+            d.rec.targets_of = Some(([1; 9], 2));
+            d.rec.hits = 7;
+            d.rec.no_sort = true;
+            d.rec.tables[0][0].dirty = false;
+            assert!(d.rec.aside(&[], |_| ran_cb += 1));
+            assert!(d.rec.open.is_some(), "inline aside must leave the graphics list open");
+            assert!(d.rec.aside_reenter, "inline aside must defer tracker re-entry until engine work resumes");
+            assert_eq!(d.rec.last(), first_name, "inline aside must preserve the open list's number");
+            assert_eq!(d.rec.state, 0, "inline aside must invalidate cached pipeline state");
+            assert!(d.rec.targets_of.is_none(), "inline aside must invalidate cached render targets");
+            assert!(d.rec.bound.is_empty(), "inline aside must clear cached bound targets");
+            assert_eq!(d.rec.hits, 0, "inline aside must reset hit-shade counter");
+            assert!(!d.rec.no_sort, "inline aside must reset pending sort-skip state");
+            assert!(d.rec.tables[0][0].dirty, "inline aside must dirty cached descriptor tables");
+            // Back-to-back inline aside stays on the same list and keeps re-entry deferred.
+            assert!(d.rec.aside(&[], |_| ran_cb += 1));
+            assert!(d.rec.aside_reenter);
+            assert_eq!(d.rec.last(), first_name);
+            assert!(d.rec.begin());
+            assert!(!d.rec.aside_reenter, "begin() must complete deferred tracker re-entry");
+            assert_eq!(d.rec.last(), first_name, "subsequent work must stay on the same list");
+            d.rec.worked = true;
+            d.rec.end();
+        }
+        assert_eq!(ran_cb, 2);
+        assert_eq!(d.ran.lock().unwrap().tokens.len() - before, 1);
+        d.rec.segment();
+    }
+
+    // Even with ASIDE_INLINE on, `aside_alone` (used by external upscaler DLLs) always splits into its own list.
+    {
+        let _guard = SwitchGuard::set(&TEST_ASIDE_INLINE, true);
+        let before = d.ran.lock().unwrap().tokens.len();
+        let mut ran_cb = 0u32;
+        // SAFETY: test context owned by `d`.
+        unsafe {
+            assert!(d.rec.begin());
+            d.rec.worked = true;
+            assert!(d.rec.aside_alone(&[], |_| ran_cb += 1));
+            assert!(d.rec.open.is_none(), "aside_alone must close its own list even when ASIDE_INLINE is on");
+            assert!(!d.rec.aside_reenter);
+            assert!(d.rec.begin());
+            d.rec.worked = true;
+            d.rec.end();
+        }
+        assert_eq!(ran_cb, 1);
+        assert_eq!(d.ran.lock().unwrap().tokens.len() - before, 3);
+        d.rec.segment();
+    }
+
+    // Inline aside at the start of a segment (no list open yet) opens once and stays open for following work.
+    {
+        let _guard = SwitchGuard::set(&TEST_ASIDE_INLINE, true);
+        let before = d.ran.lock().unwrap().tokens.len();
+        let mut ran_cb = 0u32;
+        // SAFETY: test context owned by `d`.
+        unsafe {
+            assert!(d.rec.open.is_none());
+            assert!(d.rec.aside(&[], |_| ran_cb += 1));
+            assert!(d.rec.open.is_some());
+            let name = d.rec.last();
+            assert!(d.rec.begin());
+            assert_eq!(d.rec.last(), name);
+            d.rec.end();
+        }
+        assert_eq!(ran_cb, 1);
+        assert_eq!(d.ran.lock().unwrap().tokens.len() - before, 1);
+        d.rec.segment();
+    }
+
+    d.r.frame();
+    d.quiet();
+}
+
+/// With `XIAOHU_NATIVE_PC_DRAW_FAST_STATE=1`, empty `barriers_for` calls return before touching `said`/`waiting`,
+/// and raw index/vertex caches skip redundant VA lookups while invalidating on header mutation or list reset.
+#[test]
+fn draw_fast_state_caches_index_vertex_and_barriers_without_stale_state() {
+    use crate::engine::parts::TEST_DRAW_FAST_STATE;
+
+    let Some(mut d) = Desk::new("draw-fast-state", &[], &[]) else { return };
+    let _guard = SwitchGuard::set(&TEST_DRAW_FAST_STATE, true);
+
+    const VB_A: u64 = 0x7_1000_0000;
+    const VB_B: u64 = 0x7_1001_0000;
+    const IB_A: u64 = 0x7_1002_0000;
+    const IB_B: u64 = 0x7_1003_0000;
+    for addr in [VB_A, VB_B, IB_A, IB_B] {
+        d.r.space.hold(addr, 1 << 16).expect("buffer space");
+    }
+
+    let vb_obj = d.m.take(0x40);
+    put(vb_obj + 8, 64u32);
+    put(vb_obj + 0xc, 16u16);
+    put(vb_obj + 0x38, VB_A);
+
+    let ib_obj = d.m.take(0x40);
+    put(ib_obj + 8, 96u32);
+    put(ib_obj + 0xc, 2u16);
+    put(ib_obj + 0x38, IB_A);
+
+    d.set(at::VERTEX_COUNT, 1u32);
+    d.set(at::VERTEX, vb_obj);
+    d.set(at::VERTEX_PLACE, 16u64);
+
+    // SAFETY: test context owned by `d`.
+    unsafe {
+        assert!(d.rec.begin());
+        assert!(!d.rec.inbox.pending());
+        // Empty barrier fast path leaves inbox/said untouched and processes queued barriers once present.
+        d.rec.barriers();
+        assert!(d.rec.said.is_empty());
+        d.rec.inbox.put([Said::Memory { sync: [0; 2], access: [0; 2] }]);
+        assert!(d.rec.inbox.pending());
+        d.rec.barriers();
+        assert!(!d.rec.inbox.pending());
+
+        let list = d.rec.list();
+        // First bind populates both resolved views and raw caches.
+        d.rec.vertex_buffers(&list);
+        assert_eq!(d.rec.vertex_raw, vec![(VB_A, 64, 16, 16)]);
+        assert_eq!(d.rec.vertices.len(), 1);
+        assert_eq!(d.rec.vertices[0].BufferLocation, d.r.space.va(VB_A));
+
+        d.rec.index_buffer(&list, ib_obj);
+        assert_eq!(d.rec.fixed.index_raw, Some((IB_A, 96, 2)));
+        assert_eq!(d.rec.fixed.index, Some((d.r.space.va(IB_A), 192, false)));
+
+        // Repeated bind with identical raw headers hits fast path and keeps exact bindings.
+        d.rec.vertex_buffers(&list);
+        d.rec.index_buffer(&list, ib_obj);
+        assert_eq!(d.rec.vertices[0].BufferLocation, d.r.space.va(VB_A));
+        assert_eq!(d.rec.fixed.index, Some((d.r.space.va(IB_A), 192, false)));
+
+        // In-place header mutation misses raw cache and updates bound GPU VA.
+        put(vb_obj + 0x38, VB_B);
+        put(ib_obj + 0x38, IB_B);
+        put(ib_obj + 0xc, 4u16);
+        d.rec.vertex_buffers(&list);
+        d.rec.index_buffer(&list, ib_obj);
+        assert_eq!(d.rec.vertex_raw, vec![(VB_B, 64, 16, 16)]);
+        assert_eq!(d.rec.vertices[0].BufferLocation, d.r.space.va(VB_B));
+        assert_eq!(d.rec.fixed.index_raw, Some((IB_B, 96, 4)));
+        assert_eq!(d.rec.fixed.index, Some((d.r.space.va(IB_B), 384, true)));
+
+        // Unbinding index buffer (`object == 0`) clears `index_raw`.
+        d.rec.index_buffer(&list, 0);
+        assert_eq!(d.rec.fixed.index_raw, None);
+        assert_eq!(d.rec.fixed.index, Some((0, 0, false)));
+        drop(list);
+
+        // List boundary clears both raw caches.
+        d.rec.worked = true;
+        d.rec.end();
+        assert!(d.rec.begin());
+        assert!(d.rec.vertex_raw.is_empty());
+        assert_eq!(d.rec.fixed.index_raw, None);
+        assert_eq!(d.rec.fixed.raw_scissor, None);
+        d.rec.end();
+    }
+    d.rec.segment();
+    d.r.frame();
+    d.quiet();
 }

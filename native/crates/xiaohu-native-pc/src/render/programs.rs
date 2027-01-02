@@ -235,6 +235,25 @@ fn ahead_limit(
     }
 }
 
+fn ahead_limit_with_room(
+    most: usize,
+    complete: bool,
+    full: bool,
+    mirrors_on: bool,
+    room_on: bool,
+    much_memory: impl FnOnce() -> bool,
+    nearly_all: impl FnOnce() -> bool,
+) -> usize {
+    let limit = ahead_limit(most, complete, full, mirrors_on, much_memory, nearly_all);
+    if room_on && most == super::pipelines::KEPT_ROOM {
+        let reserve = if mirrors_on && most > MIRROR_RESERVE { MIRROR_RESERVE } else { 0 };
+        let cap = (super::pipelines::KEPT + super::pipelines::ROOM_START_EXTRA).saturating_sub(reserve);
+        limit.min(cap)
+    } else {
+        limit
+    }
+}
+
 fn usual_limit(most: usize, complete: bool, mirrors_on: bool, nearly_all: impl FnOnce() -> bool) -> usize {
     if complete {
         let reserve = if mirrors_on && most > MIRROR_RESERVE { MIRROR_RESERVE } else { 0 };
@@ -291,6 +310,17 @@ fn ahead_order_for(before: &[Wanted], limit: usize, defer_on: bool, calm_on: boo
 /// when `drawn_warm` is on and background workers are already serialised to 1 yielding thread (`beside_yields` or `defer`).
 fn beside_reach(warm_on: bool, workers_in_play: usize) -> usize {
     if warm_on && workers_in_play == 1 { super::ahead::WARM_REACH } else { super::ahead::CALM_REACH }
+}
+
+/// Applies `pipelines_room` narrowing to [`beside_reach`], returning `(reach, was_narrowed)` so mid-play misses do not burst 48 speculative
+/// neighbours into Windows' `D3DSCache` lock and evict upcoming preloads.
+fn beside_reach_for(warm_on: bool, workers_in_play: usize, room_on: bool) -> (usize, bool) {
+    let base = beside_reach(warm_on, workers_in_play);
+    if room_on && base > super::ahead::CALM_REACH {
+        (super::ahead::CALM_REACH, true)
+    } else {
+        (base, false)
+    }
 }
 
 fn usual_beside() -> &'static super::ahead::Beside {
@@ -388,6 +418,8 @@ pub(crate) struct Counts {
     warm_noted: AtomicU64,
     /// Neighbour prefetches queued with the widened yield-aware `Beside` reach (`WARM_REACH`).
     warm_beside: AtomicU64,
+    /// Mid-play neighbour bursts kept narrow (`CALM_REACH`) by `pipelines_room` instead of widening to `WARM_REACH`.
+    room_narrowed: AtomicU64,
 }
 
 impl Program {
@@ -472,7 +504,15 @@ impl Programs {
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
-        let limit = ahead_limit(self.pipelines.most(), complete_at_start(), full_at_start(), mirrors_ahead_on(), super::pipelines::much_memory, nearly_all);
+        let limit = ahead_limit_with_room(
+            self.pipelines.most(),
+            complete_at_start(),
+            full_at_start(),
+            mirrors_ahead_on(),
+            super::pipelines::pipelines_room(),
+            super::pipelines::much_memory,
+            nearly_all,
+        );
         let limit = with_own(limit, self.pipelines.most(), own_at_start);
         let (ordered, kept_warm) = ahead_order_for(before, limit, self.defer.is_some(), super::pipelines::calm_pipelines(), drawn_warm());
         if kept_warm > 0 {
@@ -961,7 +1001,10 @@ impl Programs {
             }
             let turn = self.pipelines.turn_now();
             let calm = super::pipelines::calm_pipelines();
-            let reach = beside_reach(drawn_warm(), self.pipelines.ahead_workers_in_play());
+            let (reach, narrowed) = beside_reach_for(drawn_warm(), self.pipelines.ahead_workers_in_play(), super::pipelines::pipelines_room());
+            if calm && narrowed {
+                self.counts.room_narrowed.fetch_add(1, Relaxed);
+            }
             let wide = reach > super::ahead::CALM_REACH;
             let queue = |of: &Pipeline, quad: bool| if complete || super::pipelines::beside_first() { self.pipelines.prepare_beside(of, quad) } else { self.pipelines.prepare_kept(of, quad) };
             let mut added = 0u64;
@@ -1066,6 +1109,14 @@ impl Programs {
             } else {
                 String::new()
             }
+        } + &{
+            let pauses = self.pipelines.room_pauses();
+            let narrowed = n(&c.room_narrowed);
+            if pauses > 0 || narrowed > 0 || crate::engine::parts::PIPELINES_ROOM.is_in_place() {
+                format!("; pipelines_room: cap {}, {pauses} beside cooldown pauses, {narrowed} wide beside capped", self.pipelines.most())
+            } else {
+                String::new()
+            }
         }
     }
 }
@@ -1074,14 +1125,14 @@ impl Programs {
 mod tests {
     use std::collections::HashSet;
     use super::{
-        MIRROR_RESERVE, WARM_LATELY, ahead_limit, ahead_order, ahead_order_for, at_start, at_start_of, beside_reach, lately_changed, lately_window_for, of_a_mirror, of_ray_shadows,
+        MIRROR_RESERVE, WARM_LATELY, ahead_limit, ahead_limit_with_room, ahead_order, ahead_order_for, at_start, at_start_of, beside_reach, beside_reach_for, lately_changed, lately_window_for, of_a_mirror, of_ray_shadows,
         usual_limit, with_own,
     };
     use crate::render::ahead::{
         Beside, CALM_REACH, WARM_REACH, name_of,
         tests::{compute, of},
     };
-    use crate::render::pipelines::{STAYS, kept_with};
+    use crate::render::pipelines::{KEPT, KEPT_ROOM, ROOM_START_EXTRA, STAYS, kept_with};
 
     #[test]
     fn mirrors_are_known_by_name() {
@@ -1258,5 +1309,27 @@ mod tests {
         assert!(lately_changed(&mut prev, &[2, 4]));
         // Returning to earlier district introduces name 1 not in [2, 4]: flush again.
         assert!(lately_changed(&mut prev, &[1, 2]));
+    }
+
+    #[test]
+    fn pipelines_room_bounds_startup_preload_and_keeps_beside_narrow() {
+        // With pipelines_room active on KEPT_ROOM (5,632) and complete_at_start, startup preload adds only +512 over stock (4,320 vs 3,808),
+        // keeping extra startup under ~1 s and leaving 1,024 free slots below 5,632 after 288 mirrors load.
+        let bounded = ahead_limit_with_room(KEPT_ROOM, true, false, true, true, || true, || false);
+        assert_eq!(bounded, KEPT + ROOM_START_EXTRA - MIRROR_RESERVE);
+        assert_eq!(KEPT_ROOM - bounded - MIRROR_RESERVE, 1_024);
+        // Without pipelines_room, or on 8,192+ caps, behaviour matches ahead_limit unchanged.
+        assert_eq!(
+            ahead_limit_with_room(KEPT_ROOM, true, false, true, false, || true, || false),
+            KEPT_ROOM - MIRROR_RESERVE
+        );
+        assert_eq!(
+            ahead_limit_with_room(2 * KEPT, true, false, true, true, || true, || false),
+            2 * KEPT - MIRROR_RESERVE
+        );
+        // Beside reach stays narrow (CALM_REACH) when pipelines_room is on, even with drawn_warm + 1 yielding worker.
+        assert_eq!(beside_reach_for(true, 1, false), (WARM_REACH, false));
+        assert_eq!(beside_reach_for(true, 1, true), (CALM_REACH, true));
+        assert_eq!(beside_reach_for(false, 1, true), (CALM_REACH, false));
     }
 }

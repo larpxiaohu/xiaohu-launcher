@@ -55,8 +55,10 @@ struct Kept {
 /// What to do with a buffer that was filled.
 #[derive(Debug, PartialEq)]
 pub(super) enum Turn {
-    /// All of it is copied, and [`forget`] is told.
+    /// All of it is copied (may be handed to [`super::porter`]), and [`filled`] is told.
     Whole,
+    /// All of it is copied synchronously on the caller's thread (never handed to [`super::porter`]), and [`filled`] is told.
+    Now,
     /// All of it is copied, from bytes that are brought [`back`] under this number.
     Keep(u64),
     /// What differs from these is copied, and they are brought back.
@@ -94,15 +96,20 @@ impl Book {
                     self.bytes += len;
                     return Turn::Keep(kept.number);
                 }
-                // (Two fill it at once: whoever comes last has it forgotten.)
+                State::Whole => {
+                    kept.state = State::Whole;
+                    return Turn::Whole;
+                }
+                // (Two fill it at once, or room is full while Seen: copy synchronously so pc-porter never races an in-flight diff or doubles fill #2.)
                 was => kept.state = was,
             }
-            return Turn::Whole;
+            return Turn::Now;
         }
         self.forget(at, len);
         if self.all.len() < MOST {
             self.last += 1;
             self.all.insert(at, Kept { len, number: self.last, state: State::Seen, times: 0, changed: 0 });
+            return Turn::Now;
         }
         Turn::Whole
     }
@@ -344,7 +351,7 @@ mod tests {
     /// Fills a buffer of which `changed` bytes are others; whether it was compared.
     fn fill(book: &mut Book, at: u64, changed: u64) -> bool {
         match book.takes(at, LEN) {
-            Turn::Whole => false,
+            Turn::Whole | Turn::Now => false,
             Turn::Keep(number) => {
                 book.back(at, number, vec![0; LEN as usize], LEN);
                 false
@@ -377,7 +384,7 @@ mod tests {
         assert_eq!([0; 4].map(|_| fill(&mut book, at, 4096)), [false, false, true, true]);
         assert_eq!(book.bytes, LEN);
         // Another length at the same place is another buffer.
-        assert_eq!(book.takes(at, LEN / 2), Turn::Whole);
+        assert_eq!(book.takes(at, LEN / 2), Turn::Now);
         assert_eq!((book.all.len(), book.bytes), (1, 0));
     }
 
@@ -391,13 +398,13 @@ mod tests {
         book.forget(at - 100, 100);
         let Turn::Compare(number, bytes) = book.takes(at, LEN) else { panic!("it is kept") };
         // (Who comes meanwhile copies all of it.)
-        assert_eq!(book.takes(at, LEN), Turn::Whole);
+        assert_eq!(book.takes(at, LEN), Turn::Now);
         book.filled(at, LEN);
         assert!(book.all.is_empty() && book.bytes == 0);
         book.back(at, number, bytes, 0);
         assert!(book.all.is_empty() && book.bytes == 0, "an old number brings nothing back");
         // Nor when the same place is known again.
-        assert_eq!(book.takes(at, LEN), Turn::Whole);
+        assert_eq!(book.takes(at, LEN), Turn::Now);
         book.back(at, number, vec![0; LEN as usize], 0);
         assert_eq!(book.all[&at].state, State::Seen);
         // Several at once.
@@ -419,6 +426,18 @@ mod tests {
         assert_eq!(book.takes(much, LEN), Turn::Whole);
         book.forget(much, 1);
         assert!(!book.all.contains_key(&much));
+    }
+
+    #[test]
+    fn seen_and_concurrent_away_fills_stay_synchronous_while_whole_allows_porter() {
+        let mut book = Book::new();
+        let at = 8 << 20;
+        assert_eq!(book.takes(at, LEN), Turn::Now);
+        let Turn::Keep(num) = book.takes(at, LEN) else { panic!("expected Keep on second fill") };
+        assert_eq!(book.takes(at, LEN), Turn::Now, "State::Away must never hand off asynchronously to pc-porter");
+        book.back(at, num, vec![0; LEN as usize], LEN);
+        book.by_card.extend(granules(at, LEN));
+        assert_eq!(book.takes(at, LEN), Turn::Whole);
     }
 
     #[test]

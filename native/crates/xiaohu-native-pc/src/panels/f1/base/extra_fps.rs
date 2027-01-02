@@ -9,14 +9,14 @@
 //! only where nobody has said one. Both can be on, and where they ask for the same thing (the model, the far things) the one that gives more frames counts:
 //! [`beside_sixty`]. The menu shows the one row in two places then, in its own and under "60 fps" (`look.rs`).
 //!
-//! **On by itself** since 4.3.1, with "Fastest", where nobody chose ([`BY_ITSELF`], the one line that takes it back): the owner held pictures of both against
-//! each other on 1 January 2027 and saw no difference. Not where the player has a preset for the best picture or more detail far away, and only with the
+//! **On by itself** since 4.3.1 where nobody chose ([`BY_ITSELF`], the one line that takes it back), with "Fastest" until 4.3.2 and with "Faster" since 4.3.3
+//! ([`ITS_STEP`]). Not where the player has a preset for the best picture or more detail far away, and only with the
 //! parts that have run on such a card or are settings of the title's own ([`By`]). An Off of the player's stays, as either step does.
 //!
 //! Nothing of it is written into the player's other rows, as with "60 fps": off, and all is as it was. It counts from the next start on.
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use xiaohu_native_core::i18n;
 
@@ -27,10 +27,11 @@ use super::who::{Voice, first};
 pub(crate) const SWITCH: &str = "XIAOHU_NATIVE_EXTRA_FPS";
 pub(crate) const ROW: &str = "extra_fps";
 
-/// Whether "Fastest" is on where nobody chose. **`false` takes it back: then it is off until somebody chooses it**, in the row, its text and the note too.
+/// Whether [`ITS_STEP`] is on where nobody chose. **`false` takes it back: then it is off until somebody chooses it**, in the row, its text and the note too.
 pub(super) const BY_ITSELF: bool = true;
-/// The step it has then, as the row's value.
-pub(super) const ITS_STEP: &str = "2";
+/// The step it has then, as the row's value: "Faster", what cannot be told in play. ("Fastest" until 4.3.2 was visible in trees and buildings,
+/// so the invisible step is the default and "Fastest" remains an opt-in choice.)
+pub(super) const ITS_STEP: &str = "1";
 /// Whether `slant` stays out of what comes by itself on a PC with [`FEW_THREADS`] usable threads or fewer, where the processor is the limit and
 /// coarser filtering only helps the card: there it blurs roads at a low angle and wins nothing. (A player's i3 with an RTX 4060, 1 January 2027: no processor
 /// free in 97 to 100 % of the long frames.) `true` leaves it out of the switches and of F1's text; a step chosen by hand has it all the same. **`false`: as it was.**
@@ -53,7 +54,8 @@ enum By {
     Older,
     /// Every card of NVIDIA's.
     Nvidias,
-    /// Every card: a setting of the title's own.
+    /// Every card: a setting of the title's own. (Nothing has it since 4.3.3.)
+    #[cfg_attr(not(test), allow(dead_code))]
     All,
 }
 
@@ -63,6 +65,14 @@ enum Make {
     Older,
     Nvidia,
     Other,
+}
+
+/// Resolves the card make from the saved/DXGI name, falling back to DXGI vendor (`nvidia_draws`) when no name is present yet (fresh install without `settings.ini`).
+fn make_of_with(card: &str, nvidia_draws: bool) -> Make {
+    if card.trim().is_empty() {
+        return if nvidia_draws { Make::Older } else { Make::Other };
+    }
+    make_of(card)
 }
 
 fn make_of(card: &str) -> Make {
@@ -116,6 +126,9 @@ struct Part {
 /// blur is as many drawn points wide at every size, so the fewer are drawn the larger it is on the screen. A player at 1112x624 wrote of pixelated roads.
 /// With 8 it begins twice as far off. It should keep about half of what 4 saved (reckoned: each halving takes as much off; not measured).
 ///
+/// Not by itself since 4.3.3: `further`. Until then every card had it where nobody chose, and things, trees and the fronts of houses went to their simpler models
+/// at 55 % of the console's distance: a tester saw trees and buildings low in detail that were not far away (2 January 2027). Who chooses "Fastest" has it.
+///
 /// Never `XIAOHU_NATIVE_PC_SKY_REST`, which was here until 1 January 2027: it leaves out the sky's work by the number of the frame alone, and the title does some
 /// of that work in some frames only. What falls into a frame at rest is never done, and the sky stayed as by day after the clock had gone from 13:00 to 23:00.
 ///
@@ -126,7 +139,7 @@ struct Part {
 const PARTS: &[Part] = &[
     Part { word: "model", seen: true, says: &[("XIAOHU_NATIVE_DLSS_LIGHTER", ["1", "1"])], yields: &[Setting("dlss_preset")], nvidia: true, by: By::Nvidias },
     Part { word: "level", seen: true, says: &[("XIAOHU_NATIVE_CALM_MIP", ["", "1"]), ("XIAOHU_NATIVE_CALM_MIP_BY", ["", "0.585"])], yields: &[Setting("mip_bias"), Setting("texture_level_bias")], nvidia: false, by: By::Nobody },
-    Part { word: "further", seen: true, says: &[("XIAOHU_NATIVE_OPTIMISED_FURTHER", ["", "1"])], yields: &[Row("optimised"), Said("XIAOHU_NATIVE_OPTIMISED")], nvidia: false, by: By::All },
+    Part { word: "further", seen: true, says: &[("XIAOHU_NATIVE_OPTIMISED_FURTHER", ["", "1"])], yields: &[Row("optimised"), Said("XIAOHU_NATIVE_OPTIMISED")], nvidia: false, by: By::Nobody },
     Part { word: "slant", seen: true, says: &[("XIAOHU_NATIVE_ANISO_CAP", ["", "1"]), ("XIAOHU_NATIVE_ANISO_CAP_MAX", ["", "8"])], yields: &[Row("aniso"), Said("XIAOHU_NATIVE_ANISO")], nvidia: false, by: By::Older },
     Part { word: "lamps", seen: true, says: &[("XIAOHU_NATIVE_PC_FEWER_LAMP_MAPS", ["", "1"])], yields: &[Setting("local_shadow_quality")], nvidia: false, by: By::Nobody },
 ];
@@ -193,9 +206,18 @@ pub(super) fn step(settings: &Path) -> usize {
 /// The card this run began with, and whether it has the step because nobody chose: for the words of the menu and for the note.
 static MAKE: OnceLock<(Make, bool, bool)> = OnceLock::new();
 
+/// Whether `at_the_start` actually applied at least one switch (false when every active part yielded to the player's own settings).
+static GAVE: AtomicBool = AtomicBool::new(false);
+
+fn should_tell(runs: usize, itself: bool, gave: bool, has_note: bool) -> bool {
+    runs != 0 && itself && gave && has_note
+}
+
 /// What the player is told once, at the first start that has it on by itself: over which head, and the words. Writes that down. Once the menu is loaded.
 pub(crate) fn tells_once() -> Option<(String, String)> {
-    if runs() == 0 || !MAKE.get().is_some_and(|(_, itself, _)| *itself) {
+    // (Nor where nothing of it is on by itself: a Radeon or an Intel card, or when every active part yielded to the player's own settings.)
+    let itself = MAKE.get().is_some_and(|(_, itself, _)| *itself);
+    if !should_tell(runs(), itself, GAVE.load(Relaxed), note(runs(), true).is_some()) {
         return None;
     }
     let mut guard = super::super::state();
@@ -277,11 +299,19 @@ pub(super) fn at_the_start(settings: &Path) -> Vec<(&'static str, &'static str)>
     }
     let options: Vec<&'static str> = PARTS.iter().flat_map(|part| part.yields).filter_map(|own| if let Setting(key) = own { Some(*key) } else { None }).collect();
     let chosen = crate::settings::chosen_of(settings, &options);
-    let card = crate::settings::before_load(settings, |_| false).card.unwrap_or_default();
-    let make = make_of(&card);
+    let card = crate::settings::before_load(settings, |_| false)
+        .card
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| crate::render::card_to_be().map(|(_, name, _)| name))
+        .unwrap_or_default();
+    let make = make_of_with(&card, super::begin::nvidia_draws());
     let nvidia = make != Make::Other;
     let skip_slant = slant_skipped_for(xiaohu_native_core::processors::usable(), SLANT_SKIPS_FEW_THREADS);
     let _ = MAKE.set((make, itself, skip_slant));
+    if itself && !nvidia {
+        RUNS.store(0, Relaxed);
+        return Vec::new();
+    }
     // (What "60 fps" holds in this start is what "60 fps" says, whatever the player's files have: see `beside_sixty`.)
     let held = |row: &str| super::sixty_own::variable_of(row).is_some_and(super::begin::of_sixty);
     let plan = plan_of(step, nvidia, itself.then_some((make, skip_slant)), |own| match own {
@@ -289,6 +319,7 @@ pub(super) fn at_the_start(settings: &Path) -> Vec<(&'static str, &'static str)>
         Setting(key) => chosen.contains(&key) && !held(key),
         Said(variable) => outside(variable),
     });
+    GAVE.store(!plan.gives.is_empty(), Relaxed);
     tracing::info!("menu: \"Extra fps\", step {step} of 2 ({SWITCH}=0: off): {} switches; left as the player has it: {:?}; {}", plan.gives.len(), plan.his, if itself { "on by itself, nobody chose" } else { "chosen" });
     plan.gives
 }
@@ -296,7 +327,7 @@ pub(super) fn at_the_start(settings: &Path) -> Vec<(&'static str, &'static str)>
 /// What one may see of it with the value at place `step` of the row; `itself`: nobody chose it, so only the parts count that are on then. None: it is off.
 pub(in crate::panels::f1) fn note(step: usize, itself: bool) -> Option<String> {
     let (make, skip_slant) = MAKE.get().map_or_else(
-        || (Make::Older, slant_skipped_for(xiaohu_native_core::processors::usable(), SLANT_SKIPS_FEW_THREADS)),
+        || (if super::begin::nvidia_draws() { Make::Older } else { Make::Other }, slant_skipped_for(xiaohu_native_core::processors::usable(), SLANT_SKIPS_FEW_THREADS)),
         |&(make, _, skip_slant)| (make, skip_slant),
     );
     note_of(step, itself, make, skip_slant)
@@ -383,10 +414,10 @@ mod tests {
         }
     }
 
-    /// Nobody chose: "Fastest" by the one constant, and whatever somebody chose, an Off too, goes before it.
+    /// Nobody chose: "Faster" by the one constant, and whatever somebody chose, an Off too, goes before it.
     #[test]
-    fn nobody_chose_is_fastest_and_every_choice_stays() {
-        assert_eq!([asked_of(None, None, true), asked_of(None, None, false)], [(2, true), (0, false)]);
+    fn nobody_chose_is_faster_and_every_choice_stays() {
+        assert_eq!([asked_of(None, None, true), asked_of(None, None, false)], [(1, true), (0, false)]);
         for (word, step) in [("0", 0), ("off", 0), ("1", 1), ("2", 2)] {
             assert_eq!([asked_of(None, Some(word), true), asked_of(Some(word), None, true)], [(step, false); 2], "{word}");
         }
@@ -395,6 +426,39 @@ mod tests {
         for key in ["look.extra_fps.is_on", "look.extra_fps.default", "look.start.extra_fps_here.about", "look.start.extra_fps_other.about", "look.start.extra_fps_other_here.about"] {
             assert!(i18n::lookup(key).is_some(), "{key}");
         }
+        assert!(i18n::text("look.start.extra_fps_here.about").contains("Default: Faster."));
+        for other in ["look.start.extra_fps_other.about", "look.start.extra_fps_other_here.about"] {
+            let about = i18n::text(other);
+            assert!(about.contains("Default: Off.") && !about.contains("Default: Fastest") && !about.contains("Default: Faster"), "{other}: {about}");
+        }
+    }
+
+    /// By itself ("Faster", step 1): NVIDIA gets only the lighter DLSS model (no distance cut or aniso cap); Radeon and Intel get nothing and are promised nothing.
+    #[test]
+    fn faster_by_itself_changes_only_dlss_model_on_nvidia_and_nothing_elsewhere() {
+        let step = step_of(ITS_STEP);
+        assert_eq!(step, 1);
+        for make in [Make::Older, Make::Nvidia] {
+            let gives = plan_of(step, true, Some((make, false)), NOBODY).gives;
+            assert_eq!(gives, vec![("XIAOHU_NATIVE_DLSS_LIGHTER", "1")], "{make:?}");
+        }
+        assert!(plan_of(step, false, Some((Make::Other, false)), NOBODY).gives.is_empty());
+        assert!(note_of(step, true, Make::Other, false).is_none());
+        assert!(note_of(step, false, Make::Other, false).is_none());
+        // Fresh install without `settings.ini`: empty card name still follows DXGI vendor.
+        assert_eq!(make_of_with("", true), Make::Older);
+        assert_eq!(make_of_with("", false), Make::Other);
+        assert_eq!(make_of_with("NVIDIA GeForce RTX 5080", true), Make::Nvidia);
+    }
+
+    /// Do not pop up the one-time notice when Faster applied zero switches (e.g. player already chose `dlss_preset`).
+    #[test]
+    fn tells_once_skips_when_zero_switches_were_applied() {
+        assert!(should_tell(1, true, true, true));
+        assert!(!should_tell(1, true, false, true));
+        assert!(!should_tell(0, true, true, true));
+        assert!(!should_tell(1, false, true, true));
+        assert!(!should_tell(1, true, true, false));
     }
 
     /// Where nobody chose, a card has only what ran on its like or is the title's own, and never what may make windows solid to rays.
@@ -403,9 +467,11 @@ mod tests {
         let cards = ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2060", "NVIDIA GeForce RTX 5070", "NVIDIA GeForce GTX 1660 Ti", "AMD Radeon RX 9070 XT", "Intel(R) Arc(TM) B580 Graphics", ""];
         assert_eq!(cards.map(make_of), [Make::Older, Make::Older, Make::Older, Make::Nvidia, Make::Nvidia, Make::Other, Make::Other, Make::Other]);
         let words = |make: Make| PARTS.iter().filter(|part| part.is_in(2) && part.is_by_itself(make, false)).map(|part| part.word).collect::<Vec<_>>();
-        assert_eq!(words(Make::Older), ["model", "further", "slant"]);
-        assert_eq!(words(Make::Nvidia), ["model", "further"]);
-        assert_eq!(words(Make::Other), ["further"]);
+        assert_eq!(words(Make::Older), ["model", "slant"]);
+        assert_eq!(words(Make::Nvidia), ["model"]);
+        assert!(words(Make::Other).is_empty(), "nothing of it goes to another maker's card by itself");
+        assert!(note_of(2, true, Make::Other, false).is_none(), "and nothing is said of it there");
+        assert!(plan(2, true, NOBODY).gives.contains(&("XIAOHU_NATIVE_OPTIMISED_FURTHER", "1")), "who chooses the step has the far things, too");
         for make in [Make::Older, Make::Nvidia, Make::Other] {
             let gives = plan_of(2, make != Make::Other, Some((make, false)), NOBODY).gives;
             assert!(gives.iter().all(|(variable, _)| !variable.contains("CALM_MIP") && !variable.contains("FEWER_LAMP_MAPS")), "{make:?}");

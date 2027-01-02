@@ -15,7 +15,7 @@ Add-NuEnglish @{
 
 function Get-NuBeforePlaceXaml([string]$Part) {
     return @"
-                <StackPanel x:Name="NuBefore${Part}Place" Margin="0,8,0,0" Visibility="Collapsed">
+                <StackPanel x:Name="NuBefore${Part}Place" Margin="0,6,0,0" Visibility="Collapsed">
                   <TextBlock x:Name="NuBefore${Part}PlaceText" Style="{StaticResource NuMuted}" FontSize="13.5"/>
                   <Button x:Name="NuBefore${Part}PlaceBtn" Style="{StaticResource NuBtnGhost}" FontSize="13.5" MinHeight="28" Margin="-1,0,0,0" Padding="0,2" HorizontalAlignment="Left"/>
                 </StackPanel>
@@ -53,9 +53,9 @@ function Connect-NuBeforePlaces {
 function Get-NuBeforeFirstXaml {
     $steps = foreach ($i in 1, 2, 3) {
         @"
-          <Border x:Name="NuBeforeStep$i" Style="{StaticResource NuCard}">
+          <Border x:Name="NuBeforeStep$i" Style="{StaticResource NuCard}" Padding="20,14">
             <DockPanel LastChildFill="True">
-              <WrapPanel x:Name="NuBeforeStep${i}Row" DockPanel.Dock="Bottom" Margin="0,14,0,0">
+              <WrapPanel x:Name="NuBeforeStep${i}Row" DockPanel.Dock="Bottom" Margin="0,10,0,0">
                 <Button x:Name="NuBeforeStep${i}Btn" Style="{StaticResource NuBtn}" Padding="20,8" Margin="0,0,8,0"/>
                 <Button x:Name="NuBeforeStep${i}Btn2" Style="{StaticResource NuBtnGhost}" Padding="12,8"/>
               </WrapPanel>
@@ -69,7 +69,7 @@ function Get-NuBeforeFirstXaml {
                     <TextBlock x:Name="NuBeforeStep${i}State" Style="{StaticResource NuCaps}" FontSize="12.5"/>
                   </StackPanel>
                 </DockPanel>
-                <TextBlock x:Name="NuBeforeStep${i}Text" Style="{StaticResource NuMuted}" Margin="0,10,0,0"/>
+                <TextBlock x:Name="NuBeforeStep${i}Text" Style="{StaticResource NuMuted}" Margin="0,8,0,0"/>
                 <ProgressBar x:Name="NuBeforeStep${i}Bar" Style="{StaticResource NuBar}" Minimum="0" Maximum="100" Margin="0,12,0,0" Visibility="Collapsed"/>
                 <TextBlock x:Name="NuBeforeStep${i}How" Style="{StaticResource NuMuted}" FontSize="13.5" Margin="0,6,0,0" Visibility="Collapsed"/>
 $(if ($i -eq 1) { Get-NuBeforePlaceXaml 'Shaders' })
@@ -83,7 +83,7 @@ $(if ($i -eq 1) { Get-NuBeforePlaceXaml 'Shaders' })
         <UniformGrid x:Name="NuBeforeSteps" Columns="3" Margin="0,0,-16,0">
 $($steps -join "`n")
         </UniformGrid>
-        <DockPanel Margin="0,12,0,8">
+        <DockPanel Margin="0,8,0,4">
           <Button x:Name="NuBeforeFirstClose" DockPanel.Dock="Right" Style="{StaticResource NuBtnGhost}" Margin="0,0,-17,0" VerticalAlignment="Center"/>
           <TextBlock x:Name="NuBeforeFirstExtra" Style="{StaticResource NuCaps}" VerticalAlignment="Center" Text="@@before.first.extra@@"/>
         </DockPanel>

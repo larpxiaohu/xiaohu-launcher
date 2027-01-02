@@ -46,12 +46,25 @@ pub(super) fn go(now: Instant) -> Option<Vec<ID3D12Resource>> {
     })
 }
 
-/// Records what makes the two of the engine's picture, and of its mask if it has one, all of which are at home, before and after.
-pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: Seen, mask: Option<Seen>, size: [u32; 2]) -> Result<[ID3D12Resource; 2], String> {
-    let mut kept = held(&KEPT);
-    // (Behind the lock, as with the guides.)
-    LIGHT_REST.used.store(true, std::sync::atomic::Ordering::Relaxed);
-    let kept = kept.get_or_insert_default();
+/// In-flight `rr_light.hlsl` dispatch whose `Written/Read -> Home` barriers are deferred until the end of the wave.
+pub(super) struct Pending {
+    pub(super) made: [ID3D12Resource; 2],
+    color: ID3D12Resource,
+    mask: Option<ID3D12Resource>,
+}
+
+impl Pending {
+    pub(super) fn push_finish<'a>(&'a self, out: &mut Vec<(&'a ID3D12Resource, Is, Is)>) {
+        out.push((&self.made[0], Is::Written, Is::Home));
+        out.push((&self.made[1], Is::Written, Is::Home));
+        out.push((&self.color, Is::Read, Is::Home));
+        if let Some(mask) = &self.mask {
+            out.push((mask, Is::Read, Is::Home));
+        }
+    }
+}
+
+fn prepare<'a>(kept: &'a mut Kept, device: &ID3D12Device, size: [u32; 2]) -> Result<(&'a mut Pass, &'a [ID3D12Resource; 2]), String> {
     kept.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
     if kept.made.as_ref().is_some_and(|m| m.0 != size) {
         kept.left.extend(kept.made.take().map(|m| (Instant::now(), m.1)));
@@ -64,6 +77,37 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, c
         kept.pass = Some(Pass::new(device, PROGRAM, 3, 2, 2)?);
     }
     let (Some(pass), Some((_, made))) = (&mut kept.pass, &kept.made) else { return Err("no picture for it".into()) };
+    Ok((pass, made))
+}
+
+/// Dispatches `rr_light.hlsl` with batched start barriers, deferring its end barriers so it overlaps with guides/objects.
+pub(super) fn dispatch_lean(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: Seen, mask: Option<Seen>, size: [u32; 2]) -> Result<Pending, String> {
+    let mut kept = held(&KEPT);
+    LIGHT_REST.used.store(true, std::sync::atomic::Ordering::Relaxed);
+    let kept = kept.get_or_insert_default();
+    let (pass, made) = prepare(kept, device, size)?;
+    clock::part("the picture without sparks");
+    let mut start = Vec::with_capacity(4);
+    start.push((color.0, Is::Home, Is::Read));
+    if let Some(m) = mask {
+        start.push((m.0, Is::Home, Is::Read));
+    }
+    start.push((&made[0], Is::Home, Is::Written));
+    start.push((&made[1], Is::Home, Is::Written));
+    barriers(list, &start, &[]);
+    let reads = [Some(color), mask];
+    let writes = [0, 1].map(|i| (&made[i], FORMATS[i]));
+    pass.run(device, list, &[size[0], size[1], u32::from(mask.is_some())], &reads, &writes, size.map(|s| s.div_ceil(8)));
+    Ok(Pending { made: made.clone(), color: color.0.clone(), mask: mask.map(|m| m.0.clone()) })
+}
+
+/// Records what makes the two of the engine's picture, and of its mask if it has one, all of which are at home, before and after.
+pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: Seen, mask: Option<Seen>, size: [u32; 2]) -> Result<[ID3D12Resource; 2], String> {
+    let mut kept = held(&KEPT);
+    // (Behind the lock, as with the guides.)
+    LIGHT_REST.used.store(true, std::sync::atomic::Ordering::Relaxed);
+    let kept = kept.get_or_insert_default();
+    let (pass, made) = prepare(kept, device, size)?;
     clock::part("the picture without sparks");
     let reads = [Some(color), mask];
     reads.iter().flatten().for_each(|t| turn(list, t.0, Is::Home, Is::Read));

@@ -17,12 +17,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{CloseHandle, FILETIME};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
-use windows::core::Interface;
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, GetProcessTimes, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION, WaitForSingleObject};
+use windows::core::{BOOL, Interface};
 
 use crate::d3d::err;
 
@@ -50,6 +50,70 @@ pub(super) fn learnt_nothing(device: &ID3D12Device) -> Result<(), String> {
     // SAFETY: a plain call; there is nothing to signal.
     unsafe { device.SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS, None, None) }
         .map_err(err("what the driver learnt"))
+}
+
+/// Opt-in (`XIAOHU_NATIVE_PC_DRIVER_KEEPS=1`, off by itself): commits D3D12 background shader measurements
+/// (`D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS`, retail-allowed without Developer Mode) after [`MIDPLAY_COMMIT_AFTER`]
+/// of world play and again at clean shutdown before `TerminateProcess`, so driver PGO results can persist to `D3DSCache`.
+pub(super) const KEEPS_SWITCH: &str = "XIAOHU_NATIVE_PC_DRIVER_KEEPS";
+const MIDPLAY_COMMIT_AFTER: Duration = Duration::from_secs(120);
+
+pub(super) fn keeps_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on(KEEPS_SWITCH))
+}
+
+/// Outcome of committing D3D12 background shader measurements.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct KeepOutcome {
+    pub(super) completed: bool,
+    pub(super) further_desired: bool,
+    pub(super) elapsed: Duration,
+}
+
+/// Whether a mid-play commit should fire now (once, after [`MIDPLAY_COMMIT_AFTER`] in the world).
+pub(super) fn should_commit_midplay(world_since: Option<Instant>, now: Instant, committed: bool) -> bool {
+    !committed && world_since.is_some_and(|since| now.saturating_duration_since(since) >= MIDPLAY_COMMIT_AFTER)
+}
+
+/// Tells Direct3D to commit accumulated background shader measurements (`D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS`).
+/// When `wait` is non-zero, waits up to `wait` on `hEventToSignalUponCompletion` for background compilations to finish.
+pub(super) fn commit_learnt(device: &ID3D12Device, wait: Duration) -> Result<KeepOutcome, String> {
+    let device = device.cast::<ID3D12Device6>().map_err(err("a device that learns"))?;
+    let began = Instant::now();
+    let event = if wait.is_zero() {
+        None
+    } else {
+        // SAFETY: plain unnamed auto-reset event creation.
+        Some(unsafe { CreateEventW(None, false, false, None) }.map_err(err("an event for driver shader commit"))?)
+    };
+    let mut further = BOOL::default();
+    // SAFETY: valid device, optional live event handle, and stack-allocated BOOL out-parameter.
+    let res = unsafe {
+        device.SetBackgroundProcessingMode(
+            D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED,
+            D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS,
+            event,
+            Some(&mut further),
+        )
+    };
+    let completed = match (res, event) {
+        (Ok(()), Some(handle)) => {
+            let ms = wait.as_millis().min(u32::MAX as u128) as u32;
+            // SAFETY: valid event handle waited on and closed immediately after.
+            let done = unsafe { WaitForSingleObject(handle, ms) == WAIT_OBJECT_0 };
+            let _ = unsafe { CloseHandle(handle) };
+            done
+        }
+        (Ok(()), None) => false,
+        (Err(e), Some(handle)) => {
+            // SAFETY: close event handle before returning error.
+            let _ = unsafe { CloseHandle(handle) };
+            return Err(err("committing what the driver learnt")(e));
+        }
+        (Err(e), None) => return Err(err("committing what the driver learnt")(e)),
+    };
+    Ok(KeepOutcome { completed, further_desired: further.as_bool(), elapsed: began.elapsed() })
 }
 
 /// A number no start had before, as far as anybody can tell.
@@ -346,8 +410,11 @@ impl Place {
     }
 }
 
-/// The time the threads of this process took that the driver compiles on with behind everybody.
-pub(super) fn behind() -> Duration {
+fn background_ids() -> BTreeSet<u32> {
+    xiaohu_native_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background")).map(|t| t.id()).collect()
+}
+
+fn behind_of(ids: &BTreeSet<u32>) -> Duration {
     let of = |id| {
         // SAFETY: a handle for the one question, closed behind it.
         unsafe {
@@ -360,7 +427,12 @@ pub(super) fn behind() -> Duration {
             Some(Duration::from_nanos((hundreds(kernel) + hundreds(user)) * 100))
         }
     };
-    xiaohu_native_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background")).filter_map(|t| of(t.id())).sum()
+    ids.iter().filter_map(|&id| of(id)).sum()
+}
+
+/// The time the threads of this process took that the driver compiles on with behind everybody.
+pub(super) fn behind() -> Duration {
+    behind_of(&background_ids())
 }
 
 /// Thousandths of a millisecond a second, by the last two looks.
@@ -368,35 +440,45 @@ static LATELY: AtomicU64 = AtomicU64::new(0);
 
 /// Looks at how much those threads do. `last`: what the last look left. (It asks Windows for every thread of the process: not in a frame's way.)
 pub(super) fn look(last: &mut Option<(Instant, Duration)>) {
-    let now = (Instant::now(), behind());
+    let ids = background_ids();
+    let now = (Instant::now(), behind_of(&ids));
     if let Some((when, was)) = last.replace(now) {
         // (One of them may have ended, and its time with it.)
         LATELY.store((now.1.saturating_sub(was).as_secs_f64() / (now.0 - when).as_secs_f64().max(0.001) * 1e6) as u64, Relaxed);
     }
-    aside();
-    efficiency_aside();
+    aside_of(&ids);
+    efficiency_aside_of(&ids);
 }
 
 fn efficiency_wanted(said: Option<&str>) -> bool {
-    said.is_some_and(|v| v.trim() == "1")
+    said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn efficiency_wanted_with(said: Option<&str>, on_wine: bool) -> bool {
+    match said {
+        Some(_) => efficiency_wanted(said),
+        None => !on_wine,
+    }
 }
 
 /// Puts Direct3D background shader-compile threads into Windows efficiency mode (`ThreadPowerThrottling`) without lowering thread priority
-/// (`XIAOHU_NATIVE_DRIVER_EFFICIENCY=1`, off by default). Reduces >50 ms hitches on hybrid/power-limited CPUs.
-fn efficiency_aside() {
+/// (on by default on Windows, off on Wine; `XIAOHU_NATIVE_DRIVER_EFFICIENCY=0` turns it off).
+fn efficiency_aside_of(now: &BTreeSet<u32>) {
+    const SWITCH: &str = "XIAOHU_NATIVE_DRIVER_EFFICIENCY";
     static ON: OnceLock<bool> = OnceLock::new();
     static KNOWN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
-    if !*ON.get_or_init(|| efficiency_wanted(std::env::var("XIAOHU_NATIVE_DRIVER_EFFICIENCY").ok().as_deref())) {
+    let enabled = *ON.get_or_init(|| {
+        efficiency_wanted_with(std::env::var(SWITCH).ok().as_deref(), crate::panels::on_wine())
+    });
+    if !enabled {
         return;
     }
-    let all = xiaohu_native_loader::Thread::others();
-    let now: BTreeSet<u32> = all.iter().filter(|t| t.name().starts_with("D3D Background")).map(|t| t.id()).collect();
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let new = now.iter().filter(|id| !known.contains(*id)).filter(|id| set_efficiency(**id)).count();
     if new > 0 {
-        tracing::info!("PC renderer: {new} background driver threads placed in Windows efficiency mode (XIAOHU_NATIVE_DRIVER_EFFICIENCY=1)");
+        tracing::info!("PC renderer: {new} background driver threads placed in Windows efficiency mode ({SWITCH}=0: not)");
     }
-    *known = now;
+    *known = now.clone();
 }
 
 fn set_efficiency(id: u32) -> bool {
@@ -422,7 +504,16 @@ fn set_efficiency(id: u32) -> bool {
     }
 }
 
-/// What `XIAOHU_NATIVE_DRIVER_THREADS` says: nothing (Windows chooses), or the processors of [`crate::system::cores::aside`], perhaps with their number.
+/// What `XIAOHU_NATIVE_DRIVER_THREADS` says: by default slow cores when `hybrid` is on or the last quarter of `>= 12` usable
+/// processors via [`crate::system::cores::aside`] (soft CPU-set hint, no-op on Wine and `< 12` non-hybrid threads; `=0` turns it off),
+/// or explicit `1`/`on`/`<count>`.
+fn places_with(said: Option<&str>, hybrid: bool, usable: usize) -> Option<Option<usize>> {
+    match said {
+        None if hybrid || usable >= 12 => Some(None),
+        _ => places(said),
+    }
+}
+
 fn places(said: Option<&str>) -> Option<Option<usize>> {
     match said.unwrap_or_default().trim() {
         "1" | "on" => Some(None),
@@ -430,22 +521,26 @@ fn places(said: Option<&str>) -> Option<Option<usize>> {
     }
 }
 
-/// Keeps those threads where they are in few others' way, if it is asked for.
+/// Keeps those threads where they are in few others' way (on by default on hybrids and `>= 12` usable processors; `=0` turns it off).
 ///
 /// They work for minutes, on up to a third of a player's processors, and Windows puts them on the other half of the very cores the engine records on. It is
 /// a wish, and for several processors: held hard to two of them, one that has a lock of the driver's could keep a frame waiting.
-fn aside() {
+fn aside_of(now: &BTreeSet<u32>) {
     static THERE: OnceLock<Vec<u32>> = OnceLock::new();
     static KNOWN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
-    let there = THERE.get_or_init(|| match places(std::env::var("XIAOHU_NATIVE_DRIVER_THREADS").ok().as_deref()) {
-        Some(last) => crate::system::cores::aside(last),
+    let there = THERE.get_or_init(|| match places_with(
+        std::env::var("XIAOHU_NATIVE_DRIVER_THREADS").ok().as_deref(),
+        crate::system::cores::hybrid_on(),
+        xiaohu_native_core::processors::usable(),
+    ) {
+        Some(Some(last)) => crate::system::cores::aside(Some(last)),
+        Some(None) if crate::system::cores::hybrid_on() => crate::system::cores::slow().to_vec(),
+        Some(None) => crate::system::cores::aside(None),
         None => Vec::new(),
     });
     if there.is_empty() {
         return;
     }
-    let all = xiaohu_native_loader::Thread::others();
-    let now: BTreeSet<u32> = all.iter().filter(|t| t.name().starts_with("D3D Background")).map(|t| t.id()).collect();
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let new = now.iter().filter(|id| !known.contains(*id)).filter(|id| crate::system::cores::puts_aside(**id, there)).count();
     if new > 0 {
@@ -453,7 +548,7 @@ fn aside() {
         tracing::info!("PC renderer: {new} threads the driver compiles with beside the game keep to {on} processors (XIAOHU_NATIVE_DRIVER_THREADS=0: to none)");
     }
     // (Not more than there are now: Windows gives a number again to another thread.)
-    *known = now;
+    *known = now.clone();
 }
 
 /// How many milliseconds they worked in a second.
@@ -532,10 +627,20 @@ mod tests {
     use crate::render::testgpu::Gpu;
 
     #[test]
-    fn driver_efficiency_switch_is_off_by_default() {
+    fn driver_efficiency_and_threads_defaults_isolate_background_compiler() {
         assert!(!efficiency_wanted(None) && !efficiency_wanted(Some("0")) && !efficiency_wanted(Some("")));
-        assert!(efficiency_wanted(Some("1")) && efficiency_wanted(Some(" 1 ")));
+        assert!(efficiency_wanted(Some("1")) && efficiency_wanted(Some(" 1 ")) && efficiency_wanted(Some("on")));
+        assert!(efficiency_wanted_with(None, false) && !efficiency_wanted_with(None, true));
+        assert!(!efficiency_wanted_with(Some("0"), false) && !efficiency_wanted_with(Some("off"), false));
+        assert!(efficiency_wanted_with(Some("1"), true));
         assert!(!set_efficiency(0));
+        assert_eq!(places_with(None, false, 8), None);
+        assert_eq!(places_with(None, false, 12), Some(None));
+        assert_eq!(places_with(None, false, 16), Some(None));
+        assert_eq!(places_with(None, true, 8), Some(None));
+        assert_eq!(places_with(Some("0"), false, 16), None);
+        assert_eq!(places_with(Some("0"), true, 20), None);
+        assert_eq!(places_with(Some("4"), true, 20), Some(Some(4)));
     }
 
     #[test]
@@ -590,6 +695,21 @@ mod tests {
         let Some(gpu) = Gpu::get() else { return };
         // (Without Windows' developer mode. To keep it from learning at all would take that.)
         assert_eq!(learnt_nothing(&gpu.device), Ok(()));
+    }
+
+    #[test]
+    fn what_the_driver_learnt_may_be_committed() {
+        if std::env::var_os(KEEPS_SWITCH).is_none() {
+            assert!(!keeps_wanted(), "off by itself");
+        }
+        let t0 = Instant::now();
+        assert!(!should_commit_midplay(None, t0 + MIDPLAY_COMMIT_AFTER, false));
+        assert!(!should_commit_midplay(Some(t0), t0 + MIDPLAY_COMMIT_AFTER - Duration::from_secs(1), false));
+        assert!(should_commit_midplay(Some(t0), t0 + MIDPLAY_COMMIT_AFTER, false));
+        assert!(!should_commit_midplay(Some(t0), t0 + MIDPLAY_COMMIT_AFTER, true));
+        let Some(gpu) = Gpu::get() else { return };
+        // Retail-allowed without Developer Mode.
+        assert!(commit_learnt(&gpu.device, Duration::from_secs(2)).is_ok());
     }
 
     #[test]

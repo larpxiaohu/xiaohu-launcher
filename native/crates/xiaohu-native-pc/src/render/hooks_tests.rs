@@ -199,6 +199,10 @@ const INSISTS_CODE: &[u8] =
 /// The end of the function that says how many materials rays may hit fit in a frame (`mov eax, 0x2000`, `ret`), how many there are, and the limits' page.
 const FIT: usize = 0x4EE_01C7;
 const FIT_CODE: &[u8] = &[0xB8, 0x00, 0x20, 0x00, 0x00, 0xC3];
+const ROOM_LEAST: usize = 0x325_E763;
+const ROOM_LEAST_CODE: &[u8] = &[0x48, 0xC7, 0x05, 0x72, 0x20, 0x1C, 0x05, 0x00, 0x00, 0xA0, 0x0F];
+const ROOM: usize = 0x325_E7E1;
+const ROOM_CODE: &[u8] = &[0xB8, 0x00, 0x00, 0xA0, 0x0F];
 const MATERIALS_USED: usize = 0x840_D918;
 const BYTES_MOST: usize = 0x842_07F0;
 
@@ -295,7 +299,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     assert_eq!(functions.len(), 85);
     // (The engine's allocator is only called: it goes on to the test's.)
     let there = [&[0x48, 0xB8][..], &(memory as *const () as usize).to_le_bytes(), &[0xFF, 0xE0]].concat();
-    let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (COMES_WITH, COMES_WITH_CODE, false), (HAS_GEOMETRY, HAS_GEOMETRY_CODE, false), (INSISTS, INSISTS_CODE, false), (FIT, FIT_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
+    let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (COMES_WITH, COMES_WITH_CODE, false), (HAS_GEOMETRY, HAS_GEOMETRY_CODE, false), (INSISTS, INSISTS_CODE, false), (FIT, FIT_CODE, false), (ROOM_LEAST, ROOM_LEAST_CODE, false), (ROOM, ROOM_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
     let all = [all, on256::places().into_iter().map(|(place, was)| (place, was, false)).collect()].concat();
     let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, MATERIALS_USED, BYTES_MOST]);
     BASE.store(base, Relaxed);
@@ -806,4 +810,10 @@ fn a_list_goes_on_where_the_engine_only_sorts_its_own() {
     // They go on only where somebody says so.
     assert_eq!([None, Some("1"), Some(" on "), Some("2"), Some("3")].map(hooks::goes_on_as), [3, 1, 1, 2, 3]);
     assert_eq!([Some("0"), Some(" 0 "), Some("Off"), Some("")].map(hooks::goes_on_as), [0; 4]);
+    // `LISTS_OVER_NOTES` skips ending at `which == 4` (`Order::Note`) only under `goes_on == 3` (where signals/batch ends are held).
+    assert!(!hooks::ends_there_with(4, true, 3, false, true));
+    assert!(hooks::ends_there_with(4, true, 3, false, false));
+    assert!(hooks::ends_there_with(4, true, 0, false, true), "explicit off / PART_AGAIN fallback still ends");
+    assert!(hooks::ends_there_with(4, true, 1, false, true), "mode 1 without holds_signals still ends");
+    assert!(hooks::ends_there_with(2, true, 0, true, true), "which == 2 unaffected by over_notes");
 }

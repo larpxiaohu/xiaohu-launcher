@@ -214,6 +214,9 @@ $CameraSuiteReleasesApiUrl = 'https://api.github.com/repos/larpxiaohu/replay-edi
 $CameraSuiteReleasesPageUrl = 'https://github.com/larpxiaohu/replay-editor/releases'
 $CameraSuiteCheckIniKey = 'camera_suite_last_check_utc'
 $UpdateCheckIntervalHours = 24.0
+$UpdateCheckCooldownMinutes = 10.0
+$UpdateCheckHourlyMinutes = 60.0
+$UpdateAutoTimeoutMs = 6000
 
 # Keys managed by the F1 menu: populated dynamically from `victory.exe settings-schema` (never hand-copied).
 $script:ManagedKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -2734,6 +2737,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
     ))
     $isAmdGpu = [bool]($GpuName -and (Get-Command Test-AmdCard -ErrorAction SilentlyContinue) -and (Test-AmdCard $GpuName))
     $notNvidia = $isIntelGpu -or $isAmdGpu
+    $extraNotNvidia = [bool](($SixtyGpu -and $SixtyGpu -notmatch 'NVIDIA|GeForce|Quadro|TITAN|Tesla') -or (-not $SixtyGpu -and $notNvidia))
     # Native offers XeSS as a frame generator where the card has Shader Model 6.4 and libxess_fg.dll + libxell.dll exist, and without the
     # files on the cards it is meant for (Get-NativeXessKind: RTX 20 and 30, GTX 16, a Radeon before the RX 9000, Intel): there PLAY asks
     # and fetches them from Intel.
@@ -2775,6 +2779,8 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             if ($isGtx16 -and $sid -in @('dlss_preset', 'mfg_unlocker', 'ray_tracing', 'dlss_rr_shadows', 'steady_shadows', 'indoor_light', 'reflection_rays')) { continue }
             # On by themselves on every maker's card but Intel's (victory.exe: brain::on_by_itself).
             if ($isIntelGpu -and $sid -in @('adaptive_frame', 'neural_forecast')) { $s = $s | Select-Object -Property *; $s.default = 'off' }
+            # "Extra fps" defaults to Faster on NVIDIA alone; on Radeon and Intel "Faster" does nothing and defaults to Off.
+            if ($sid -eq 'extra_fps' -and $extraNotNvidia) { $s = $s | Select-Object -Property *; $s.default = 'off' }
             # On by itself by the card's series, until a run with it lost the card or its start ended.
             $radeonEnded = ''
             if ($sid -eq 'radeon_fast') {
@@ -2881,7 +2887,17 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
                 Page          = $pageId
                 Section       = if ($s.section) { [string]$s.section } else { '' }
                 Label         = (Resolve-LocaleText $msgs ([string]$s.label_key) ([string]$s.label_fallback))
-                About         = if ($isNativeEngine -and $sid -eq 'reflex') { Get-ReflexAbout ([string]$LocaleInfo.Tag) } else { (Resolve-LocaleText $msgs ([string]$s.about_key) ([string]$s.about_fallback)) }
+                About         = if ($isNativeEngine -and $sid -eq 'reflex') {
+                    Get-ReflexAbout ([string]$LocaleInfo.Tag)
+                } elseif ($sid -eq 'extra_fps' -and $extraNotNvidia) {
+                    $ab = Resolve-LocaleText $msgs ([string]$s.about_key) ([string]$s.about_fallback)
+                    $fasterWord = Resolve-LocaleText $msgs 'menu.choice.extra_faster' 'Faster'
+                    $offWord = Format-TitleCaseChoice (Resolve-LocaleText $msgs 'menu.choice.off' 'Off')
+                    $atLast = if ($fasterWord) { $ab.LastIndexOf($fasterWord, [StringComparison]::Ordinal) } else { -1 }
+                    if ($atLast -ge 0) { $ab.Substring(0, $atLast) + $offWord + $ab.Substring($atLast + $fasterWord.Length) } else { $ab }
+                } else {
+                    (Resolve-LocaleText $msgs ([string]$s.about_key) ([string]$s.about_fallback))
+                }
                 Hint          = if ($radeonEnded) { Get-RadeonFastNote $radeonEnded } else { '' }
                 Many          = ''   # (beside 3x and more of frame generation: Get-FgManySaid)
                 Key           = [string]$s.key
@@ -3309,7 +3325,7 @@ function Get-SelfTestSchemaFixture {
       "id": "reflection_rays", "page": "xiaohu", "section": "visual",
       "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
       "label_key": "setting.reflection_rays.label", "label_fallback": "Ray-traced reflections",
-      "about_key": "setting.reflection_rays.about", "about_fallback": "Reflections on glass, car paint, wet streets and water. Better: more rays, sharp and calm while you stand or turn slowly; up to 1 ms a frame, 2 in rain. Best: also a ray for every pixel of glass and water; up to 3 ms more; cards from 10 GB. Ray Reconstruction: Best, cleaned by NVIDIA's DLSS, sharp while you move too; costs clearly more fps and card memory; RTX cards from 12 GB with DLSS; run Get-NVIDIA-DLSS.cmd once. Takes effect after a restart. Needs ray tracing.",
+      "about_key": "setting.reflection_rays.about", "about_fallback": "Reflections on glass, car paint, wet streets and water. Better: more rays, sharp and calm while you stand or turn slowly; up to 1 ms a frame, 2 in rain. Best: also a ray for every pixel of glass and water; up to 3 ms more; cards from 10 GB. Ray Reconstruction: clearer reflections and light with ray tracing, but it takes a lot of the graphics card - about 4 ms a frame on an RTX 4070 at 1440p (51 instead of 64 fps there; with DLSS on Balanced it was 58); if the game runs slowly, turn this off first. RTX cards from 12 GB with DLSS; run Get-NVIDIA-DLSS.cmd once. Takes effect after a restart. Needs ray tracing.",
       "key": "XIAOHU_REFL_RAYS_HIGH", "read_keys": ["XIAOHU_REFL_RAYS_HIGH", "VICTORY_REFL_RAYS_HIGH"],
       "kind": "choice", "default": "normal", "restart_needed": true,
       "values": [
@@ -4563,18 +4579,28 @@ function Compare-UpdateVersion([string]$LocalVersion, [string]$RemoteTag) {
 # It neither offers nor takes an update, of Xiaohu or of the camera suite, and Compare-UpdateVersion offers it to nobody.
 function Test-IsTestBuild([string]$Version) { return $Version -match '-amd\d*$' }
 
-function Test-ShouldAutoCheckUpdate([hashtable]$Ini, [DateTime]$NowUtc = ([DateTime]::UtcNow), [string]$Key = $UpdateCheckIniKey) {
-    if ($null -eq $Ini -or -not $Ini.ContainsKey($Key)) { return $true }
-    $raw = [string]$Ini[$Key]
-    if (-not $raw -or -not $raw.Trim()) { return $true }
-    $last = [DateTime]::MinValue
-    $styles = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
-    if (-not [DateTime]::TryParse($raw.Trim(), [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$last)) {
-        return $true
-    }
+function Test-ShouldAutoCheckUpdate([hashtable]$Ini, [DateTime]$NowUtc = ([DateTime]::UtcNow), [string]$Key = $UpdateCheckIniKey, [double]$IntervalMinutes = -1.0, [Nullable[DateTime]]$MemoryLastUtc = $null) {
+    $cooldown = if ($UpdateCheckCooldownMinutes -gt 0) { [double]$UpdateCheckCooldownMinutes } else { 10.0 }
+    $dailyHours = if ($UpdateCheckIntervalHours -gt 0) { [double]$UpdateCheckIntervalHours } else { 24.0 }
+    $limitMin = if ($IntervalMinutes -ge 0) { $IntervalMinutes } elseif ($Key -eq $UpdateCheckIniKey) { $cooldown } else { $dailyHours * 60.0 }
     $now = $NowUtc.ToUniversalTime()
-    if ($last -gt $now.AddHours(1)) { return $true }
-    return (($now - $last).TotalHours -ge $UpdateCheckIntervalHours)
+    $best = $null
+    if ($null -ne $MemoryLastUtc) {
+        $mem = ([DateTime]$MemoryLastUtc).ToUniversalTime()
+        if ($mem -le $now.AddHours(1)) { $best = $mem }
+    }
+    if ($null -ne $Ini -and $Ini.ContainsKey($Key)) {
+        $raw = [string]$Ini[$Key]
+        if ($raw -and $raw.Trim()) {
+            $last = [DateTime]::MinValue
+            $styles = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
+            if ([DateTime]::TryParse($raw.Trim(), [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$last) -and $last -le $now.AddHours(1)) {
+                if ($null -eq $best -or $last -gt $best) { $best = $last }
+            }
+        }
+    }
+    if ($null -eq $best) { return $true }
+    return (($now - $best).TotalMinutes -ge $limitMin)
 }
 
 function Set-LastUpdateCheckUtc([string]$Dir, [DateTime]$Utc = ([DateTime]::UtcNow), [string]$Key = $UpdateCheckIniKey) {
@@ -4584,13 +4610,24 @@ function Set-LastUpdateCheckUtc([string]$Dir, [DateTime]$Utc = ([DateTime]::UtcN
     return $h[$Key]
 }
 
-# The date to write down after a look for updates; $null: none. Only an answer "nothing newer" counts for a day. After a
-# look that failed (offline, GitHub said no) the next start looks again, and so it does while an update waits: "Later",
-# a download broken off or a window closed hides the offer for this session, not until tomorrow.
+# The date to write down after a look for updates; $null: none. Only an answer "nothing newer" rests for the cooldown
+# window (10 minutes, so restarts do not burn GitHub's 60/hr limit). After a look that failed (offline, GitHub said no)
+# or while an update waits ("Later" hides it for this session, not for good), the next start looks again at once.
 function Get-UpdateCheckStamp($Res, [DateTime]$NowUtc = ([DateTime]::UtcNow)) {
     if (-not $Res -or -not $Res.Ok) { return $null }
-    if ($Res.HasUpdate) { return $NowUtc.AddHours(-$UpdateCheckIntervalHours) }
+    $cooldown = if ($UpdateCheckCooldownMinutes -gt 0) { [double]$UpdateCheckCooldownMinutes } else { 10.0 }
+    if ($Res.HasUpdate) { return $NowUtc.AddMinutes(-$cooldown) }
     return $NowUtc
+}
+
+function Get-UpdateOfferTitle([string]$Version) {
+    $clean = "$Version".Trim().TrimStart('v', 'V')
+    if (-not $clean) { return 'Xiaohu update available' }
+    return "Xiaohu $clean is out. Download now?"
+}
+
+function Test-UpdateOfferDismissed([string]$DismissedVersion, [string]$RemoteVersion) {
+    return [bool]($DismissedVersion -and $RemoteVersion -and $DismissedVersion -ceq $RemoteVersion)
 }
 
 function Select-ReleaseUpdateAssets($ReleaseObj) {
@@ -4643,9 +4680,10 @@ function Invoke-UpdateHttpGetText {
     param(
         [Parameter(Mandatory)][string]$Url,
         [string]$UserAgent = $UpdateUserAgent,
-        [int]$TimeoutMs = 15000,
+        [int]$TimeoutMs = 0,
         [scriptblock]$HttpGet = $null
     )
+    if ($TimeoutMs -le 0) { $TimeoutMs = if ($UpdateCheckTimeoutMs -gt 0) { [int]$UpdateCheckTimeoutMs } else { 15000 } }
     $headers = @{ 'User-Agent' = $UserAgent; 'Accept' = 'application/vnd.github+json' }
     if ($null -ne $HttpGet) {
         try {
@@ -4656,6 +4694,7 @@ function Invoke-UpdateHttpGetText {
             return @{ Ok = $false; StatusCode = 0; Body = ''; Offline = $true; Error = "Offline or unable to reach GitHub: $($_.Exception.Message)" }
         }
     }
+    $req = $null; $resp = $null
     try {
         try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
         $req = [System.Net.HttpWebRequest]::Create($Url)
@@ -4667,15 +4706,22 @@ function Invoke-UpdateHttpGetText {
         $req.AllowAutoRedirect = $true
         # A proxy that asks for the Windows sign-in gets it, as the browser gives it.
         try { if ($req.Proxy) { $req.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } } catch { }
-        $resp = $req.GetResponse()
+        $task = $req.GetResponseAsync()
         try {
-            $code = [int]$resp.StatusCode
-            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
-            try { $body = $sr.ReadToEnd() } finally { $sr.Dispose() }
-            return @{ Ok = ($code -ge 200 -and $code -lt 300); StatusCode = $code; Body = $body; Offline = $false; Error = '' }
-        } finally {
-            $resp.Dispose()
+            if (-not $task.Wait($TimeoutMs)) {
+                try { $req.Abort() } catch { }
+                return @{ Ok = $false; StatusCode = 0; Body = ''; Offline = $true; Error = 'Offline or unable to reach GitHub. Check your internet connection and try again.' }
+            }
+            $resp = $task.Result
+        } catch {
+            for ($e = $_.Exception; $null -ne $e -and $e -isnot [System.Net.WebException]; $e = $e.InnerException) { }
+            if ($null -ne $e) { throw $e }
+            throw
         }
+        $code = [int]$resp.StatusCode
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
+        try { $body = $sr.ReadToEnd() } finally { $sr.Dispose() }
+        return @{ Ok = ($code -ge 200 -and $code -lt 300); StatusCode = $code; Body = $body; Offline = $false; Error = '' }
     } catch [System.Net.WebException] {
         $we = $_.Exception
         $httpCode = 0
@@ -4694,6 +4740,8 @@ function Invoke-UpdateHttpGetText {
         return @{ Ok = $false; StatusCode = 0; Body = ''; Offline = $true; Error = 'Offline or unable to reach GitHub. Check your internet connection and try again.' }
     } catch {
         return @{ Ok = $false; StatusCode = 0; Body = ''; Offline = $true; Error = "Offline or unable to reach GitHub ($($_.Exception.Message))." }
+    } finally {
+        if ($null -ne $resp) { try { $resp.Dispose() } catch { } }
     }
 }
 
@@ -4732,14 +4780,16 @@ function Resolve-LatestReleaseByRedirect {
     param(
         [string]$LatestPageUrl = $UpdateLatestPageUrl,
         [string]$UserAgent = $UpdateUserAgent,
-        [int]$TimeoutMs = 15000,
+        [int]$TimeoutMs = 0,
         [scriptblock]$HttpRedirect = $null
     )
+    if ($TimeoutMs -le 0) { $TimeoutMs = if ($UpdateCheckTimeoutMs -gt 0) { [int]$UpdateCheckTimeoutMs } else { 15000 } }
     $loc = ''
     if ($null -ne $HttpRedirect) {
         try { $loc = [string](& $HttpRedirect $LatestPageUrl $UserAgent $TimeoutMs) }
         catch { return @{ Ok = $false; Offline = $true; Error = "Offline or unable to reach GitHub ($($_.Exception.Message))." } }
     } else {
+        $req = $null; $resp = $null
         try {
             try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
             $req = [System.Net.HttpWebRequest]::Create($LatestPageUrl)
@@ -4749,12 +4799,18 @@ function Resolve-LatestReleaseByRedirect {
             $req.ReadWriteTimeout = $TimeoutMs
             $req.AllowAutoRedirect = $false
             try { if ($req.Proxy) { $req.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } } catch { }
+            $task = $req.GetResponseAsync()
             try {
-                $resp = $req.GetResponse()
-                try { $loc = [string]$resp.Headers['Location'] } finally { $resp.Dispose() }
-            } catch [System.Net.WebException] {
-                if ($_.Exception.Response -is [System.Net.HttpWebResponse]) {
-                    $r = $_.Exception.Response
+                if (-not $task.Wait($TimeoutMs)) {
+                    try { $req.Abort() } catch { }
+                    return @{ Ok = $false; Offline = $true; Error = 'Offline or unable to reach GitHub.' }
+                }
+                $resp = $task.Result
+                $loc = [string]$resp.Headers['Location']
+            } catch {
+                for ($e = $_.Exception; $null -ne $e -and $e -isnot [System.Net.WebException]; $e = $e.InnerException) { }
+                if ($null -ne $e -and $e.Response -is [System.Net.HttpWebResponse]) {
+                    $r = $e.Response
                     try { $loc = [string]$r.Headers['Location'] } finally { $r.Dispose() }
                 } else {
                     throw
@@ -4762,6 +4818,8 @@ function Resolve-LatestReleaseByRedirect {
             }
         } catch {
             return @{ Ok = $false; Offline = $true; Error = "Offline or unable to reach GitHub ($($_.Exception.Message))." }
+        } finally {
+            if ($null -ne $resp) { try { $resp.Dispose() } catch { } }
         }
     }
     if ($loc -notmatch '/releases/tag/([^/?#]+)$') {
@@ -6749,6 +6807,22 @@ function Test-WishParts([scriptblock]$check) {
         $envPlan = Get-WishPlan 'fps' (& $pc 'NVIDIA GeForce RTX 5080' 16303 32500 'AMD Ryzen 7 9800X3D' 16) $free
         Remove-Item Env:XIAOHU_HW_RT
         & $check (-not $envPlan.Set.Contains('rt') -and $envPlan.Kept -contains 'rt') 'a switch of the window that started the launcher stays too'
+        # Native Smoother sets Extra fps to Fastest on GeForce, Radeon, Intel and 6 GB cards; Balanced/Prettier take it back; player's own choice wins.
+        $natCards = @((& $pc 'NVIDIA GeForce RTX 4070' 12010 31820 'AMD Ryzen 7 9800X3D' 16), (& $pc 'AMD Radeon RX 9070 XT' 16304 32500 'AMD Ryzen 7 9800X3D' 16), (& $pc 'Intel(R) Arc(TM) B580 Graphics' 12216 32500 'Intel Core i5-12400F' 12), (& $pc 'NVIDIA GeForce RTX 3050 6GB Laptop GPU' 5996 16100 'Intel Core i5-12450HX' 12))
+        $natBad = @(foreach ($np in $natCards) {
+                $np.Native = $true
+                $pf = Get-WishPlan 'fps' $np $free; $pb = Get-WishPlan 'balanced' $np $free; $pp = Get-WishPlan 'picture' $np $free
+                if ($pf.Set['extra'] -cne '2' -or $pb.Set.Contains('extra') -or $pp.Set.Contains('extra')) { "$($np.Gpu): $($pf.Set['extra'])" }
+                if (-not ($pf.Parts | Where-Object { $_.Key -eq 'p_extra' })) { "$($np.Gpu): no p_extra" }
+            })
+        $nat4070 = $natCards[0]
+        $natOwn = New-WishState (& $e @('XIAOHU_EXTRA_FPS=2')) @{ own = 'XIAOHU_EXTRA_FPS:2' }
+        $natBackBal = Get-WishChanges (Get-WishPlan 'balanced' $nat4070 $natOwn).Set $natOwn -Whole
+        $natBackPic = Get-WishChanges (Get-WishPlan 'picture' $nat4070 $natOwn).Set $natOwn -Whole
+        $natHandFile = New-WishState (& $e @('XIAOHU_EXTRA_FPS=0')) @{}
+        $natHandF1 = New-WishState @() @{} @{ extra_fps = '1' }
+        $natKeepOk = -not (Get-WishPlan 'fps' $nat4070 $natHandFile).Set.Contains('extra') -and -not (Get-WishPlan 'fps' $nat4070 $natHandF1).Set.Contains('extra') -and ((@(Get-WishStays 'fps' $nat4070 $natHandF1)) -contains 'extra')
+        & $check (-not $natBad.Count -and $natBackBal['XIAOHU_EXTRA_FPS'] -ceq '-' -and $natBackPic['XIAOHU_EXTRA_FPS'] -ceq '-' -and $natKeepOk) "Native Smoother sets Extra fps to Fastest on all cards, Balanced/Prettier clear it, and player choice wins ($($natBad -join '; '))"
 
         # Written, marked, answered anew, and taken back: byte for byte, also a file with a byte-order mark and odd line ends.
         $bytes = [byte[]](@(0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes("# mine`nXIAOHU_LANGUAGE=de`r`n`r`n  VICTORY_REFLEX = on `nXIAOHU_LANGUAGE=en"))
@@ -6842,10 +6916,10 @@ function Test-WishParts([scriptblock]$check) {
         $nat = & $pc 'NVIDIA GeForce RTX 4070' 12010 32500 'AMD Ryzen 5 5600X' 12; $nat.Native = $true
         $natGot = @('fps', 'balanced', 'picture' | ForEach-Object { & $flat (Get-WishPlan $_ $nat $free).Set }) -join '|'
         $natSlow = & $pc 'NVIDIA GeForce RTX 3060' 12010 32500 'AMD Ryzen 5 5600X' 12; $natSlow.Native = $true
-        & $check ((& $flat (Get-WishPlan 'fps' $natSlow $free).Set) -ceq 'scale=performance cap=60' -and -not (& $pc 'NVIDIA GeForce RTX 4080 Laptop GPU' 12010 32500 '' 16).Brisk) "more fps draws less only where the card needs it"
+        & $check ((& $flat (Get-WishPlan 'fps' $natSlow $free).Set) -ceq 'scale=performance cap=60 extra=2' -and -not (& $pc 'NVIDIA GeForce RTX 4080 Laptop GPU' 12010 32500 '' 16).Brisk) "more fps draws less only where the card needs it"
         $natOwn = Get-WishPlan 'balanced' $nat (& $of @('XIAOHU_WEAK_CPU=1') @{ own = 'XIAOHU_WEAK_CPU:1' })
         $natHow = @(@('slow', 'cpu', @()), @('stutter', 'cpu', @()), @('slow', 'card', @($fast)) | ForEach-Object { $o = Get-HowOffer $_[0] (& $limit $_[1]) @() $nat (& $of $_[2] $(if ($_[2].Count) { $fastOwn } else { @{} })); "$(& $flat $o.Set)$($o.End.Key)" }) -join '|'
-        & $check ($natGot -ceq 'scale=balanced cap=60||scale=quality rt=1' -and $natOwn.Set['weak'] -eq '1' -and @($natOwn.Parts | Where-Object { $_.Key -eq 'p_weak' }).Count -eq 0 -and $natOwn.Why.Key -ne 'w_cpu' -and $natHow -ceq 'e_cpu|e_cpu|e_card') "Native is neither given nor offered what only Classic has (got $natGot; $natHow)"
+        & $check ($natGot -ceq 'scale=balanced cap=60 extra=2||scale=quality rt=1' -and $natOwn.Set['weak'] -eq '1' -and @($natOwn.Parts | Where-Object { $_.Key -eq 'p_weak' }).Count -eq 0 -and $natOwn.Why.Key -ne 'w_cpu' -and $natHow -ceq 'e_cpu|e_cpu|e_card') "Native is neither given nor offered what only Classic has (got $natGot; $natHow)"
     } finally {
         foreach ($n in $wEnv.Keys) { Set-Item "Env:$n" $wEnv[$n] }
         Remove-Item -LiteralPath $wDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -7691,10 +7765,10 @@ function Invoke-SelfTestHeadless {
             (Get-MemoryChannelAdvice @(& $stick 'BANK 0' 'Onboard' 12 35)), (Get-MemoryChannelAdvice @(& $stick 'BANK 0' 'Onboard' 0)), (Get-MemoryChannelAdvice @()))
         & $check (@($chQuiet | Where-Object { $_ }).Count -eq 0) 'Get-MemoryChannelAdvice is quiet for two channels, unclear slot names and soldered memory'
         $rpl = 'Intel64 Family 6 Model 183 Stepping 1'
-        & $check ((Get-IntelMicrocodeAdvice '13th Gen Intel(R) Core(TM) i7-13700K' $rpl 0x11D) -like '*microcode (0x11D)*0x12B*BIOS*' -and (Get-IntelMicrocodeAdvice 'Intel(R) Core(TM) i5-14600' $rpl 0x129)) 'Get-IntelMicrocodeAdvice names old microcode on 13th and 14th generation desktop processors'
-        $mcQuiet = @((Get-IntelMicrocodeAdvice 'Intel(R) Core(TM) i9-14900K' $rpl 0x12B), (Get-IntelMicrocodeAdvice 'Intel(R) Core(TM) i9-14900K' $rpl 0), (Get-IntelMicrocodeAdvice 'Intel(R) Core(TM) i9-14900HX' $rpl 0x11D),
+        & $check ((Get-IntelMicrocodeAdvice '13th Gen Intel(R) Core(TM) i7-13700K' $rpl 0x11D) -like '*microcode (0x11D)*0x12F*BIOS*' -and (Get-IntelMicrocodeAdvice 'Intel(R) Core(TM) i5-14600' $rpl 0x12B)) 'Get-IntelMicrocodeAdvice names old microcode (below 0x12F) on 13th and 14th generation desktop processors'
+        $mcQuiet = @((Get-IntelMicrocodeAdvice 'Intel(R) Core(TM) i9-14900K' $rpl 0x12F), (Get-IntelMicrocodeAdvice 'Intel(R) Core(TM) i9-14900K' $rpl 0), (Get-IntelMicrocodeAdvice 'Intel(R) Core(TM) i9-14900HX' $rpl 0x11D),
             (Get-IntelMicrocodeAdvice '12th Gen Intel(R) Core(TM) i7-12700K' 'Intel64 Family 6 Model 151 Stepping 2' 0x26), (Get-IntelMicrocodeAdvice 'AMD Ryzen 7 9800X3D 8-Core Processor' 'AMD64 Family 26 Model 68 Stepping 0' 0x0B404032))
-        & $check (@($mcQuiet | Where-Object { $_ }).Count -eq 0 -and (ConvertFrom-MicrocodeBytes ([byte[]](0, 0, 0, 0, 0x2B, 1, 0, 0))) -eq 0x12B -and (ConvertFrom-MicrocodeBytes ([byte[]](0x2B, 1, 0, 0))) -eq 0x12B -and (ConvertFrom-MicrocodeBytes $null) -eq 0) 'Get-IntelMicrocodeAdvice is quiet with new microcode, laptops, other processors; both registry forms are read'
+        & $check (@($mcQuiet | Where-Object { $_ }).Count -eq 0 -and (ConvertFrom-MicrocodeBytes ([byte[]](0, 0, 0, 0, 0x2F, 1, 0, 0))) -eq 0x12F -and (ConvertFrom-MicrocodeBytes ([byte[]](0x2F, 1, 0, 0))) -eq 0x12F -and (ConvertFrom-MicrocodeBytes $null) -eq 0) 'Get-IntelMicrocodeAdvice is quiet with new microcode, laptops, other processors; both registry forms are read'
         $chkPc = $chk6Read.Clone(); $chkPc.MemoryChannel = $chOne; $chkPc.Microcode = 'Processor: test'; $chkPc.SmartAppControl = $true
         $chkPcLines = @(Format-LaunchChecks $chkPc $false 16384 $false '')
         & $check ($chkPcLines.Count -eq 3 -and $chkPcLines[0] -like 'Smart App Control is on:*' -and $chkPcLines[1] -eq 'Processor: test' -and $chkPcLines[2] -eq $chOne) 'Format-LaunchChecks says Smart App Control, old microcode and single channel memory'
@@ -9352,11 +9426,14 @@ function Invoke-SelfTestHeadless {
         Write-LauncherIni $updIniDir @{ mode = '5' }
         $tNow = [DateTime]::SpecifyKind([DateTime]::new(2026, 12, 9, 18, 0, 0), [DateTimeKind]::Utc)
         & $check (Test-ShouldAutoCheckUpdate (Read-LauncherIni $updIniDir) $tNow) 'auto-update check runs when launcher.ini has no prior timestamp'
-        $null = Set-LastUpdateCheckUtc $updIniDir $tNow.AddHours(-3)
+        $null = Set-LastUpdateCheckUtc $updIniDir $tNow.AddMinutes(-3)
         $uIni1 = Read-LauncherIni $updIniDir
-        & $check ($uIni1['mode'] -eq '5' -and (-not (Test-ShouldAutoCheckUpdate $uIni1 $tNow))) 'auto-update check skips within 24 hours and preserves launcher.ini mode'
-        $null = Set-LastUpdateCheckUtc $updIniDir $tNow.AddHours(-25)
-        & $check (Test-ShouldAutoCheckUpdate (Read-LauncherIni $updIniDir) $tNow) 'auto-update check runs again after 24 hours'
+        & $check ($uIni1['mode'] -eq '5' -and (-not (Test-ShouldAutoCheckUpdate $uIni1 $tNow))) 'auto-update check skips within 10 minutes and preserves launcher.ini mode'
+        $null = Set-LastUpdateCheckUtc $updIniDir $tNow.AddMinutes(-11)
+        & $check (Test-ShouldAutoCheckUpdate (Read-LauncherIni $updIniDir) $tNow) 'auto-update check runs again after 10 minutes'
+        $null = Set-LastUpdateCheckUtc $updIniDir $tNow.AddHours(-3) $CameraSuiteCheckIniKey
+        & $check ((-not (Test-ShouldAutoCheckUpdate (Read-LauncherIni $updIniDir) $tNow $CameraSuiteCheckIniKey)) -and (-not (Test-ShouldAutoCheckUpdate @{} $tNow $UpdateCheckIniKey $UpdateCheckHourlyMinutes $tNow.AddMinutes(-30))) -and (Test-ShouldAutoCheckUpdate @{} $tNow $UpdateCheckIniKey $UpdateCheckHourlyMinutes $tNow.AddMinutes(-61))) 'hourly interval respects 60 min (including in-memory fallback) while daily key stays 24h'
+        & $check ((Get-UpdateOfferTitle 'v4.3.4') -ceq 'Xiaohu 4.3.4 is out. Download now?' -and (Test-UpdateOfferDismissed '4.3.4' '4.3.4') -and (-not (Test-UpdateOfferDismissed '4.3.4' '4.3.5')) -and (-not (Test-UpdateOfferDismissed '' '4.3.4'))) 'update prompt text and per-session Later dismissal work as specified'
 
         # Mocked HTTP: generic User-Agent only, newer release banner, up-to-date, and offline/no-network path.
         $capturedHeaders = $null
@@ -9392,9 +9469,10 @@ function Invoke-SelfTestHeadless {
         & $check ((-not $chkOff.Ok) -and $chkOff.Offline -and (-not $chkOff.HasUpdate) -and $chkOff.Error -like '*Offline*') 'no-network/offline path returns clear offline error without crashing'
         $null = Set-LastUpdateCheckUtc $updIniDir (Get-UpdateCheckStamp $chkSame $tNow)
         $dueSame = Test-ShouldAutoCheckUpdate (Read-LauncherIni $updIniDir) $tNow.AddMinutes(5)
+        $dueAfter = Test-ShouldAutoCheckUpdate (Read-LauncherIni $updIniDir) $tNow.AddMinutes(11)
         $null = Set-LastUpdateCheckUtc $updIniDir (Get-UpdateCheckStamp $chkNew $tNow)
         $dueNew = Test-ShouldAutoCheckUpdate (Read-LauncherIni $updIniDir) $tNow.AddMinutes(5)
-        & $check ((-not $dueSame) -and $dueNew -and $null -eq (Get-UpdateCheckStamp $chkOff $tNow) -and $null -eq (Get-UpdateCheckStamp $null $tNow)) 'only "nothing newer" rests the update check for a day; a failed look and an update that waits are looked at again at the next start'
+        & $check ((-not $dueSame) -and $dueAfter -and $dueNew -and $null -eq (Get-UpdateCheckStamp $chkOff $tNow) -and $null -eq (Get-UpdateCheckStamp $null $tNow)) 'only "nothing newer" rests the update check for 10 minutes; a failed look and an update that waits are looked at again at the next start'
 
         # End-to-end signed release update test using an ephemeral Ed25519 key via ssh-keygen:
         # verifies manifest-based keep list, user-data preservation, deferred launcher swap helper,
@@ -12337,7 +12415,33 @@ $Xaml = @'
           </Border>
         </Grid>
 
-        <Grid x:Name="Pages" Grid.Column="1" Margin="76,0" Background="Transparent">
+        <Grid Grid.Column="1" Margin="76,0" Background="Transparent">
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+          <!-- Automatic update banner: shown at the top of every page when a newer release is available, during download/verify, or on error. -->
+          <Border x:Name="UpdateBanner" Grid.Row="0" Style="{StaticResource AccentCard}" Margin="-51,8,-51,2" Padding="10,8" Visibility="Collapsed">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+              <TextBlock x:Name="UpdateBannerIcon" Text="&#xE896;" FontFamily="Segoe MDL2 Assets" FontSize="18" Foreground="#FBBF24" VerticalAlignment="Top" Margin="0,2,12,0"/>
+              <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,16,0">
+                <TextBlock x:Name="UpdateBannerTitle" Text="Xiaohu update available" FontSize="14.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
+                <TextBlock x:Name="UpdateBannerSub" Text="" FontSize="12.5" Foreground="#D4C29E" TextWrapping="Wrap" Margin="0,2,0,0" Visibility="Collapsed"/>
+                <ProgressBar x:Name="UpdateProgressBar" Style="{StaticResource PrebuildBar}" Height="8" Minimum="0" Maximum="100" Value="0" Margin="0,8,0,0" Visibility="Collapsed"/>
+              </StackPanel>
+              <WrapPanel Grid.Row="1" Grid.ColumnSpan="2" Margin="0,6,0,0" VerticalAlignment="Center">
+                <Button x:Name="UpdateNowBtn" MinWidth="108" Style="{StaticResource AccentBtn}" Content="Update now" Padding="14,6" Margin="0,0,8,0"
+                        AutomationProperties.Name="Update now"
+                        ToolTip="Download, verify the Ed25519 release signature, and update Xiaohu in place while keeping your settings, saves, mods, and caches"/>
+                <Button x:Name="UpdateNotesBtn" Style="{StaticResource GhostBtn}" Content="Release notes" Padding="10,6" Margin="0,0,6,0"
+                        AutomationProperties.Name="Release notes"
+                        ToolTip="Open the release notes in your default browser"/>
+                <Button x:Name="UpdateLaterBtn" Content="Later" Padding="12,6"
+                        AutomationProperties.Name="Later"
+                        ToolTip="Hide this banner for now"/>
+              </WrapPanel>
+            </Grid>
+          </Border>
+          <Grid x:Name="Pages" Grid.Row="1" Background="Transparent">
           <!-- PLAY -->
           <Grid x:Name="PagePlay" Margin="-51,0">
            <Grid.ColumnDefinitions><ColumnDefinition Width="60*"/><ColumnDefinition Width="40*" MinWidth="236"/></Grid.ColumnDefinitions>
@@ -12397,30 +12501,6 @@ $Xaml = @'
            </Border>
            <ScrollViewer x:Name="PlayScroll" Grid.Row="2" Margin="0,0,16,0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,0,8" Focusable="False">
             <StackPanel x:Name="ModeColumn" Margin="24,0">
-              <!-- Automatic update banner: shown when a newer release is available, during download/verify, or on error. -->
-              <Border x:Name="UpdateBanner" Style="{StaticResource AccentCard}" Margin="-20,2,-20,9" Padding="10,8" Visibility="Collapsed">
-                <Grid>
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                  <TextBlock x:Name="UpdateBannerIcon" Text="&#xE896;" FontFamily="Segoe MDL2 Assets" FontSize="18" Foreground="#FBBF24" VerticalAlignment="Top" Margin="0,2,12,0"/>
-                  <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,16,0">
-                    <TextBlock x:Name="UpdateBannerTitle" Text="Xiaohu update available" FontSize="14.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
-                    <TextBlock x:Name="UpdateBannerSub" Text="" FontSize="12.5" Foreground="#D4C29E" TextWrapping="Wrap" Margin="0,2,0,0" Visibility="Collapsed"/>
-                    <ProgressBar x:Name="UpdateProgressBar" Style="{StaticResource PrebuildBar}" Height="8" Minimum="0" Maximum="100" Value="0" Margin="0,8,0,0" Visibility="Collapsed"/>
-                  </StackPanel>
-                  <WrapPanel Grid.Row="1" Grid.ColumnSpan="2" Margin="0,6,0,0" VerticalAlignment="Center">
-                    <Button x:Name="UpdateNowBtn" MinWidth="108" Style="{StaticResource AccentBtn}" Content="Update now" Padding="14,6" Margin="0,0,8,0"
-                            AutomationProperties.Name="Update now"
-                            ToolTip="Download, verify the Ed25519 release signature, and update Xiaohu in place while keeping your settings, saves, mods, and caches"/>
-                    <Button x:Name="UpdateNotesBtn" Style="{StaticResource GhostBtn}" Content="Release notes" Padding="10,6" Margin="0,0,6,0"
-                            AutomationProperties.Name="Release notes"
-                            ToolTip="Open the release notes in your default browser"/>
-                    <Button x:Name="UpdateLaterBtn" Content="Later" Padding="12,6"
-                            AutomationProperties.Name="Later"
-                            ToolTip="Hide this banner for now"/>
-                  </WrapPanel>
-                </Grid>
-              </Border>
               <!-- Last run result banner: shown when opening the launcher after a run, with one-click Report access. -->
               <Border x:Name="LastRunCard" Style="{StaticResource Card}" Margin="-24,6,-24,0" Padding="14,8" Visibility="Collapsed">
                 <Grid>
@@ -13721,6 +13801,7 @@ $Xaml = @'
               </Border>
             </StackPanel>
           </ScrollViewer>
+          </Grid>
         </Grid>
       </Grid>
 
@@ -14009,7 +14090,7 @@ $LauncherTips = @(
     @{ Id = 'small'; Page = ''; Title = 'A card with 8 GB? Save memory first'
         Text = 'At 1440p, leave ray tracing and frame generation off: once the card''s memory is full, the game gets much slower. If that is not enough, lower the textures one step in F1, Picture.' }
     @{ Id = 'rr'; Page = ''; Title = 'Ray Reconstruction costs frames'
-        Text = 'On an RTX 4070 at 1440p it takes about 3 to 9 of 60 frames a second. If you see dots twinkle in the reflections of lamps, turn it off once in F1 and restart the game: they should be gone.' }
+        Text = 'Clearer reflections and light with ray tracing, but it takes a lot of the graphics card: about 4 ms a frame on an RTX 4070 at 1440p (51 instead of 64 fps there; with DLSS on Balanced it was 58). If the game runs slowly, turn this off first.' }
     @{ Id = 'heap'; Page = 'System'; Title = 'NVIDIA card, and a crash after the loading screen?'
         Text = 'The driver sets aside only 512 MB for shaders. "Fix Shader Heap" on the page This PC gives them more room. Once is usually enough.' }
 )
@@ -16649,9 +16730,32 @@ function Update-GlanceStrip {
     }
 }
 
+$script:UpdateLastCheckUtc = $null
+$script:UpdateDismissedVersion = ''
+$script:UpdatePendingBanner = $null
+$script:UpdateCheckTimer = $null
+
+function Test-GameRunningForUpdate {
+    if ("$($script:GameStateNow)" -eq 'run' -or [bool]$script:EngineBusy) { return $true }
+    if ($script:PreloadCmd -and -not $script:PreloadCmd.HasExited) { return $true }
+    try { if (@(Get-GameProcesses -IncludeBuilds).Count -gt 0) { return $true } } catch { }
+    return $false
+}
+
+function Show-PendingUpdateBanner {
+    if ($null -eq $script:UpdatePendingBanner -or $script:UpdateBusy -or (Test-GameRunningForUpdate)) { return }
+    $p = $script:UpdatePendingBanner
+    $script:UpdatePendingBanner = $null
+    if (Test-UpdateOfferDismissed $script:UpdateDismissedVersion ([string]$p.Res.RemoteVersion)) { return }
+    Show-UpdateBanner -Kind 'available' -Title ([string]$p.Title) -Sub ([string]$p.Sub) -UpdateInfo $p.Res
+    Set-Status "$($p.Res.BannerText)."
+    if ($ui.UpdateHintText) { $ui.UpdateHintText.Text = "v$($p.Res.RemoteVersion) available"; $ui.UpdateHintText.Visibility = 'Visible' }
+}
+
 function Hide-UpdateBanner {
     if ($ui.UpdateBanner) { $ui.UpdateBanner.Visibility = 'Collapsed' }
     if ($ui.UpdateProgressBar) { $ui.UpdateProgressBar.Visibility = 'Collapsed'; $ui.UpdateProgressBar.Value = 0 }
+    if (Get-Command Sync-NuFrameUpdate -ErrorAction SilentlyContinue) { try { Sync-NuFrameUpdate } catch { } }
 }
 
 function Show-UpdateBanner {
@@ -16720,17 +16824,17 @@ function Show-UpdateBanner {
             $ui.UpdateLaterBtn.IsEnabled = $true
         }
     }
-    # (It stands above the modes and scrolls with them.)
-    if ($ui.UpdateBanner.Visibility -ne 'Visible') { $ui.PlayScroll.ScrollToTop() }
     $ui.UpdateBanner.Visibility = 'Visible'
+    if (Get-Command Sync-NuFrameUpdate -ErrorAction SilentlyContinue) { try { Sync-NuFrameUpdate } catch { } }
 }
 
-function Start-UpdateCheck([switch]$Manual) {
+function Start-UpdateCheck([switch]$Manual, [switch]$Hourly) {
     if ($script:UpdateBusy) {
         if ($Manual) { Set-Status 'An update check or install is already in progress.' }
         return
     }
     if ($script:ReadOnlyMode -or $Snapshot -or $SelfTest) { return }
+    if ($Hourly -and (Test-GameRunningForUpdate)) { return }
     $localVer = if ($script:XiaohuVersion) { $script:XiaohuVersion } else { '' }
     if (-not $localVer) {
         if ($Manual) {
@@ -16742,9 +16846,17 @@ function Start-UpdateCheck([switch]$Manual) {
         if ($Manual) { Set-Status "Xiaohu v$localVer is a test build for Radeon cards: it takes no updates. The normal version is a package of its own." }
         return
     }
-    if (-not $Manual) {
+    if ($Manual) {
+        $script:UpdateDismissedVersion = ''
+        $script:UpdatePendingBanner = $null
+    } else {
         $ini = Read-LauncherIni $script:SettingsDir
-        if (-not (Test-ShouldAutoCheckUpdate $ini ([DateTime]::UtcNow)) -and -not (Test-UpdateUnfinished $repo)) { return }
+        $nowUtc = [DateTime]::UtcNow
+        if ($Hourly) {
+            if (-not (Test-ShouldAutoCheckUpdate $ini $nowUtc $UpdateCheckIniKey $UpdateCheckHourlyMinutes $script:UpdateLastCheckUtc)) { return }
+        } else {
+            if (-not (Test-ShouldAutoCheckUpdate $ini $nowUtc $UpdateCheckIniKey $UpdateCheckCooldownMinutes $script:UpdateLastCheckUtc) -and -not (Test-UpdateUnfinished $repo)) { return }
+        }
     }
     $script:UpdateBusy = $true
     if ($ui.UpdateCheckBtn) { $ui.UpdateCheckBtn.IsEnabled = $false }
@@ -16754,7 +16866,7 @@ function Start-UpdateCheck([switch]$Manual) {
     }
     $fnList = @('ConvertTo-UpdateSemVer', 'Compare-UpdateVersion', 'Select-ReleaseUpdateAssets', 'Get-UpdateMsg', 'Resolve-LatestReleaseByRedirect', 'Invoke-UpdateHttpGetText', 'Invoke-CheckReleaseUpdate',
         'Get-UpdateSourceList', 'Invoke-UpdateSourceRequest', 'Read-UpdateSource', 'New-UpdateSourceOffer', 'Get-UpdateSourceAnswer', 'Invoke-CheckUpdateSources')
-    $vars = @{ UpdateReleasesPageUrl = $UpdateReleasesPageUrl; UpdateLatestPageUrl = $UpdateLatestPageUrl; UpdateUserAgent = $UpdateUserAgent; UpdateLatestApiUrl = $UpdateLatestApiUrl; UpdateSourceTimeoutMs = $UpdateSourceTimeoutMs }
+    $vars = @{ UpdateReleasesPageUrl = $UpdateReleasesPageUrl; UpdateLatestPageUrl = $UpdateLatestPageUrl; UpdateUserAgent = $UpdateUserAgent; UpdateLatestApiUrl = $UpdateLatestApiUrl; UpdateSourceTimeoutMs = $UpdateSourceTimeoutMs; UpdateCheckTimeoutMs = $(if ($Manual) { 15000 } else { $UpdateAutoTimeoutMs }) }
     $kept = if ($UpdateSources.Count -gt 1) { Get-UpdateSourceKept (Read-LauncherIni $script:SettingsDir) $UpdateSources } else { @{} }
     # The Done block runs later from Invoke-JobPump (PowerShell scopes are dynamic, not closures): keep the flag
     # at script scope so 'up to date' and errors are shown for a manual check.
@@ -16764,6 +16876,7 @@ function Start-UpdateCheck([switch]$Manual) {
         $isManual = [bool]$script:UpdateCheckManual
         $script:UpdateBusy = $false
         if ($ui.UpdateCheckBtn) { $ui.UpdateCheckBtn.IsEnabled = $true }
+        if (-not $err -and $res -and $res.Ok) { $script:UpdateLastCheckUtc = [DateTime]::UtcNow }
         if (-not $err -and $res -and $res.SourceNotes) { try { Set-UpdateSourceKept $script:SettingsDir $res.SourceNotes $UpdateSources } catch { } }
         $stamp = if ($err) { $null } else { Get-UpdateCheckStamp $res }
         if ($null -ne $stamp) { try { $null = Set-LastUpdateCheckUtc $script:SettingsDir $stamp } catch { } }
@@ -16786,6 +16899,7 @@ function Start-UpdateCheck([switch]$Manual) {
             return
         }
         if ($res.HasUpdate) {
+            if (-not $isManual -and (Test-UpdateOfferDismissed $script:UpdateDismissedVersion ([string]$res.RemoteVersion))) { return }
             $sub = if ($res.HasAssets) {
                 $mb = if ($res.ZipSize -gt 0) { " ($(($res.ZipSize / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) MB)" } else { '' }
                 $via = if ($res.ViaRedirect) { " $(Get-UpdateMsg 'via_redirect' @() (Get-AskLanguage))" } else { '' }
@@ -16794,10 +16908,17 @@ function Start-UpdateCheck([switch]$Manual) {
                 "$($res.MissingError) Open Release notes to view the release."
             }
             if (Test-UpdateUnfinished $repo) { $sub = "The last update did not finish. Please update again. $sub" }
-            Show-UpdateBanner -Kind 'available' -Title "$($res.BannerText)" -Sub $sub -UpdateInfo $res
+            $title = Get-UpdateOfferTitle ([string]$res.RemoteVersion)
+            if (-not $isManual -and (Test-GameRunningForUpdate)) {
+                $script:UpdateState = $res
+                $script:UpdatePendingBanner = @{ Title = $title; Sub = $sub; Res = $res }
+                return
+            }
+            Show-UpdateBanner -Kind 'available' -Title $title -Sub $sub -UpdateInfo $res
             Set-Status "$($res.BannerText)."
             if ($ui.UpdateHintText) { $ui.UpdateHintText.Text = "v$($res.RemoteVersion) available"; $ui.UpdateHintText.Visibility = 'Visible' }
         } else {
+            $script:UpdatePendingBanner = $null
             Clear-UpdateUnfinished $repo
             if ($isManual) {
                 Hide-UpdateBanner
@@ -20231,7 +20352,9 @@ $script:RunFacts = $null
 
 function Get-AskNow {
     Update-GameIniRows
-    return (New-WishState (Read-SettingsForChange (Get-SettingsPath)) (Read-LauncherIni $script:SettingsDir) $script:GameIniRows $script:ModeFromUser)
+    $rows = @{}; if ($script:GameIniRows) { foreach ($k in $script:GameIniRows.Keys) { $rows[$k] = $script:GameIniRows[$k] } }
+    if ($script:Engine -eq 'native' -and $script:NativeOwnWords -and "$($script:NativeOwnWords['extra_fps'])") { $rows['extra_fps'] = "$($script:NativeOwnWords['extra_fps'])" }
+    return (New-WishState (Read-SettingsForChange (Get-SettingsPath)) (Read-LauncherIni $script:SettingsDir) $rows $script:ModeFromUser)
 }
 function Get-AskLanguage { return (Get-DesiredLocaleTag (Read-SettingsFile (Get-SettingsPath))) }
 
@@ -20334,12 +20457,17 @@ function Get-AskStaysLine([string]$Wish, $St, [string]$Lang) {
         foreach ($k in $St.Map.Keys) { $now.Map[$k] = $St.Map[$k] }
         foreach ($k in $St.Rows.Keys) { $now.Rows[$k] = $St.Rows[$k] }
         if ($script:Engine -eq 'native' -and $script:NativeScriptReady) {
-            $kept = (Read-NativeKeptRows (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo)).Ini
+            $keptAll = Read-NativeKeptRows (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo)
+            $kept = $keptAll.Ini
             if ("$($kept['upscaler'])") { $now.Rows['upscaler'] = "$($kept['upscaler'])" }
             foreach ($row in 'scale', 'fg', 'rt', 'cap') {
                 $v = "$($kept[$WishRows[$row].Ini[0]])"; if (-not $v) { continue }
                 foreach ($n in $WishRows[$row].Names) { $now.Map.Remove($n) }
                 $now.Rows[$WishRows[$row].Ini[0]] = $v
+            }
+            if ($keptAll.Menu -and "$($keptAll.Menu['extra_fps'])") {
+                foreach ($n in $WishRows['extra'].Names) { $now.Map.Remove($n) }
+                $now.Rows['extra_fps'] = "$($keptAll.Menu['extra_fps'])"
             }
         }
         return (Get-WishStaysLine @(Get-WishStays $Wish (Get-AskPc) $now) $Lang)
@@ -20816,6 +20944,7 @@ function Set-LaunchButtonsEnabled([bool]$Enabled) {
 function Set-GameState([string]$State, [string]$Text) {
     $ui.GameDot.Fill = $Brush[$State]; $ui.GameState.Text = $Text; $script:GameStateNow = $State; $script:GameStateSaid = $Text
     if ($script:EngineHeld) { Show-EngineHeld }
+    if ($State -ne 'run' -and $script:UpdatePendingBanner) { Show-PendingUpdateBanner }
 }
 
 function Start-Preload {
@@ -23222,7 +23351,14 @@ $ui.NavHelp.Add_Checked({ Show-Page 'Help' })
 $ui.UpdateCheckBtn.Add_Click({ Start-UpdateCheck -Manual; Start-CameraSuiteCheck })
 $ui.UpdateNowBtn.Add_Click({ if ($script:BannerFor -eq 'suite') { Start-CameraSuiteUpdate } else { Start-UpdateInstall } })
 $ui.CameraSuiteUpdate.Add_Click({ Start-CameraSuiteUpdate })
-$ui.UpdateLaterBtn.Add_Click({ Hide-UpdateBanner; Set-Status 'Update reminder hidden for this session.' })
+$ui.UpdateLaterBtn.Add_Click({
+        if ($script:BannerFor -eq 'xiaohu' -and $script:UpdateState -and $script:UpdateState.RemoteVersion) {
+            $script:UpdateDismissedVersion = [string]$script:UpdateState.RemoteVersion
+        }
+        $script:UpdatePendingBanner = $null
+        Hide-UpdateBanner
+        Set-Status 'Update reminder hidden for this session.'
+    })
 $ui.UpdateNotesBtn.Add_Click({
         $url = if ($script:BannerFor -eq 'suite') { if ($script:SuiteNews -and $script:SuiteNews.Offer) { $script:SuiteNews.Offer.NotesUrl } else { $CameraSuiteReleasesPageUrl } } elseif ($script:UpdateState -and $script:UpdateState.NotesUrl) { [string]$script:UpdateState.NotesUrl } else { $UpdateReleasesPageUrl }
         try {
@@ -24364,6 +24500,13 @@ function Start-WindowWork {
     if (-not $script:ReadOnlyMode -and -not $Snapshot -and -not $SelfTest -and $CloseAfter -le 0) {
         Start-UpdateCheck
         Start-CameraSuiteCheck -Daily
+        if ($null -eq $script:UpdateCheckTimer) {
+            $script:UpdateCheckTimer = New-Object Windows.Threading.DispatcherTimer
+            $script:UpdateCheckTimer.Interval = [TimeSpan]::FromMinutes($UpdateCheckHourlyMinutes)
+            $script:UpdateCheckTimer.Add_Tick({ try { Start-UpdateCheck -Hourly } catch { } })
+            $window.Add_Closed({ try { if ($script:UpdateCheckTimer) { $script:UpdateCheckTimer.Stop() } } catch { } })
+        }
+        if (-not $script:UpdateCheckTimer.IsEnabled) { $script:UpdateCheckTimer.Start() }
     }
     Add-StartMark 'work behind the window is begun'
     Save-StartClock
@@ -26225,7 +26368,7 @@ function Invoke-Snapshot {
         if ($SnapshotUpdateBanner) {
             $verClean = $SnapshotUpdateBanner.Trim().TrimStart('v', 'V')
             $mockUpd = @{ HasUpdate = $true; HasAssets = $true; RemoteVersion = $verClean; BannerText = "Xiaohu v$verClean is out"; NotesUrl = $UpdateReleasesPageUrl; ZipSize = [int64]38692454 }
-            Show-UpdateBanner -Kind 'available' -Title "Xiaohu v$verClean is out" -Sub 'Signed release package ready (36.9 MB). Updates program files in place and keeps your settings, saves, mods, and caches.' -UpdateInfo $mockUpd
+            Show-UpdateBanner -Kind 'available' -Title (Get-UpdateOfferTitle $verClean) -Sub 'Signed release package ready (36.9 MB). Updates program files in place and keeps your settings, saves, mods, and caches.' -UpdateInfo $mockUpd
             Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'tab-play-update.png')
             $script:SuiteNews = @{ Ok = $true; Offline = $false; Error = ''; HasUpdate = $true; NeedsProgram = ''; Offer = @{ Version = $verClean; ZipSize = [int64]3355443; NotesUrl = $CameraSuiteReleasesPageUrl } }
             Update-CameraSuiteUi

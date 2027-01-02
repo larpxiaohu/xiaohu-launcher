@@ -2001,8 +2001,8 @@ function Get-RebarLogWord([string]$LogPath) {
         try { $b = New-Object byte[] ([Math]::Min(1MB, $fs.Length)); $n = $fs.Read($b, 0, $b.Length) } finally { $fs.Dispose() }
         $text = [Text.Encoding]::UTF8.GetString($b, 0, $n) -replace '\x1b\[[0-9;]*m', ''
     } catch { return '' }
-    if ($text -match 'card memory the CPU maps[^\r\n]*supported=true') { return 'on' }
-    if ($text -match 'NVAPI CVV is not larger than 256 MiB|Resizable BAR is off\)') { return 'off' }
+    if ($text -match "card memory the CPU maps[^\r\n]*supported=true|nvapi_cvv: (?:not needed, Windows has memory of this card the processor writes in place|on: memory of the card the processor writes in place)|the processor writes the card's memory in place") { return 'on' }
+    if ($text -match "NVAPI CVV is not larger than 256 MiB|Resizable BAR is off\)|the processor cannot write [^\r\n]+ memory in place \(is Resizable BAR on") { return 'off' }
     return ''
 }
 # NVIDIA gives it from the RTX 30 on. (By whole numbers, as never_has_resizable_bar in cards.rs: an RTX 2050 is one of the later kind.)
@@ -2619,8 +2619,8 @@ function ConvertFrom-MicrocodeBytes($Bytes) {
 }
 
 # Intel's desktop processors of the 13th and 14th generation (Family 6 Model 183 Stepping 1; not those of laptops, HX)
-# need microcode 0x12B or newer against crashes and wear from too high a voltage. '' when all is well or not known.
-$intelMicrocodeMin = 0x12B
+# need microcode 0x12F or newer (Intel advisory 000102331) against crashes and wear from too high a voltage. '' when all is well or not known.
+$intelMicrocodeMin = 0x12F
 function Test-IntelWearingProcessor([string]$Name, [string]$Identifier) {
     return [bool]($Identifier -match 'Family 6 Model 183 Stepping 1\b' -and $Name -match '(?i)\bi[579]-1[34]\d{3}(KF|KS|K|F)?(?![A-Z0-9])')
 }

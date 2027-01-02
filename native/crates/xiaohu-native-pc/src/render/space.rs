@@ -169,8 +169,9 @@ fn heaps_outside() -> bool {
     })
 }
 
-/// `XIAOHU_NATIVE_SPACE_FILL_FIRST=1` (off by itself): `pc-memory` fills the free-tile reserve back to [`low`] before releasing empty heaps in `gone`,
-/// and end-of-frame retirement holds empty heaps while retiring one would drop free tiles below [`low`]; ignored when [`promise::is_in_doubt`].
+/// `pc-memory` fills the free-tile reserve back to [`low`] before releasing empty heaps in `gone`, and end-of-frame retirement holds empty
+/// heaps while retiring one would drop free tiles below [`low`]; ignored when [`promise::is_in_doubt`] or below [`FILL_FIRST_ROOM`].
+/// On by itself; `XIAOHU_NATIVE_SPACE_FILL_FIRST=0` turns it off.
 fn fill_first() -> bool {
     #[cfg(test)]
     if tests::FILL_FIRST_ON.get() {
@@ -178,9 +179,9 @@ fn fill_first() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_SPACE_FILL_FIRST");
-        if on {
-            tracing::info!("PC renderer: buffer heaps are filled up before empty ones go back (XIAOHU_NATIVE_SPACE_FILL_FIRST=1)");
+        let on = crate::system::ram::on("XIAOHU_NATIVE_SPACE_FILL_FIRST");
+        if !on {
+            tracing::info!("PC renderer: fill-first buffer heap retirement disabled (XIAOHU_NATIVE_SPACE_FILL_FIRST=0)");
         }
         on
     })
@@ -207,9 +208,9 @@ fn retire_may_go(free_tiles: usize, low_tiles: usize, heap_tiles: usize, in_doub
 fn paced_free() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_SPACE_PACED_FREE");
-        if on {
-            tracing::info!("PC renderer: empty GPU heaps are released one at a time (XIAOHU_NATIVE_SPACE_PACED_FREE=1)");
+        let on = crate::system::ram::on("XIAOHU_NATIVE_SPACE_PACED_FREE");
+        if !on {
+            tracing::info!("PC renderer: paced GPU buffer heap release disabled (XIAOHU_NATIVE_SPACE_PACED_FREE=0)");
         }
         on
     })
@@ -224,9 +225,9 @@ mod paced_free_tests {
     use super::{paced_free, past_limit};
 
     #[test]
-    fn paced_free_is_off_by_default_and_caps_drain_to_one() {
+    fn paced_free_is_on_by_default_and_caps_drain_to_one() {
         if std::env::var_os("XIAOHU_NATIVE_SPACE_PACED_FREE").is_none() {
-            assert!(!paced_free());
+            assert!(paced_free());
         }
         assert_eq!(past_limit(false), usize::MAX);
         assert_eq!(past_limit(true), 1);
@@ -1393,6 +1394,34 @@ impl Space {
             self.window(address / STEP).ok()?;
         }
         self.place(address)
+    }
+
+    /// The buffer an address lies in, the byte offset within it, how many bytes lie there from it on, and the card's
+    /// GPU virtual address — in a single `shown`/`window_at` lookup (equivalent to `place_of_any` + `room` + `va`).
+    #[inline]
+    pub(crate) fn buffer_place(&self, address: u64) -> Option<(&ID3D12Resource, u64, u64, u64)> {
+        if address >= SPAN {
+            return None;
+        }
+        if let Some(s) = self.shown(address) {
+            let at = address - s.from;
+            return Some((&s.resource, at, s.to - address, s.va + at));
+        }
+        if let Some(w) = self.window_at(address) {
+            let at = address % STEP;
+            return Some((&w.resource, at, 2 * STEP - at, w.va + at));
+        }
+        {
+            let _one = self.lock();
+            let _ = self.window(address / STEP).ok()?;
+        }
+        if let Some(s) = self.shown(address) {
+            let at = address - s.from;
+            return Some((&s.resource, at, s.to - address, s.va + at));
+        }
+        let w = self.window_at(address)?;
+        let at = address % STEP;
+        Some((&w.resource, at, 2 * STEP - at, w.va + at))
     }
 
     /// The title address of one the processor used: the engine writes its arena where the card's memory is mapped, and hands such a
@@ -4547,9 +4576,10 @@ mod tests {
         space.hold(a + (1 << 30), (low + 1) * HEAP).expect("held");
         assert_eq!(now(), [2 * low, 1, 0]);
         // Everything goes, in time; the frames only say so, and the thread does it.
+        // With paced heap retirement on by default (PACED_IN_A_FRAME = 8), retiring 17 heaps spans 3 frames.
         space.let_go(a, low * HEAP);
         space.let_go(a + (1 << 30), (low + 1) * HEAP);
-        (0..FRAMES + KEPT).for_each(|_| space.frame());
+        (0..FRAMES + KEPT + 2).for_each(|_| space.frame());
         gpu.run(|_| {});
         std::thread::sleep(std::time::Duration::from_millis(50));
         space.frame();
@@ -5626,9 +5656,9 @@ mod tests {
     }
 
     #[test]
-    fn fill_first_is_off_by_default_and_holds_frees_while_below_low() {
+    fn fill_first_is_on_by_default_and_holds_frees_while_below_low() {
         if std::env::var_os("XIAOHU_NATIVE_SPACE_FILL_FIRST").is_none() {
-            assert!(!fill_first());
+            assert!(fill_first());
         }
         // Budget room gate: needs at least 256 MiB free under Windows' budget.
         assert!(!fill_first_has_room(None));

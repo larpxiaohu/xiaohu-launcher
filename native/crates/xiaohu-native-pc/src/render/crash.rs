@@ -503,8 +503,11 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
         // (Whoever finds it gone first: nothing that is recorded from here on goes over what is told.)
         stops();
         crate::settings::watch_next_start();
-        if crate::engine::threads_async::kept() {
+        if crate::engine::threads_async::kept() || super::sun_tiled_queue::is_active() {
             crate::settings::lost_beside_draws();
+        }
+        if crate::engine::threads_async::intel_in_probation() {
+            crate::settings::lost_with_intel_try();
         }
         if crate::system::pieces::may_be_why(super::card::is_amds()) {
             crate::settings::lost_with_pieces_away();

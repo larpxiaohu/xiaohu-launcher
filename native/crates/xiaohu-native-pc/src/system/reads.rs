@@ -360,6 +360,12 @@ fn should_yield_read(yielding: bool, waiting: usize, longest: Duration) -> bool 
     yielding && waiting < YIELD_MAX_WAITING && longest < YIELD_MAX_AGE
 }
 
+/// Whether a reading worker keeps its slow-core wish under hybrid placement: clears to all cores
+/// during initial loading (`!world`), for urgent synchronous reads (`URGENT`), or once reads back up (`waited >= LATE`).
+fn reads_use_slow(world: bool, lane: usize, waited: Duration) -> bool {
+    world && lane != URGENT && waited < LATE
+}
+
 /// When a read runs during active recording with [`crate::engine::parts::STREAM_YIELD`] (e.g. backlog or age escape),
 /// its CPU-bound decompression runs below normal unless the read is already late; locks are always taken at [`READS_AT`].
 fn unpacked_at_yielding(base: THREAD_PRIORITY, yielding: bool, waited: Duration, limit: Duration) -> THREAD_PRIORITY {
@@ -620,6 +626,8 @@ impl Reads {
     /// What each thread does. `helps`: only when many reads wait.
     fn work(&self, helps: bool) {
         stand(READS_AT);
+        let hybrid = super::cores::hybrid_on();
+        let mut on_slow = hybrid;
         let mut room = Room::for_worker();
         loop {
             let (lane, next, behind) = {
@@ -650,6 +658,17 @@ impl Reads {
                 (lane, next, behind)
             };
             let waited = next.since.elapsed();
+            if hybrid {
+                let want_slow = reads_use_slow(crate::render::frames::world_drawn(), lane, waited);
+                if want_slow != on_slow {
+                    on_slow = want_slow;
+                    if on_slow {
+                        super::cores::background();
+                    } else {
+                        super::cores::clear_preference();
+                    }
+                }
+            }
             self.counts.waited.fetch_max(waited.as_micros() as u64, Relaxed);
             self.counts.late.fetch_add(if waited < LATE { 0 } else { 1 + behind.len() as u64 }, Relaxed);
             self.counts.helped.fetch_add(if helps { 1 + behind.len() as u64 } else { 0 }, Relaxed);
@@ -1242,7 +1261,7 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
         std::thread::Builder::new()
             .name(format!("pc-reads-{i}"))
             .spawn(move || {
-                super::cores::anywhere();
+                super::cores::background();
                 reads().work(i >= threads)
             })
             .map_err(|e| format!("a thread that reads files: {e}"))?;
@@ -1251,7 +1270,7 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
         std::thread::Builder::new()
             .name("pc-kept".into())
             .spawn(|| {
-                super::cores::anywhere();
+                super::cores::background();
                 reads().store.as_ref().map(Store::work)
             })
             .map_err(|e| format!("the thread that keeps textures: {e}"))?;
@@ -1275,7 +1294,7 @@ pub(super) fn ends(limit: Duration) {
 pub(super) fn uses_prepared(folder: std::path::PathBuf, fills: Fill) {
     let prepared = reads().prepared.get_or_init(|| Prepared::with_fill(folder, fills));
     let work = move || {
-        super::cores::anywhere();
+        super::cores::background();
         // (Nobody waits for what is done here. But not in Windows' background mode: this thread first looks through all that was prepared, also where nothing is laid in, and
         // would do that behind everything else the drive has to do while the game loads. And in that mode nobody is to share a lock: these are shared with the threads
         // that read.)

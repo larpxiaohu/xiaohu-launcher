@@ -53,6 +53,8 @@ static PLACED: OnceLock<Placed> = OnceLock::new();
 
 /// Switch to disable glass-ray incidence/budget decimation while Ray Reconstruction is active (off by default).
 const GLASS_RAYS_SWITCH: &str = "XIAOHU_NATIVE_RR_GLASS_RAYS";
+/// Switch to hold `cb5504_d(19)` (`eval_rt_stochastic` angle+roughness curve) at `>= [1.0, 2.0]` while RR is active (on by default; `=0` reverts to stock).
+const ANGLE_CURVE_SWITCH: &str = "XIAOHU_NATIVE_RR_HOLD_ANGLE";
 
 struct GlassRead {
     engine: usize,
@@ -80,10 +82,53 @@ impl GlassRead {
     }
 }
 
+struct AngleRead {
+    engine: usize,
+    ours: usize,
+    min: [f32; 2],
+    aimed: Vec<(usize, Vec<u8>, &'static [u8])>,
+}
+
+fn held_pair(engine: [f32; 2], min: [f32; 2], active: bool) -> [f32; 2] {
+    if !active {
+        return engine;
+    }
+    let lo = if engine[0].is_finite() { engine[0].max(min[0]) } else { min[0] };
+    let hi_base = if engine[1].is_finite() { engine[1].max(min[1]) } else { min[1] };
+    [lo, hi_base.max(lo + 1.0)]
+}
+
+impl AngleRead {
+    fn set(&self, active: bool) {
+        // SAFETY: `engine` lies in mapped 4-byte-aligned image data (two `f32`s) and `ours` is 8-byte-aligned `near_data`.
+        unsafe {
+            let a = f32::from_bits((*(self.engine as *const AtomicU32)).load(Relaxed));
+            let b = f32::from_bits((*((self.engine + 4) as *const AtomicU32)).load(Relaxed));
+            let [lo, hi] = held_pair([a, b], self.min, active);
+            let packed = u64::from(lo.to_bits()) | (u64::from(hi.to_bits()) << 32);
+            (*(self.ours as *const AtomicU64)).store(packed, Relaxed);
+        }
+    }
+
+    /// # Safety
+    /// Image mapped at startup, nothing executes the patched sites.
+    unsafe fn as_it_was(self) {
+        for (at, new, old) in self.aimed {
+            // SAFETY: bytes verified before restoring.
+            let _ = unsafe { xiaohu_native_loader::patch(at, &new, old) };
+        }
+    }
+}
+
 static GLASS_RAYS: OnceLock<Vec<GlassRead>> = OnceLock::new();
+static ANGLE_CURVE: OnceLock<Vec<AngleRead>> = OnceLock::new();
 
 fn glass_rays_wanted_from(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn angle_curve_wanted_from(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// Redirects glass-ray decimation parameter reads to near-data slots so they can toggle live with Ray Reconstruction.
@@ -125,11 +170,59 @@ unsafe fn install_glass_rays(base: usize, build: &KnownBuild) -> Result<Vec<Glas
     Ok(all)
 }
 
+/// Redirects `cb5504_d(19)` (`eval_rt_stochastic` angle+roughness curve) `vmovsd` loads to 8-byte near-data slots.
+///
+/// # Safety
+/// The program of this build is mapped at `base` and nothing of it runs yet.
+unsafe fn install_angle_curve(base: usize, build: &KnownBuild) -> Result<Vec<AngleRead>, String> {
+    let mut all = Vec::new();
+    for v in build.reflection_angle_curve {
+        let engine = base + v.rva;
+        let ours = match xiaohu_native_loader::near_data(engine, 8) {
+            Ok(at) => at,
+            Err(e) => {
+                // SAFETY: by contract.
+                all.into_iter().for_each(|g: AngleRead| unsafe { g.as_it_was() });
+                return Err(format!("{}: {e}", v.name));
+            }
+        };
+        let mut one = AngleRead { engine, ours, min: v.min, aimed: Vec::new() };
+        for p in v.places {
+            let at = base + p.rva;
+            let placed = aimed(p.expect, p.address, at, ours).ok_or_else(|| "out of reach".to_owned()).and_then(|new| {
+                // SAFETY: by contract; original bytes verified before patching.
+                unsafe { xiaohu_native_loader::patch(at, p.expect, &new) }.map_err(|e| e.to_string())?;
+                one.aimed.push((at, new, p.expect));
+                Ok(())
+            });
+            if let Err(e) = placed {
+                // SAFETY: by contract.
+                unsafe { one.as_it_was() };
+                // SAFETY: by contract.
+                all.into_iter().for_each(|g: AngleRead| unsafe { g.as_it_was() });
+                return Err(format!("{} at +{:#x}: {e}", v.name, p.rva));
+            }
+        }
+        one.set(false);
+        all.push(one);
+    }
+    Ok(all)
+}
+
 /// Syncs redirected glass-ray parameters between all-4-rays (when RR is active) and the engine's own values.
 pub(super) fn sync_glass_rays() {
     if let Some(glass) = GLASS_RAYS.get() {
         let active = on() && super::super::upscaler::is_dlss();
         glass.iter().for_each(|r| r.set(active));
+    }
+}
+
+/// Syncs redirected `cb5504_d(19)` angle+roughness curve pairs between `[1.0, 2.0]` floor (when raw reflections run) and stock.
+pub(super) fn sync_angle_curve() {
+    if let Some(curve) = ANGLE_CURVE.get() {
+        // (Only beside the raw form of the program that says which points get a ray: it gives none at all where the curve ends, and the usual one fades.)
+        let active = on() && super::super::upscaler::is_dlss() && super::takes_raw(Some(super::MATERIAL_MASK));
+        curve.iter().for_each(|r| r.set(active));
     }
 }
 
@@ -272,6 +365,18 @@ pub(in crate::render) unsafe fn off(base: usize) {
             Err(e) => tracing::warn!("Ray Reconstruction: glass-ray decimation stays enabled ({e})"),
         }
     }
+    if angle_curve_wanted_from(std::env::var(ANGLE_CURVE_SWITCH).ok().as_deref()) {
+        // SAFETY: by contract.
+        match unsafe { install_angle_curve(base, build) } {
+            Ok(curve) if !curve.is_empty() => {
+                tracing::info!("Ray Reconstruction: holding reflection angle curve at >= [1.0, 2.0] while raw reflections run ({ANGLE_CURVE_SWITCH}=0: off)");
+                let _ = ANGLE_CURVE.set(curve);
+                sync_angle_curve();
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("Ray Reconstruction: reflection angle curve stays stock ({e})"),
+        }
+    }
     // SAFETY: by contract.
     if let Some(placed) = unsafe { place(base, build) } {
         placed.values.iter().for_each(|v| v.set(true));
@@ -330,6 +435,7 @@ unsafe fn place(base: usize, build: &KnownBuild) -> Option<Placed> {
 /// The engine ended a frame: they go off or come back, if that is due.
 pub(in crate::render) fn frame() {
     sync_glass_rays();
+    sync_angle_curve();
     let Some(placed) = PLACED.get() else { return };
     let was = now();
     let off = on() && super::super::upscaler::is_dlss() && UNUSED.fetch_add(1, Relaxed) < PATIENCE;
@@ -575,6 +681,66 @@ mod tests {
             assert_eq!(cur(), v.raw);
             g.set(false);
             assert_eq!(cur(), engine_val);
+        }
+    }
+
+    #[test]
+    fn angle_curve_switch_defaults_on_and_opt_out_disables_it() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes")] {
+            assert!(angle_curve_wanted_from(on), "{on:?}");
+        }
+        for off in [Some("0"), Some("off"), Some(" OFF "), Some("false"), Some("no")] {
+            assert!(!angle_curve_wanted_from(off), "{off:?}");
+        }
+        assert_eq!(held_pair([0.5, 1.0], [1.0, 2.0], true), [1.0, 2.0]);
+        assert_eq!(held_pair([0.5, 1.0], [1.0, 2.0], false), [0.5, 1.0]);
+        assert_eq!(held_pair([1.0, 1.0], [1.0, 2.0], true), [1.0, 2.0]);
+        assert_eq!(held_pair([1.5, 2.0], [1.0, 2.0], true), [1.5, 2.5]);
+    }
+
+    #[test]
+    fn angle_curve_install_redirects_reads_clamps_to_floor_and_rolls_back_on_mismatch() {
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc};
+        let build = xiaohu_native_game::identify(crate::title::BUILD).unwrap();
+        // SAFETY: isolated reserved virtual range owned by this test.
+        let base = unsafe { VirtualAlloc(None, 0x0B00_0000, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let write = |rva: usize, bytes: &[u8]| {
+            let at = (base + rva) as *mut u8;
+            // SAFETY: within the reserved range.
+            unsafe {
+                assert!(!VirtualAlloc(Some(at as _), bytes.len(), MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+            }
+        };
+        // SAFETY: reads bytes written into our test image.
+        let read = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }.to_vec();
+        let places = || build.reflection_angle_curve.iter().flat_map(|v| v.places);
+        for v in build.reflection_angle_curve {
+            write(v.rva, &[0.5f32, 1.0f32].map(f32::to_le_bytes).concat());
+        }
+        places().for_each(|p| write(p.rva, p.expect));
+
+        let last = places().last().unwrap();
+        write(last.rva, &vec![0xCC; last.expect.len()]);
+        // SAFETY: nothing executes in this mock image.
+        assert!(unsafe { install_angle_curve(base, build) }.is_err());
+        write(last.rva, last.expect);
+        assert!(places().all(|p| read(p.rva, p.expect.len()) == p.expect));
+
+        // SAFETY: all 3 sites match retail bytes.
+        let installed = unsafe { install_angle_curve(base, build) }.unwrap();
+        assert_eq!(installed.len(), build.reflection_angle_curve.len());
+        for g in &installed {
+            let cur = || {
+                let w = unsafe { (*(g.ours as *const AtomicU64)).load(Relaxed) };
+                [f32::from_bits(w as u32), f32::from_bits((w >> 32) as u32)]
+            };
+            assert_eq!(cur(), [0.5, 1.0]);
+            g.set(true);
+            assert_eq!(cur(), [1.0, 2.0]);
+            g.set(false);
+            assert_eq!(cur(), [0.5, 1.0]);
         }
     }
 }

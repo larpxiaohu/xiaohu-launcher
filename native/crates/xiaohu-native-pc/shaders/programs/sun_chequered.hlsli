@@ -35,6 +35,10 @@
 #define SUN_TINTED 0
 #endif
 
+#ifndef SUN_LEAN
+#define SUN_LEAN 0
+#endif
+
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // [1].x table 0, .y table 1, .w Other(260); [2].x the raw views' byte shifts
 
 cbuffer Cb_1_120 : register(b128, space1) { uint4 cb_1_120_rows[4096]; };
@@ -146,6 +150,9 @@ groupshared uint marks;
 groupshared uint meets[20];
 static const uint MARK_MARCH = 0u;      // the march goes on
 static const uint MARK_TINT = 8u;       // some pixel's place in the colour picture is not white
+#if SUN_LEAN
+static const uint MARK_APART = 16u;     // some pixel of the group has runs && apart in work 0
+#endif
 static const uint MEETS_DEPTH = 8u;
 static const uint MOST = 10u;
 
@@ -897,6 +904,304 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
         if (runs)
         {
+#if SUN_LEAN
+            int3 pix_coord = int3(uint2(px, py), 0);
+            uint stencil_y = tex_0_320.Load(pix_coord).y;
+            uint stencil_lo = stencil_y & 7u;
+            if (stencil_lo != 7u)
+            {
+                float4 gb680 = tex_0_680.Load(pix_coord);
+                float  gb3c0_w = tex_0_3c0.Load(pix_coord).w;
+                float3 norm = decode_oct_normal(gb680.yzw);
+                uint mat_id = uint(fmul(255.0f, gb3c0_w)) & 0x1fu;
+                uint mat_flags = MAT_FLAGS[mat_id];
+                float v36_rough = fsub(1.0f, gb680.x);
+                float v38_sub = 0.0f;
+                float4 gb560 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+                bool loaded_560 = false;
+                bool zero_rough_bias = false;
+
+                // ---- Material-flag tweaks & overlay/decal normal decode (0x0814..0x0fe0) ----
+                // Load tex_0_440 only on materials that actually read it (~20% of pixels); load tex_0_560
+                // before enter_shadow only in Region A2.
+                if ((mat_flags & 0x80u) != 0u)
+                {
+                    v38_sub = tex_0_440.Load(pix_coord).w;
+                }
+                else if ((mat_flags & 0x2400u) == 0u)
+                {
+                    if (mat_flags != 0u)
+                    {
+                        float v3_out = 0.0f;
+                        if ((mat_flags & 0x5u) == 0x5u)
+                        {
+                            v3_out = 0.0f;
+                        }
+                        else if ((mat_flags & 0x8001u) == 0x8001u || (mat_flags & 0x3u) == 0x3u || (mat_flags & 0x1001u) == 0x1001u)
+                        {
+                            v3_out = 0.0f;
+                        }
+                        else if ((mat_flags & 0xcu) == 0xcu || (mat_flags & 0xau) == 0xau)
+                        {
+                            float gb440_w = tex_0_440.Load(pix_coord).w;
+                            if (0.0f < gb440_w)
+                                mat_flags |= 0x10u;
+                            v3_out = gb440_w;
+                        }
+                        else if ((mat_flags & 0x8040u) == 0x8040u)
+                        {
+                            v3_out = 0.0f;
+                        }
+                        else if ((mat_flags & 0x1000u) == 0u)
+                        {
+                            if ((mat_flags & 0x10u) == 0u)
+                            {
+                                if ((mat_flags & 0x4201u) == 0u)
+                                {
+                                    float gb440_w = tex_0_440.Load(pix_coord).w;
+                                    if (0.0f < gb440_w)
+                                    {
+                                        v3_out = gb440_w;
+                                        mat_flags |= 0x10u;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                float gb440_w = tex_0_440.Load(pix_coord).w;
+                                if (mat_id == 0x1bu)
+                                    gb440_w = decode_hi_nibble_norm(gb440_w);
+                                v3_out = gb440_w;
+                            }
+                        }
+                        else
+                        {
+                            if ((mat_flags & 0x20010u) == 0x20010u)
+                                v3_out = decode_hi_nibble_norm(tex_0_440.Load(pix_coord).w);
+                            else
+                                v3_out = 0.0f;
+                        }
+                        v38_sub = v3_out;
+                    }
+                }
+                else
+                {
+                    // Region A2: Overlay / wetness / hair decal normal blending (0x0a10..0x0fdc).
+                    gb560 = tex_0_560.Load(pix_coord);
+                    loaded_560 = true;
+                    uint lin_idx = uint(fmad(target_w, float(py), float(px)));
+                    uint mask_bit = (1u << (lin_idx & 31u)) & asuint(tex_0_a0.Load(min(lin_idx >> 5u, MAX_INDEX)).x);
+                    float4 gb480 = tex_0_480.Load(pix_coord);
+                    float4 gb740 = tex_0_740.Load(pix_coord);
+
+                    float3 ov_n = decode_oct_normal(gb480.xyz);
+                    float  ov_w = fsub(1.0f, gb480.w);
+                    float  blend_w = 0.0f;
+                    uint   apply_ov = 0u;
+                    float  v3_out = 0.0f;
+
+                    if ((mat_flags & 0x2000u) == 0u)
+                    {
+                        if (((mat_flags >> 10u) & 1u) == 1u)
+                        {
+                            float4 gb440 = tex_0_440.Load(pix_coord);
+                            apply_ov = bfe_u32(uint(fmul(255.0f, gb560.x)), 6u, 1u);
+                            uint b740_y = uint(fmul(255.0f, gb740.y));
+                            uint b740_x = uint(fmul(255.0f, gb740.x));
+                            uint frame_idx = ((b740_y << 8u) & 0x700u) | b740_x;
+                            float det_mask = ((b740_y & 8u) == 0u) ? gb740.z : 0.0f;
+
+                            float3 fn_base = float3(0.0f, 0.0f, 1.0f);
+                            float3 ft_vec  = float3(1.0f, 0.0f, 0.0f);
+                            float3 fb_vec  = float3(0.0f, 0.0f, 0.0f);
+                            float3 pert_n  = norm;
+
+                            if (frame_idx != 0x7ffu)
+                            {
+                                float3 f0 = view_float3(raw_at(e_0_1e0, sh_0_1e0, frame_idx * STRIDE_0_1e0 + 0u), 0u);
+                                fn_base = view_float3(raw_at(e_0_1e0, sh_0_1e0, frame_idx * STRIDE_0_1e0 + 12u), 0u);
+
+                                float d01 = fmad(f0.z, fn_base.z, fmad(f0.x, fn_base.x, mul_legacy(f0.y, fn_base.y)));
+                                float tx = fmad(fn_base.x, fneg(d01), f0.x);
+                                float ty = fmad(fn_base.y, fneg(d01), f0.y);
+                                float tz = fmad(fn_base.z, fneg(d01), f0.z);
+                                float t_inv = rsq_(fmad(tz, tz, fmad(tx, tx, mul_legacy(ty, ty))));
+                                ft_vec = float3(mul_legacy(tx, t_inv), mul_legacy(ty, t_inv), mul_legacy(tz, t_inv));
+
+                                float bx = fmad(fn_base.z, f0.y, fneg(mul_legacy(fn_base.y, f0.z)));
+                                float by = fmad(fn_base.x, f0.z, fneg(mul_legacy(fn_base.z, f0.x)));
+                                float bz = fmad(fn_base.y, f0.x, fneg(mul_legacy(fn_base.x, f0.y)));
+                                float b_inv = rsq_(fmad(bz, bz, fmad(bx, bx, mul_legacy(by, by))));
+                                fb_vec = float3(mul_legacy(bx, b_inv), mul_legacy(by, b_inv), mul_legacy(bz, b_inv));
+
+                                if (1.0f > gb740.z)
+                                {
+                                    float2 data_840_56 = view_float2(cbv_at(e_0_840, 56u));
+                                    float det_amp = data_840_56.x;
+                                    float det_freq = data_840_56.y;
+                                    float det_w = fsub(1.0f, gb740.z);
+                                    float2 det_uv = float2(mul_legacy(det_freq, gb440.y), mul_legacy(det_freq, gb440.z));
+                                    float2 det_s = tex_0_2c0.SampleLevel(samp_0, det_uv, 0.0f).xy;
+                                    float dnx = mul_legacy(det_amp, fmad(det_s.x, 2.0f, -1.0f));
+                                    float dny = mul_legacy(det_amp, fmad(det_s.y, 2.0f, -1.0f));
+                                    float px_p = fmad(dnx, ft_vec.x, mul_legacy(dny, fb_vec.x));
+                                    float py_p = fmad(dnx, ft_vec.y, mul_legacy(dny, fb_vec.y));
+                                    float pz_p = fmad(dnx, ft_vec.z, mul_legacy(dny, fb_vec.z));
+                                    float rx_p = fmad(px_p, det_w, norm.x);
+                                    float ry_p = fmad(py_p, det_w, norm.y);
+                                    float rz_p = fmad(pz_p, det_w, norm.z);
+                                    float rp_inv = rsq_(fmad(rz_p, rz_p, fmad(rx_p, rx_p, mul_legacy(ry_p, ry_p))));
+                                    pert_n = float3(mul_legacy(rx_p, rp_inv), mul_legacy(ry_p, rp_inv), mul_legacy(rz_p, rp_inv));
+                                }
+                            }
+
+                            // Blend ov_n with pert_n (0x0d48..0x0d94).
+                            float ox_b = fmad(fsub(ov_n.x, pert_n.x), ov_w, pert_n.x);
+                            float oy_b = fmad(fsub(ov_n.y, pert_n.y), ov_w, pert_n.y);
+                            float oz_b = fmad(fsub(ov_n.z, pert_n.z), ov_w, pert_n.z);
+                            ov_n = normalize_yxz(ox_b, oy_b, oz_b);
+
+                            uint new_flags = mat_flags | 0x1u;
+                            if (frame_idx != 0x7ffu && 0.0196078438f < det_mask)
+                            {
+                                float uy = fmad(gb440.z, 2.0f, -1.0f);
+                                float ux = fmad(gb440.y, 2.0f, -1.0f);
+                                float3 data_840_80 = view_float3(cbv_at(e_0_840, 80u), 0u);
+                                float p0 = data_840_80.x;
+                                float p1 = data_840_80.y;
+                                float p2 = data_840_80.z;
+                                float p_r = view_float(cbv_at(e_0_840, 64u), 0u);
+                                new_flags = mat_flags | 0x805u;
+
+                                float mag = sqrt_(fmad(ux, ux, mul_legacy(uy, uy)));
+                                float pw = exp2_(mul_legacy(p2, log2_(saturate(mul_legacy(p0, mag)))));
+                                float wx = fmad(fb_vec.x, uy, mul_legacy(ft_vec.x, ux));
+                                float wy = fmad(fb_vec.y, uy, mul_legacy(ft_vec.y, ux));
+                                float wz = fmad(fb_vec.z, uy, mul_legacy(ft_vec.z, ux));
+                                float winv = rsq_(fmad(wz, wz, fmad(wx, wx, mul_legacy(wy, wy))));
+
+                                float dx_b = fmad(fneg(wx), winv, fneg(fn_base.x));
+                                float dy_b = fmad(fneg(wy), winv, fneg(fn_base.y));
+                                float dz_b = fmad(fneg(wz), winv, fneg(fn_base.z));
+                                float bx_f = fmad(fneg(pw), mul_legacy(p1, dx_b), fmad(p1, dx_b, fn_base.x));
+                                float by_f = fmad(fneg(pw), mul_legacy(p1, dy_b), fmad(p1, dy_b, fn_base.y));
+                                float bz_f = fmad(fneg(pw), mul_legacy(p1, dz_b), fmad(p1, dz_b, fn_base.z));
+                                v36_rough = p_r;
+
+                                float binv = rsq_(fmad(bz_f, bz_f, fmad(bx_f, bx_f, mul_legacy(by_f, by_f))));
+                                float nx_m = fmad(fmad(bx_f, binv, fneg(norm.x)), det_mask, norm.x);
+                                float ny_m = fmad(fmad(by_f, binv, fneg(norm.y)), det_mask, norm.y);
+                                float nz_m = fmad(fmad(bz_f, binv, fneg(norm.z)), det_mask, norm.z);
+                                float ninv = rsq_(fmad(nz_m, nz_m, fmad(nx_m, nx_m, mul_legacy(ny_m, ny_m))));
+                                norm = float3(mul_legacy(nx_m, ninv), mul_legacy(ny_m, ninv), mul_legacy(nz_m, ninv));
+                            }
+                            mat_flags = new_flags;
+                            blend_w = ov_w;
+                            zero_rough_bias = true;
+                        }
+                        v3_out = 0.0f;
+                    }
+                    else
+                    {
+                        mat_flags |= 0x10u;
+                        uint b_test = (uint(fmul(255.0f, gb740.x)) & 0x80u) | mask_bit;
+                        if (b_test != 0u)
+                            apply_ov = bfe_u32(uint(fmul(255.0f, gb560.x)), 6u, 1u);
+                        if (mask_bit != 0u)
+                        {
+                            blend_w = ov_w;
+                            float ox_b = fmad(ov_w, fsub(ov_n.x, norm.x), norm.x);
+                            float oy_b = fmad(ov_w, fsub(ov_n.y, norm.y), norm.y);
+                            float oz_b = fmad(ov_w, fsub(ov_n.z, norm.z), norm.z);
+                            ov_n = normalize_yxz(ox_b, oy_b, oz_b);
+                        }
+                        zero_rough_bias = true;
+                        v3_out = gb740.w;
+                    }
+
+                    if ((((mat_flags & 0x400u) | mask_bit) != 0u) && (apply_ov != 0u))
+                    {
+                        float nx_f = fmad(blend_w, fsub(ov_n.x, norm.x), norm.x);
+                        float ny_f = fmad(blend_w, fsub(ov_n.y, norm.y), norm.y);
+                        float nz_f = fmad(blend_w, fsub(ov_n.z, norm.z), norm.z);
+                        norm = normalize_yxz(nx_f, ny_f, nz_f);
+                    }
+                    v38_sub = v3_out;
+                }
+
+                // ---- Shadow evaluation gate (backfacing pixels skip depth/gb560/ray/CBV loads) ----
+                bool is_path_b = (mat_flags & 0x490u) != 0u;
+                bool enter_shadow = is_path_b;
+                if (!is_path_b)
+                {
+                    float ndotl = fmad(fneg(norm.z), light_dir.z,
+                        fmad(norm.x, fneg(light_dir.x), fneg(mul_legacy(light_dir.y, norm.y))));
+                    enter_shadow = !(0.0f > fadd(0.01f, ndotl));
+                }
+                normal = norm;
+                uint slot = (is_path_b ? 2u : 0u) + wave;
+
+                if (enter_shadow)
+                {
+                    float px_f = float(px);
+                    float py_f = float(py);
+                    float uv_x = mul_legacy(inv_w, fadd(0.5f, px_f));
+                    float uv_y = mul_legacy(inv_h, fadd(0.5f, py_f));
+                    float ndc_x = fmad(uv_x, 2.0f, -1.0f);
+                    float ndc_y = fmad(uv_y, -2.0f, 1.0f);
+
+                    bool tile_no_cloud = ((tile_flags & 0x8u) == 0u);
+
+                    float4 data_e0_32 = view_float4(cbv_at(e_1_e0, 32u), 0u);
+                    float s68 = data_e0_32.x;
+                    float s69 = data_e0_32.y;
+                    float s70 = data_e0_32.z;
+                    float s71 = data_e0_32.w;
+
+                    float3 data_120_32 = view_float3(cbv_at(e_1_120, 32u), 0u);
+                    float s0_cam = data_120_32.x;
+                    float s1_cam = data_120_32.y;
+                    float s2_cam = data_120_32.z;
+
+                    float2 data_120_64 = view_float2(cbv_at(e_1_120, 64u));
+                    float jit_x = data_120_64.x;
+                    float jit_y = data_120_64.y;
+
+                    uint2 w_120_0 = cbv_at(e_1_120, 0u);
+                    float4 data_120_0_0 = view_float4(w_120_0, 0u);
+                    float4 data_120_0_1 = view_float4(w_120_0, 4u);
+                    float m16 = data_120_0_0.x, m17 = data_120_0_0.y, m18 = data_120_0_0.z, m19 = data_120_0_0.w;
+                    float m20 = data_120_0_1.x, m21 = data_120_0_1.y, m22 = data_120_0_1.z, m23 = data_120_0_1.w;
+
+                    uint2 w_e0_0 = cbv_at(e_1_e0, 0u);
+                    float3 data_e0_0_0 = view_float3(w_e0_0, 0u);
+                    float3 data_e0_0_1 = view_float3(w_e0_0, 4u);
+                    float l8 = data_e0_0_0.x,  l9 = data_e0_0_0.y,  l10 = data_e0_0_0.z;
+                    float l12 = data_e0_0_1.x, l13 = data_e0_0_1.y, l14 = data_e0_0_1.z;
+
+                    float s88_slope = view_float(raw_const(e_0_140, sh_0_140, 308u), 0u);
+
+                    uint depth_bits = asuint(tex_0_540.Load(pix_coord).x);
+                    if (!loaded_560)
+                        gb560 = tex_0_560.Load(pix_coord);
+
+                    float rx = mul_legacy(m19, fadd(jit_x, ndc_x));
+                    float ry = mul_legacy(m23, fadd(jit_y, ndc_y));
+                    ray.x = fsub(fmad(m20, ry, mul_legacy(m16, rx)), s0_cam);
+                    ray.y = fsub(fmad(m21, ry, mul_legacy(m17, rx)), s1_cam);
+                    ray.z = fsub(fmad(m22, ry, mul_legacy(m18, rx)), s2_cam);
+
+                    float lray_x = fmad(s68, ray.z, fmad(l12, ray.y, mul_legacy(l8, ray.x)));
+                    float lray_y = fmad(s69, ray.z, fmad(l13, ray.y, mul_legacy(l9, ray.x)));
+                    float lray_z = fmad(s70, ray.z, fmad(l14, ray.y, mul_legacy(l10, ray.x)));
+
+                    float v35_rough_bias = zero_rough_bias ? 0.0f : mul_legacy(s88_slope, mul_legacy(
+                        fmad(gb560.x, asfloat(0x40b84a12u), -2.879521f),
+                        abs(fmad(gb560.x, 2.0f, -1.0f))));
+                    uint v30_entity = (uint(fmul(255.0f, gb560.w)) << 8u) | uint(fmul(255.0f, gb560.z));
+                    float depth_abs = asfloat(0x7fffffffu & depth_bits);
+                    lin_z = mul_legacy(proj_a, rcp_(fsub(depth_denom_base, depth_abs)));
+#else
             // ---- G-buffer loads & ray/normal reconstruction (0x0158..0x03dc) ----
             // Eight tile bits plus four local bits fit exactly in FP32.
             float px_f = float(px);
@@ -1190,6 +1495,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
             if (enter_shadow)
             {
+#endif
                 cloud = 1.0f;
 
                 // Alternate depth for roughness == 0 && (mat_flags & 0x40) (0x1084..0x10fc).
@@ -1548,6 +1854,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                     }
                 }
             }
+#if SUN_LEAN
+            }
+#endif
         }
 
 #if SUN_TINTED
@@ -1583,6 +1892,20 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
         GroupMemoryBarrierWithGroupSync();
 
+#if SUN_LEAN
+        if (work == 0u)
+        {
+            // MEETS_DEPTH was reduced before the barrier above; finalize `apart` here so work 0 can skip dead
+            // `second_look` on split pairs and vote `MARK_APART` before the contact-shadow barrier.
+            float nearest = from_order(meets[MEETS_DEPTH + wave]);
+            float farthest = from_order(meets[MEETS_DEPTH + MOST + wave]);
+            float across = fmad(fneg(abs(farthest)), rcp_(abs(nearest)), 1.0f);
+            apart = apart && !(0.01f > abs(across));
+            if (apart && view_dword(cbv_at(e_1_e0, 396u), 0u) != 0u)
+                apart = ((tex_1_a0.Load(int3(tile_x >> 4u, tile_y >> 4u, 0)).x >> 6u) & 1u) != 0u;
+        }
+#endif
+
         // ---- The second part ----
         // .x: the light of the pixel of this work. .y: that of its partner, as far as the first work can say it.
         float2 light = 0.0f;
@@ -1609,7 +1932,13 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 // stays 0 through every product and no wave mark is raised.
                 uint meet_slot = 4u * work + slot;
                 bool need_second = meets[meet_slot] != meets[meet_slot + MOST];
+#if SUN_LEAN
+                if (work == 0u && need_second)
+                    marked = wide;
+                if ((work == 1u || apart) && need_second)
+#else
                 if (work == 1u && need_second)
+#endif
                 {
                     bool lit_max = saturate(fadd(fade_add, first_look)) >= 1.0f;
                     bool mode1 = (view_dword(cbv_at(e_1_120, 252u), 0u) & 0x20u) != 0u;
@@ -1934,6 +2263,13 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                     {
                         if (step > 0u)
                         {
+#if SUN_LEAN
+                            if (!mode1 && acc == 0.0f)
+                            {
+                                acc = 0.0f;
+                                break;
+                            }
+#endif
                             pos_u = fadd(pos_u, step_u);
                             pos_v = fadd(pos_v, step_v);
                             pos_z = fadd(pos_z, step_z);
@@ -1942,6 +2278,13 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             step_z = fmul(step_z, step_scale);
                             step_t = fmul(step_t, step_scale);
                         }
+#if SUN_LEAN
+                        if (step > 0u && acc == 0.0f)
+                        {
+                            acc = 0.0f;
+                            continue;
+                        }
+#endif
                         float su = fmad(step_u, jitter, pos_u);
                         float sv = fmad(step_v, jitter, pos_v);
                         float sz = fmad(step_z, jitter, pos_z);
@@ -1981,6 +2324,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
             }
         }
 
+#if SUN_LEAN
+        if (work == 0u && runs && apart)
+            raise_mark(MARK_APART);
+#endif
+
         GroupMemoryBarrierWithGroupSync();
 
         // The march's tail (steps 4..11) and what comes of it (0x3f88..0x46b0; be6c 0x3a10..0x4cbc).
@@ -1989,32 +2337,48 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
             float acc = cs_acc;
             if (!march_mode1 || (marks & (1u << (MARK_MARCH + 4u * work + (kept & KEPT_SLOT)))) != 0u)
             {
-                float cs_jitter = jitter;
-                bool  use_rel_test = march_rel_test;
-                bool  allow_pos_tail = march_pos_tail;
-                uint  heap_off = view_dword(cbv_at(e_0_880, 536u), 0u) << 5u;
-                float pos_u = cs_pos_u, pos_v = cs_pos_v, pos_z = cs_pos_z;
-                float step_u = cs_step_u, step_v = cs_step_v, step_z = cs_step_z, step_t = cs_step_t;
-
-                [loop]
-                for (uint step = 4u; step < 12u; ++step)
+#if SUN_LEAN
+                if (acc == 0.0f)
                 {
-                    pos_u = fadd(pos_u, step_u);
-                    pos_v = fadd(pos_v, step_v);
-                    pos_z = fadd(pos_z, step_z);
-                    step_u = fmul(step_u, cs_scale);
-                    step_v = fmul(step_v, cs_scale);
-                    step_z = fmul(step_z, cs_scale);
-                    step_t = fmul(step_t, cs_scale);
-                    float su = fmad(step_u, cs_jitter, pos_u);
-                    float sv = fmad(step_v, cs_jitter, pos_v);
-                    float sz = fmad(step_z, cs_jitter, pos_z);
-                    float samp = heap_tex(heap_off).SampleLevel(samp_4, float2(su, sv), 0.0f).x;
-                    float contrib = eval_contact_step(
-                        samp, sz, step_t, cs_thick_scale, s55_zbias,
-                        cs_neg_op, cs_pos_op, cs_neg_bias, cs_pos_bias,
-                        true, allow_pos_tail, use_rel_test);
-                    acc = mul_legacy(acc, contrib);
+                    acc = 0.0f;
+                }
+                else
+#endif
+                {
+                    float cs_jitter = jitter;
+                    bool  use_rel_test = march_rel_test;
+                    bool  allow_pos_tail = march_pos_tail;
+                    uint  heap_off = view_dword(cbv_at(e_0_880, 536u), 0u) << 5u;
+                    float pos_u = cs_pos_u, pos_v = cs_pos_v, pos_z = cs_pos_z;
+                    float step_u = cs_step_u, step_v = cs_step_v, step_z = cs_step_z, step_t = cs_step_t;
+
+                    [loop]
+                    for (uint step = 4u; step < 12u; ++step)
+                    {
+#if SUN_LEAN
+                        if (acc == 0.0f)
+                        {
+                            acc = 0.0f;
+                            break;
+                        }
+#endif
+                        pos_u = fadd(pos_u, step_u);
+                        pos_v = fadd(pos_v, step_v);
+                        pos_z = fadd(pos_z, step_z);
+                        step_u = fmul(step_u, cs_scale);
+                        step_v = fmul(step_v, cs_scale);
+                        step_z = fmul(step_z, cs_scale);
+                        step_t = fmul(step_t, cs_scale);
+                        float su = fmad(step_u, cs_jitter, pos_u);
+                        float sv = fmad(step_v, cs_jitter, pos_v);
+                        float sz = fmad(step_z, cs_jitter, pos_z);
+                        float samp = heap_tex(heap_off).SampleLevel(samp_4, float2(su, sv), 0.0f).x;
+                        float contrib = eval_contact_step(
+                            samp, sz, step_t, cs_thick_scale, s55_zbias,
+                            cs_neg_op, cs_pos_op, cs_neg_bias, cs_pos_bias,
+                            true, allow_pos_tail, use_rel_test);
+                        acc = mul_legacy(acc, contrib);
+                    }
                 }
             }
 
@@ -2042,6 +2406,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
         if (work == 0u)
         {
+#if !SUN_LEAN
             // Whether the partner gets work of its own (be6c 0x8a34..0x8b34).
             float nearest = from_order(meets[MEETS_DEPTH + wave]);
             float farthest = from_order(meets[MEETS_DEPTH + MOST + wave]);
@@ -2049,6 +2414,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
             apart = apart && !(0.01f > abs(across));
             if (apart && view_dword(cbv_at(e_1_e0, 396u), 0u) != 0u)
                 apart = ((tex_1_a0.Load(int3(tile_x >> 4u, tile_y >> 4u, 0)).x >> 6u) & 1u) != 0u;
+#endif
 
             if (runs)
             {
@@ -2066,6 +2432,10 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 uint i = (nx * (tile_y >> 4u) + (tile_x >> 4u)) + ((ny * nx) << 1u);
                 InterlockedOr(tiles[min(i, MAX_INDEX)], 0x4000u);
             }
+#if SUN_LEAN
+            if ((marks & (1u << MARK_APART)) == 0u)
+                break;
+#endif
             runs = runs && apart;
         }
     }

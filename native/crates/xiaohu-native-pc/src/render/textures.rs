@@ -318,6 +318,16 @@ const LATE_BY_ITSELF: bool = true;
 
 const LATE_TWINS: &str = "XIAOHU_NATIVE_LATE_TWINS";
 
+/// Switch for narrowing `UNORM` and `FLOAT` render-target castable formats (`engine/parts.rs`, `SAVINGS`).
+pub(crate) const NARROW_CASTS: &str = "XIAOHU_NATIVE_PC_NARROW_CASTS";
+
+fn narrow_casts_wanted(said: Option<&str>, by_itself: impl FnOnce() -> bool) -> bool {
+    match said.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(word) => matches!(word.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"),
+        None => by_itself(),
+    }
+}
+
 /// `XIAOHU_NATIVE_PC_NARROW_CASTS=1` (off by default, counts from the start): for `UNORM` and `FLOAT` render targets, omits `UINT`, `SNORM`,
 /// `SINT`, and cross-class (`FLOAT`<->`UNORM`) formats from `CreateCommittedResource3`'s `pCastableFormats`, keeping only sRGB/linear twins
 /// (`R8G8B8A8`, `B8G8R8A8`, `B8G8R8X8`) so hardware delta colour compression can stay enabled. If an omitted cast is ever requested at runtime,
@@ -329,9 +339,11 @@ pub(super) fn narrow_casts() -> bool {
         return true;
     }
     *ON.get_or_init(|| {
-        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_NARROW_CASTS");
+        let on = narrow_casts_wanted(std::env::var(NARROW_CASTS).ok().as_deref(), || {
+            crate::engine::parts::saving_asked(NARROW_CASTS)
+        });
         if on {
-            tracing::info!("PC renderer: UNORM and FLOAT render targets omit integer and cross-class castable formats (XIAOHU_NATIVE_PC_NARROW_CASTS=1)");
+            tracing::info!("PC renderer: UNORM and FLOAT render targets omit integer and cross-class castable formats ({NARROW_CASTS}=0: off)");
         }
         on
     })
@@ -781,7 +793,7 @@ impl Tex {
     }
 
     /// The whole texture as a shader view's words, for a view with none of its own.
-    fn whole(&self, unordered: bool) -> [u32; 10] {
+    pub(crate) fn whole(&self, unordered: bool) -> [u32; 10] {
         let array = self.title.slices() > 1;
         let kind = match (self.title.dimension, array, self.title.samples > 1) {
             (2, false, _) => 2,
@@ -1126,6 +1138,14 @@ pub(crate) struct Textures {
     wide_shapes: Mutex<HashSet<Shape>>,
     /// `(resource_format, view_format)` pairs already logged when narrowing fell back to full casts.
     widened_logged: Mutex<HashSet<(u32, u32)>>,
+    /// Serialises rare runtime [`Self::widen`] calls so concurrent wideners never race or double-enqueue copies.
+    widen_lock: Mutex<()>,
+    /// Pending `(old, new)` replacements from [`Self::widen`] awaiting GPU texel copy (`Recorder::flush_widened`).
+    has_widen_copies: AtomicBool,
+    widen_copies: Mutex<Vec<(Arc<Tex>, Arc<Tex>)>>,
+    /// Pending `old_id -> new` replacements from [`Self::widen`] awaiting persistent descriptor rebinding (`Views::flush_widened`).
+    has_widen_rebinds: AtomicBool,
+    widen_rebinds: Mutex<HashMap<u32, Arc<Tex>>>,
 }
 
 #[derive(Default)]
@@ -1217,6 +1237,11 @@ impl Textures {
             wide_objects: Mutex::default(),
             wide_shapes: Mutex::default(),
             widened_logged: Mutex::default(),
+            widen_lock: Mutex::default(),
+            has_widen_copies: AtomicBool::new(false),
+            widen_copies: Mutex::default(),
+            has_widen_rebinds: AtomicBool::new(false),
+            widen_rebinds: Mutex::default(),
         })
     }
 
@@ -1399,9 +1424,46 @@ impl Textures {
         }
     }
 
-    /// Remakes a narrowed texture at `object` anew with full castable formats when an omitted cast `asked` is requested at runtime.
-    /// Logs once per `(format, asked)` pair and never removes the device: returns `None` on allocation failure so the caller falls back safely.
+    /// Fast-path check for pending widened-texture GPU copies (one Acquire load, false in steady state).
+    #[inline]
+    pub(crate) fn has_widen_copies(&self) -> bool {
+        self.has_widen_copies.load(Acquire)
+    }
+
+    /// Drains pending `(old, new)` widened-texture pairs awaiting `CopyResource` + layout handover on a command list.
+    pub(crate) fn take_widen_copies(&self) -> Vec<(Arc<Tex>, Arc<Tex>)> {
+        if !self.has_widen_copies.load(Acquire) {
+            return Vec::new();
+        }
+        let mut q = self.widen_copies.lock().unwrap_or_else(|e| e.into_inner());
+        let out = std::mem::take(&mut *q);
+        self.has_widen_copies.store(false, Release);
+        out
+    }
+
+    /// Fast-path check for pending persistent descriptor rebinds after [`Self::widen`].
+    #[inline]
+    pub(crate) fn has_widen_rebinds(&self) -> bool {
+        self.has_widen_rebinds.load(Acquire)
+    }
+
+    /// Drains pending `old_id -> new` replacements for `Views::took_places`.
+    pub(crate) fn take_widen_rebinds(&self) -> HashMap<u32, Arc<Tex>> {
+        if !self.has_widen_rebinds.load(Acquire) {
+            return HashMap::new();
+        }
+        let mut q = self.widen_rebinds.lock().unwrap_or_else(|e| e.into_inner());
+        let out = std::mem::take(&mut *q);
+        self.has_widen_rebinds.store(false, Release);
+        out
+    }
+
+    /// Remakes a narrowed texture at `object` anew with full castable formats when an omitted cast `asked` is requested at runtime,
+    /// preserves any `share()` aliases pointing to `old.id`, and enqueues both a GPU texel copy (`old -> new`) and persistent
+    /// descriptor rebinding (`Views::flush_widened`) before `old` is retired. Logs once per `(format, asked)` pair and never removes
+    /// the device: returns `None` on allocation failure so the caller falls back safely.
     pub(crate) fn widen(&self, object: usize, old: &Arc<Tex>, asked: u32) -> Option<Arc<Tex>> {
+        let _one = self.widen_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.wide_objects.lock().unwrap_or_else(|e| e.into_inner()).insert(object);
         self.wide_shapes.lock().unwrap_or_else(|e| e.into_inner()).insert(old.title);
         let f = pc_format(asked);
@@ -1428,6 +1490,9 @@ impl Textures {
             }
         };
         made.laid = old.laid;
+        if old.was_written() {
+            made.mark_written();
+        }
         let new = Arc::new(made);
         let chosen = self.by_object.with_write(object, |all| match all.get(&object) {
             Some(cur) if cur.id == old.id => Ok((new.clone(), all.insert(object, new.clone()))),
@@ -1436,6 +1501,47 @@ impl Textures {
         });
         match chosen {
             Ok((tex, prev)) => {
+                if old.shared.load(Relaxed) {
+                    let mut aliases = Vec::new();
+                    self.by_object.for_each_shard(|all| {
+                        for (&other, cur) in all.iter() {
+                            if other != object && cur.id == old.id {
+                                aliases.push(other);
+                            }
+                        }
+                    });
+                    if !aliases.is_empty() {
+                        let mut wide_objs = self.wide_objects.lock().unwrap_or_else(|e| e.into_inner());
+                        for &other in &aliases {
+                            wide_objs.insert(other);
+                        }
+                        drop(wide_objs);
+                        let mut moved_alias = false;
+                        for other in aliases {
+                            moved_alias |= self.by_object.with_write(other, |all| match all.get_mut(&other) {
+                                Some(cur) if cur.id == old.id => {
+                                    *cur = tex.clone();
+                                    true
+                                }
+                                _ => false,
+                            });
+                        }
+                        if moved_alias {
+                            tex.shared.store(true, Relaxed);
+                        }
+                    }
+                }
+                old.left.store(true, Relaxed);
+                {
+                    let mut copies = self.widen_copies.lock().unwrap_or_else(|e| e.into_inner());
+                    copies.push((old.clone(), tex.clone()));
+                    self.has_widen_copies.store(true, Release);
+                }
+                {
+                    let mut rebinds = self.widen_rebinds.lock().unwrap_or_else(|e| e.into_inner());
+                    rebinds.insert(old.id, tex.clone());
+                    self.has_widen_rebinds.store(true, Release);
+                }
                 self.counts.widened.fetch_add(1, Relaxed);
                 if let Some(prev) = prev.filter(|p| !self.is_anothers(p)) {
                     self.retire(prev);
@@ -1861,11 +1967,12 @@ impl Textures {
         let dead = dead_may_go();
         let began = dead.then(Instant::now);
         let clear = resources::cleared_to(object).filter(|_| CLEAR_VALUES.on());
-        let narrow = self.wants_narrow(Some(object), &shape);
+        let plain_rows = matches!(words[11], 1 | 0x100);
+        let narrow = !plain_rows && self.wants_narrow(Some(object), &shape);
         let mirror = self.mirror_ahead.as_ref().filter(|_| shape.drawn() && crate::engine::order::is_mirror() && (!narrow_casts() || narrow));
         let key = MirrorKey { shape, clear };
         let whole = |t: Tex| if twins_wait() { Ok(t) } else { self.put_twins(&t).map(|()| t) };
-        let alias_obj = (!matches!(words[11], 1 | 0x100)).then_some(object);
+        let alias_obj = (!plain_rows).then_some(object);
         let made = match mirror.and_then(|ahead| ahead.take(key)) {
             Some(t) => {
                 t.used.again();
@@ -2959,6 +3066,11 @@ fn lies(all: &[(usize, Arc<Tex>)]) -> Vec<stale::Lies> {
 }
 
 #[cfg(test)]
+pub(super) fn force_narrow_casts(on: bool) -> bool {
+    tests::NARROW_CASTS.replace(on)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
@@ -3640,6 +3752,18 @@ mod tests {
     }
 
     #[test]
+    fn narrow_casts_saving_respects_own_switch() {
+        assert_eq!([true, false].map(|by| narrow_casts_wanted(None, || by)), [true, false]);
+        assert_eq!([true, false].map(|by| narrow_casts_wanted(Some(" "), || by)), [true, false]);
+        for off in ["0", "off", "false", "no"] {
+            assert!(!narrow_casts_wanted(Some(off), || unreachable!()), "{off}");
+        }
+        for on in ["1", " On ", "true", "yes"] {
+            assert!(narrow_casts_wanted(Some(on), || unreachable!()), "{on}");
+        }
+    }
+
+    #[test]
     fn narrow_casts_keeps_srgb_and_widens_cleanly_on_missing_cast() {
         let Some(gpu) = Gpu::get() else { return };
         let all = Textures::new(&gpu.device).expect("textures");
@@ -3702,6 +3826,37 @@ mod tests {
             gpu.device.CreateShaderResourceView(&widened.resource, Some(&as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&view_words)), h.GetCPUDescriptorHandleForHeapStart());
             gpu.device.GetDeviceRemovedReason().expect("no removed device");
         }
+        // Verify widen enqueued both a live-texel copy pair and a persistent descriptor rebind.
+        assert!(all.has_widen_copies() && all.has_widen_rebinds());
+        let copies = all.take_widen_copies();
+        assert_eq!(copies.len(), 1);
+        assert!(Arc::ptr_eq(&copies[0].0, &t0) && Arc::ptr_eq(&copies[0].1, &widened));
+        assert!(!all.has_widen_copies());
+        let rebinds = all.take_widen_rebinds();
+        assert_eq!(rebinds.len(), 1);
+        assert!(Arc::ptr_eq(rebinds.get(&t0.id).unwrap(), &widened));
+        assert!(!all.has_widen_rebinds());
+
+        // 6. Row-major (`in_place`) targets are never narrowed (no hardware DCC, preserves in_place metadata).
+        let mut row_major = words(3, 64, 64, 1, 1, 28, 1, TARGET | UNORDERED);
+        row_major[11] = 1;
+        let t_rm = all.of(0x9007, &row_major).expect("row_major");
+        assert!(!t_rm.narrowed && t_rm.casts.contains(&30));
+
+        // 7. Widening a `share()`-aliased target updates every object pointing to `old.id` and preserves `shared`.
+        let shared_w = words(3, 64, 64, 1, 1, 28, 1, TARGET);
+        let sa = all.of(0x9008, &shared_w).expect("shared_a");
+        let sb = all.of(0x9009, &shared_w).expect("shared_b");
+        assert!(sa.narrowed && sb.narrowed && all.share(0x9008, 0x9009));
+        let before_w = all.get(0x9008).unwrap();
+        assert!(Arc::ptr_eq(&before_w, &all.get(0x9009).unwrap()) && before_w.shared.load(Relaxed));
+        let wide_s = all.widen(0x9008, &before_w, 30).expect("widened_shared");
+        assert!(Arc::ptr_eq(&all.get(0x9008).unwrap(), &wide_s));
+        assert!(Arc::ptr_eq(&all.get(0x9009).unwrap(), &wide_s));
+        assert!(wide_s.shared.load(Relaxed));
+        let _ = all.take_widen_copies();
+        let _ = all.take_widen_rebinds();
+
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }

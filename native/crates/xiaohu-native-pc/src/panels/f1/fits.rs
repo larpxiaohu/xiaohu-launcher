@@ -47,6 +47,10 @@ struct Wish {
     sharper: bool,
     /// How many levels textures lack.
     coarser: u32,
+    /// Per-zone mip-drop override for nearest (`band 3`) textures (`None`: follow `coarser`).
+    coarser_nearest: Option<u32>,
+    /// Per-zone mip-drop override for near (`band 2`) textures (`None`: follow `coarser`).
+    coarser_near: Option<u32>,
     /// How much farther than the game has it textures are fine, all such rows together (0: as the game has it).
     farther: f64,
     /// HDR10 output (16-bit swap chain, post-FX and generated-picture surfaces).
@@ -66,7 +70,17 @@ impl Wish {
         let mut all = if self.series_s { 3360.0 } else { 3740.0 };
         // Active in-view `files` textures and heap slack (1,166..1,410 MiB on S; 1,236..1,788 MiB on X). (A level less: a guess.)
         let textures = if self.series_s { 1160.0 } else { 1620.0 };
-        all += textures * [1.0, 0.5, 0.35][self.coarser.min(2) as usize];
+        let scale = [1.0, 0.5, 0.35];
+        let base = self.coarser.min(2);
+        let texture_share = if self.coarser_nearest.is_none() && self.coarser_near.is_none() {
+            scale[base as usize]
+        } else {
+            // (Guess: nearest band ~35% of active streamed texture bytes, near ~25%, mid/far ~40%; never coarser than Texture quality.)
+            let near = self.coarser_near.unwrap_or(base).min(base);
+            let nearest = self.coarser_nearest.unwrap_or(near).min(near);
+            0.35 * scale[nearest as usize] + 0.25 * scale[near as usize] + 0.40 * scale[base as usize]
+        };
+        all += textures * texture_share;
         // The pictures the engine draws into (`textures`), and what goes with their size.
         all += 70.0 * out + 930.0 * drawn;
         // Ray-tracing structures (`structures`: ~704 MiB on S, ~900..1,050 MiB on X).
@@ -194,6 +208,8 @@ impl Preview {
             generated: if upscaler == Some(0.0) { 0 } else { self.value(s, "frame_generation").map_or(0, |n| n as u32) },
             sharper: self.value(s, "sharper_textures") == Some(1.0),
             coarser: self.value(s, "texture_detail").map_or(0, |less| less.abs() as u32),
+            coarser_nearest: crate::engine::parse_texture_zone(self.row(s, "texture_nearest")),
+            coarser_near: crate::engine::parse_texture_zone(self.row(s, "texture_near")),
             farther: s.opts.iter().filter(|o| is_distance(o.def.key)).filter_map(farther).sum(),
             hdr: self.row(s, "hdr") == "1",
             upscaled: upscaler != Some(0.0),
@@ -244,6 +260,8 @@ fn baseline_small() -> u64 {
         generated: 0,
         sharper: false,
         coarser: 0,
+        coarser_nearest: None,
+        coarser_near: None,
         farther: 0.0,
         hdr: false,
         upscaled: true,
@@ -353,7 +371,7 @@ fn best_tip_of(wish: &Wish, include_fg: bool) -> Option<Tip> {
         try_fix(Tip::Rays, Wish { rays: false, reconstruction: false, ..wish.clone() });
     }
     if wish.coarser == 0 {
-        try_fix(Tip::Textures, Wish { coarser: 1, ..wish.clone() });
+        try_fix(Tip::Textures, Wish { coarser: 1, coarser_nearest: None, coarser_near: None, ..wish.clone() });
     }
     if include_fg && wish.generated > 0 {
         try_fix(Tip::FrameGen, Wish { generated: 0, ..wish.clone() });
@@ -428,7 +446,7 @@ fn room() -> u64 {
 fn counts(s: &State, item: Item) -> bool {
     match item {
         Item::Console => true,
-        Item::Start(i) => matches!(STARTS[i].key, picture::PRESET | "ray_tracing" | "ray_reconstruction" | "aspect_ratio" | "supersampling" | "hdr" | "crisp_shadows"),
+        Item::Start(i) => matches!(STARTS[i].key, picture::PRESET | "ray_tracing" | "ray_reconstruction" | "aspect_ratio" | "supersampling" | "hdr" | "crisp_shadows" | "texture_nearest" | "texture_near"),
         Item::Opt(o) => matches!(s.opts[o].def.key, "resolution" | "upscaler" | "upscaler_mode" | "scaling_mode" | "frame_generation" | "sharper_textures" | "texture_detail")
             || is_distance(s.opts[o].def.key),
         _ => false,
@@ -483,6 +501,10 @@ pub(super) fn helps(s: &State, item: Item) -> bool {
             "supersampling" => now.row(s, "supersampling") != "0",
             "hdr" => now.row(s, "hdr") == "1",
             "crisp_shadows" => now.row(s, "crisp_shadows") == "1",
+            "texture_nearest" | "texture_near" => {
+                let base = now.value(s, "texture_detail").map_or(0, |less| less.abs() as u32);
+                crate::engine::parse_texture_zone(now.row(s, STARTS[i].key)).is_some_and(|drop| drop < base)
+            }
             _ => false,
         },
         Item::Opt(o) => match s.opts[o].def.key {
@@ -500,8 +522,8 @@ mod tests {
     use super::*;
 
     fn runs() -> [Wish; 4] {
-        let small = Wish { out: (1920, 1080), part: 0.5813, series_s: true, rays: true, reconstruction: false, generated: 0, sharper: false, coarser: 0, farther: 0.0, hdr: false, upscaled: true, crisp_shadows_mb: 0 };
-        let large = Wish { out: (3840, 2160), part: 2.0 / 3.0, series_s: false, rays: true, reconstruction: true, generated: 1, sharper: true, coarser: 0, farther: 1.0, hdr: false, upscaled: true, crisp_shadows_mb: 0 };
+        let small = Wish { out: (1920, 1080), part: 0.5813, series_s: true, rays: true, reconstruction: false, generated: 0, sharper: false, coarser: 0, coarser_nearest: None, coarser_near: None, farther: 0.0, hdr: false, upscaled: true, crisp_shadows_mb: 0 };
+        let large = Wish { out: (3840, 2160), part: 2.0 / 3.0, series_s: false, rays: true, reconstruction: true, generated: 1, sharper: true, coarser: 0, coarser_nearest: None, coarser_near: None, farther: 1.0, hdr: false, upscaled: true, crisp_shadows_mb: 0 };
         [small.clone(), Wish { generated: 1, ..small }, large.clone(), Wish { part: 1.0, ..large }]
     }
 
@@ -579,7 +601,7 @@ mod tests {
 
     #[test]
     fn it_reckons_nat70_and_ultrawide_overflow_logs() {
-        let base = Wish { out: (2560, 1440), part: 2.0 / 3.0, series_s: false, rays: true, reconstruction: false, generated: 0, sharper: false, coarser: 0, farther: 0.0, hdr: false, upscaled: true, crisp_shadows_mb: 0 };
+        let base = Wish { out: (2560, 1440), part: 2.0 / 3.0, series_s: false, rays: true, reconstruction: false, generated: 0, sharper: false, coarser: 0, coarser_nearest: None, coarser_near: None, farther: 0.0, hdr: false, upscaled: true, crisp_shadows_mb: 0 };
         let sq = Wish { series_s: true, ..base.clone() };
         let xp = Wish { part: 0.5, ..base.clone() };
         let xq_nort = Wish { rays: false, ..base.clone() };
@@ -611,7 +633,7 @@ mod tests {
     /// to 7,750 with them, when Windows moved 250 to 600 MiB out.
     #[test]
     fn generated_pictures_do_not_fit_an_8_gb_card_at_1440p_with_rays() {
-        let of = Wish { out: (2560, 1440), part: 0.5813, series_s: true, rays: true, reconstruction: true, generated: 0, sharper: true, coarser: 0, farther: 0.0, hdr: false, upscaled: true, crisp_shadows_mb: 0 };
+        let of = Wish { out: (2560, 1440), part: 0.5813, series_s: true, rays: true, reconstruction: true, generated: 0, sharper: true, coarser: 0, coarser_nearest: None, coarser_near: None, farther: 0.0, hdr: false, upscaled: true, crisp_shadows_mb: 0 };
         let with = Wish { generated: 1, ..of.clone() };
         assert!((6_637..=7_000).contains(&of.needs()) && (7_200..=7_750).contains(&with.needs()), "{} {}", of.needs(), with.needs());
         assert_eq!([fit(of.needs(), 7_075), fit(with.needs(), 7_075)], [Some(Fit::Close), Some(Fit::Over)]);
@@ -670,6 +692,8 @@ mod tests {
             generated: 0,
             sharper: false,
             coarser: 0,
+            coarser_nearest: None,
+            coarser_near: None,
             farther: 0.0,
             hdr: false,
             upscaled: true,
@@ -696,5 +720,18 @@ mod tests {
         for (wish, room, label) in cases {
             assert!(!heavy_native_rays(&wish, room), "{label}");
         }
+    }
+
+    #[test]
+    fn texture_zone_overrides_raise_vram_only_when_finer_than_texture_quality() {
+        let base_full = runs()[0].clone();
+        let base_2 = Wish { coarser: 2, ..base_full.clone() };
+        // Default (None, None) matches plain Texture quality, and overrides coarser than Texture quality clamp to it.
+        assert_eq!(Wish { coarser_nearest: Some(2), coarser_near: Some(2), ..base_full.clone() }.needs(), base_full.needs());
+        assert_eq!(Wish { coarser_nearest: Some(2), coarser_near: Some(2), ..base_2.clone() }.needs(), base_2.needs());
+        // Keeping Nearest full (or Near 1 down) on Base=2 down sits strictly between Base=2 down and Full.
+        let nearest_full = Wish { coarser_nearest: Some(0), ..base_2.clone() }.needs();
+        let nearest_full_near_1 = Wish { coarser_nearest: Some(0), coarser_near: Some(1), ..base_2.clone() }.needs();
+        assert!(base_2.needs() < nearest_full && nearest_full < nearest_full_near_1 && nearest_full_near_1 < base_full.needs());
     }
 }

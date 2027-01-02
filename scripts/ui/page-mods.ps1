@@ -83,7 +83,7 @@ function Get-NuModsXaml {
     return @'
 <Grid x:Name="NuModsRoot">
   <Grid.RowDefinitions>
-    <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/>
+    <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/>
   </Grid.RowDefinitions>
 
   <Grid Grid.Row="0">
@@ -132,23 +132,27 @@ function Get-NuModsXaml {
       <UniformGrid x:Name="NuModsGrid" Columns="4" Margin="0,0,-16,0"/>
       <StackPanel x:Name="NuModsHand"/>
       <Button x:Name="NuModsMoreBtn" Style="{StaticResource NuBtn}" HorizontalAlignment="Center" Margin="0,4,0,12" Visibility="Collapsed"/>
-      <Border Height="1" Background="{StaticResource NuLine}" Margin="0,8,0,12"/>
-      <Grid Margin="0,0,0,8">
-        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-        <StackPanel>
-          <TextBlock x:Name="NuModsKeep" Style="{StaticResource NuMuted}" FontSize="13.5" Text="@@mods.keep@@"/>
-          <TextBlock x:Name="NuModsRisk" Style="{StaticResource NuMuted}" FontSize="13.5" Margin="0,2,0,0" Text="@@mods.risk@@"/>
-          <WrapPanel Margin="0,10,0,0">
-            <Button x:Name="NuModsAddBtn" Style="{StaticResource NuBtn}" Margin="0,0,16,8" Content="@@mods.add@@"/>
-            <TextBlock x:Name="NuModsSortLabel" Style="{StaticResource NuMuted}" VerticalAlignment="Center" Margin="0,0,8,8" Text="@@mods.sort@@"/>
-            <ComboBox x:Name="NuModsSort" Style="{StaticResource NuCombo}" MinWidth="170" Margin="0,0,0,8" AutomationProperties.Name="@@mods.sort@@"/>
-          </WrapPanel>
-        </StackPanel>
-      </Grid>
     </StackPanel>
   </ScrollViewer>
 
-  <Border x:Name="NuModsDetail" Grid.Row="1" Grid.RowSpan="3" Visibility="Collapsed" Margin="0,12,0,0">
+  <StackPanel x:Name="NuModsFoot" Grid.Row="4" Margin="0,4,0,0">
+    <StackPanel.Style><Style TargetType="StackPanel"><Style.Triggers><DataTrigger Binding="{Binding Visibility, ElementName=NuModsDetail}" Value="Visible"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
+    <Border Height="1" Background="{StaticResource NuLine}" Margin="0,4,0,10"/>
+    <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <StackPanel>
+        <TextBlock x:Name="NuModsKeep" Style="{StaticResource NuMuted}" FontSize="13.5" Text="@@mods.keep@@" Visibility="Collapsed"/>
+        <TextBlock x:Name="NuModsRisk" Style="{StaticResource NuMuted}" FontSize="13.5" Margin="0,2,0,0" Text="@@mods.risk@@"/>
+        <WrapPanel Margin="0,8,0,0">
+          <Button x:Name="NuModsAddBtn" Style="{StaticResource NuBtn}" Margin="0,0,16,4" Content="@@mods.add@@"/>
+          <TextBlock x:Name="NuModsSortLabel" Style="{StaticResource NuMuted}" VerticalAlignment="Center" Margin="0,0,8,4" Text="@@mods.sort@@"/>
+          <ComboBox x:Name="NuModsSort" Style="{StaticResource NuCombo}" MinWidth="170" Margin="0,0,0,4" AutomationProperties.Name="@@mods.sort@@"/>
+        </WrapPanel>
+      </StackPanel>
+    </Grid>
+  </StackPanel>
+
+  <Border x:Name="NuModsDetail" Grid.Row="1" Grid.RowSpan="4" Visibility="Collapsed" Margin="0,12,0,0">
     <ScrollViewer Margin="0,0,-16,0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
       <StackPanel Style="{StaticResource NuListBody}">
         <Button x:Name="NuModsDetailBack" Style="{StaticResource NuBtnGhost}" Margin="-17,-8,0,0" HorizontalAlignment="Left" Content="@@mods.back@@"/>
@@ -578,6 +582,8 @@ function New-NuModsTile($Mod, $F) {
         $sum = New-NuModsText ([string]$Mod.Summary) 'NuMuted' 13.5
         $sum.MaxHeight = 56; $sum.TextTrimming = 'CharacterEllipsis'; $sum.Margin = New-Object Windows.Thickness(0, 3, 0, 0)
         [void]$body.Children.Add($sum)
+    } elseif ($Mod.Summary) {
+        Set-NuHelpTip $card ([string]$Mod.Summary)
     }
     $works = Get-NuModsWorks $Mod
     $state = if ($K.Wait -and (Get-Command Get-BrowseModsText -ErrorAction SilentlyContinue)) { [string](Get-BrowseModsText $K.Wait @() $script:NuLang) } else { $works }
@@ -731,6 +737,9 @@ function Connect-NuMods {
     # (Today's button: it looks whether a game runs, opens the file picker with the window as its owner, and adds.)
     $nu.NuModsAddBtn.Add_Click({ [void](Invoke-OldClick 'ModsNatAddBtn'); Request-NuModsLook -Reread })
     $nu.NuModsDetailBack.Add_Click({ [void](Invoke-NuModsBack) })
+    $keepTip = Get-NuText 'mods.keep'
+    Set-NuHelpTip $nu.NuModsAllToggle $keepTip
+    Set-NuHelpTip $nu.NuModsAllLabel $keepTip
 }
 
 # The page is left: what was found out about the mods is looked at anew when it opens again (the game may have
@@ -967,6 +976,7 @@ function Update-NuMods {
         if ($S.Detail -and -not $mod) { $S.Detail = '' }
         Set-NuModsSeen $nu.NuModsDetail ([bool]$mod)
         Set-NuModsSeen $nu.NuModsScroll (-not $mod)
+        if ($nu.NuModsFoot) { Set-NuModsSeen $nu.NuModsFoot (-not $mod) }
         if ($mod) {
             $main = Show-NuModsDetail $mod $F
             try { if ($main -and $main.IsEnabled) { [void]$main.Focus() } else { [void]$nu.NuModsDetailBack.Focus() } } catch { }

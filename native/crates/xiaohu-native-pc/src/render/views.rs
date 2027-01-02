@@ -46,7 +46,7 @@ use super::room_left::Limit;
 use super::space::{Space, Wants};
 use super::textures::{self, Shape, Tex, Textures, as_desc};
 use crate::d3d::err;
-use crate::engine::parts::{SECONDS_BACK, fast_stage_on, kept_runs_on, kept_runs_wanted, kept_views_on, kept_views_wanted, lists_once_on, lists_once_wanted};
+use crate::engine::parts::{SECONDS_BACK, fast_stage_on, kept_runs_on, kept_runs_wanted, kept_views_on, kept_views_wanted, lists_once_on, lists_once_wanted, record_lean_on};
 use crate::system::pieces;
 use crate::title::get;
 
@@ -812,14 +812,22 @@ enum HeapTarget {
 /// The live sampler parts that work just now ([`samplers::CAP`] and the others).
 #[inline]
 fn sampler_parts_mask() -> u8 {
-    use crate::engine::parts::{ANISO_AT_SPEED, ANISO_CAP, ANISO_SEEN, CALM_MIP};
-    let mut mask: u8 = [(&ANISO_CAP, samplers::CAP), (&CALM_MIP, samplers::CALM), (&ANISO_SEEN, samplers::SEEN)]
-        .iter()
-        .filter(|(part, _)| part.works())
-        .map(|(_, bit)| *bit)
-        .sum();
+    use crate::engine::parts::{ANISO_AT_SPEED, ANISO_CAP, ANISO_SEEN, ANISO_SPEED_FREE, CALM_MIP, NATIVE_SAMPLERS};
+    let mut mask: u8 = [
+        (&ANISO_CAP, samplers::CAP),
+        (&CALM_MIP, samplers::CALM),
+        (&ANISO_SEEN, samplers::SEEN),
+        (&NATIVE_SAMPLERS, samplers::NATIVE),
+    ]
+    .iter()
+    .filter(|(part, _)| part.works())
+    .map(|(_, bit)| *bit)
+    .sum();
     if ANISO_AT_SPEED.is_in_place() && ANISO_AT_SPEED.works() && samplers::is_fast() {
         mask |= samplers::SPEED;
+    }
+    if ANISO_SPEED_FREE.is_in_place() && ANISO_SPEED_FREE.works() && samplers::is_fast() {
+        mask |= samplers::SPEED_FREE;
     }
     mask
 }
@@ -1282,7 +1290,7 @@ impl Views {
         let once = self.list(slot, shift, stride);
         let at = slot as usize;
         self.va_of[at].store(va, Relaxed);
-        let was = if once || fast_stage_on() {
+        let was = if once || record_lean_on() || fast_stage_on() {
             // (Ring slots belong to one recorder and always have `short == 0`; persistent slots hold `places.making(slot)`.
             // Checking first avoids a `LOCK XCHG` immediately behind the two WC stores above.)
             let cur = self.short_of[at].load(Relaxed);
@@ -1290,14 +1298,14 @@ impl Views {
         } else {
             self.short_of[at].swap(short, Relaxed)
         };
-        let copies_short = self.copies_at.1.load(Acquire);
-        if was != short
-            && was & BYTES != 0
-            && copies_short != 0
-            && let Some(copy) = (u64::from(was & !BYTES) * 16).checked_sub(copies_short)
-            && copy < copies_bytes()
-        {
-            self.copies.lock().unwrap_or_else(|e| e.into_inner()).release(slot, copy, self.frame.load(Relaxed));
+        if was != short && was & BYTES != 0 {
+            let copies_short = self.copies_at.1.load(Acquire);
+            if copies_short != 0
+                && let Some(copy) = (u64::from(was & !BYTES) * 16).checked_sub(copies_short)
+                && copy < copies_bytes()
+            {
+                self.copies.lock().unwrap_or_else(|e| e.into_inner()).release(slot, copy, self.frame.load(Relaxed));
+            }
         }
         self.shift_of[at].store((shift / 4) as u8, Release);
         if slot < TITLE {
@@ -1310,7 +1318,7 @@ impl Views {
         let of = self.of(place);
         let (plain, packed) = (self.word(of, false), self.word(of, true));
         let both = u64::from(plain) | u64::from(packed) << 32;
-        let changed = if fast_stage_on() {
+        let changed = if record_lean_on() || fast_stage_on() {
             let cur = self.told[place as usize].load(Relaxed);
             if cur == both {
                 false
@@ -1397,18 +1405,30 @@ impl Views {
     }
 
     fn buffer_in(&self, slot: u32, v: &BufferView, target: HeapTarget) -> bool {
-        let Some((mut window, mut at)) = self.space.place_of_any(v.address) else {
-            if target != HeapTarget::PlainOnly {
-                self.why_of("a buffer outside the title's space", || format!("slot {slot}: {v:?}"));
-            }
-            self.null_in(slot, decode::BUFFER, target);
-            return false;
+        let lean = record_lean_on();
+        let (mut window, mut at, mut room, base_va) = if lean {
+            let Some(found) = self.space.buffer_place(v.address) else {
+                if target != HeapTarget::PlainOnly {
+                    self.why_of("a buffer outside the title's space", || format!("slot {slot}: {v:?}"));
+                }
+                self.null_in(slot, decode::BUFFER, target);
+                return false;
+            };
+            found
+        } else {
+            let Some((window, at)) = self.space.place_of_any(v.address) else {
+                if target != HeapTarget::PlainOnly {
+                    self.why_of("a buffer outside the title's space", || format!("slot {slot}: {v:?}"));
+                }
+                self.null_in(slot, decode::BUFFER, target);
+                return false;
+            };
+            (window, at, self.space.room(v.address), 0)
         };
         let (format, element, raw) = match v.form {
             Form::Raw => (DXGI_FORMAT_R32_TYPELESS, 4, true),
             Form::Typed { format, texel } => (DXGI_FORMAT(format as i32), u64::from(texel), false),
         };
-        let mut room = self.space.room(v.address);
         if element == 12
             && at % 12 != 0
             && let Some(other) = self.space.on_twelve(v.address, 12 * u64::from(v.count))
@@ -1471,7 +1491,8 @@ impl Views {
             }
         });
         if target != HeapTarget::PlainOnly {
-            self.says(slot, self.space.va(v.address) + u64::from(v.shift), 0, v.shift, v.stride);
+            let va = if lean { base_va } else { self.space.va(v.address) };
+            self.says(slot, va + u64::from(v.shift), 0, v.shift, v.stride);
         }
         true
     }
@@ -1550,6 +1571,7 @@ impl Views {
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va, SizeInBytes: size.min(65536).next_multiple_of(256) };
         // SAFETY: a view of a buffer of ours that stays, in our own heap.
         unsafe { self.device.CreateConstantBufferView(Some(&desc), self.seen.at(slot)) };
+        self.va_of[slot as usize].store(va, Relaxed);
         self.set_plain(slot, false);
     }
 
@@ -1681,10 +1703,12 @@ impl Views {
                             && let Some((view, part)) = tex.view(desc.as_ref(), unordered)
                         {
                             self.texture_in(slot, tex.viewed(unordered, part.plane), Some(&view), unordered, target);
+                            self.past(Keep::Ours(tex, None, How { words: view, plane: part.plane, unordered }));
                         } else if !unordered {
                             let handle = if files::is_handle(address) { Some(address) } else { self.files.plain(address, &shape) };
                             if let Some(t) = handle.and_then(|h| self.files.now(h, desc.as_ref(), BRING)) {
                                 self.texture_in(slot, t.resource(), Some(&t.words), false, target);
+                                self.past(Keep::File(t));
                             } else {
                                 self.null_in(slot, desc.map_or(4, |w| w[1].clamp(2, 10)), target);
                             }
@@ -1711,10 +1735,12 @@ impl Views {
                     && let Some((view, part)) = tex.view(Some(&words), unordered)
                 {
                     self.texture_in(slot, tex.viewed(unordered, part.plane), Some(&view), unordered, target);
+                    self.past(Keep::Ours(tex, None, How { words: view, plane: part.plane, unordered }));
                 } else if !unordered && address != 0 {
                     let handle = if files::is_handle(address) { Some(address) } else { self.files.plain(address, &resource) };
                     if let Some(t) = handle.and_then(|h| self.files.now(h, Some(&words), BRING)) {
                         self.texture_in(slot, t.resource(), Some(&t.words), false, target);
+                        self.past(Keep::File(t));
                     } else {
                         self.null_in(slot, words[1].clamp(2, 10), target);
                     }
@@ -1791,8 +1817,13 @@ impl Views {
         if place < TITLE
             && let Some(lender) = records::origin(&w)
         {
+            let sum = records::sum(&w);
+            if record_lean_on() && self.places.already_borrows(place, lender, sum) {
+                self.counts.same.fetch_add(1, Relaxed);
+                return;
+            }
             let making = self.places.making(place);
-            if let Some(anew) = self.places.borrow(place, lender, records::sum(&w)) {
+            if let Some(anew) = self.places.borrow(place, lender, sum) {
                 self.counts.same.fetch_add(1, Relaxed);
                 if anew {
                     self.tell(place);
@@ -1906,13 +1937,33 @@ impl Views {
         let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let slots: Vec<u32> = (0..SHARDS as u32).flat_map(|n| shard(n).iter().filter(|(_, k)| new(k).is_some()).map(|(&slot, _)| slot).collect::<Vec<_>>()).collect();
         for slot in slots {
-            let _making = self.places.making(slot);
-            // (Somebody may have written another view there meanwhile.)
-            let shows = shard(slot).get(&slot).and_then(new);
-            if let Some((tex, asked, how)) = shows {
-                self.turn(slot, Some(Keep::Ours(tex.clone(), asked, how)));
-                self.texture(slot, tex.viewed(how.unordered, how.plane), Some(&how.words), how.unordered);
+            let updated = {
+                let _making = self.places.making(slot);
+                // (Somebody may have written another view there meanwhile.)
+                let shows = shard(slot).get(&slot).and_then(new);
+                if let Some((tex, asked, how)) = shows {
+                    self.turn(slot, Some(Keep::Ours(tex.clone(), asked, how)));
+                    self.texture(slot, tex.viewed(how.unordered, how.plane), Some(&how.words), how.unordered);
+                    true
+                } else {
+                    false
+                }
+            };
+            if updated {
+                self.tell_borrowers(slot);
             }
+        }
+    }
+
+    /// Re-binds every persistent descriptor slot still pointing at a texture widened by [`Textures::widen`].
+    /// Must be called without holding any [`Places::making`] slot lock.
+    pub(crate) fn flush_widened(&self) {
+        if !self.textures.has_widen_rebinds() {
+            return;
+        }
+        let moved = self.textures.take_widen_rebinds();
+        if !moved.is_empty() {
+            self.took_places(&moved);
         }
     }
 
@@ -1959,6 +2010,7 @@ impl Views {
                 self.own(slot, object, &a.shape, a.words.as_ref(), a.unordered);
             }
             self.tell_borrowers(slot);
+            self.flush_widened();
         }
         self.born(object);
         self.went.fetch_add(1, Release);
@@ -1992,6 +2044,7 @@ impl Views {
             self.tell(place);
         }
         self.tell_borrowers(place);
+        self.flush_widened();
     }
 
     /// Writes what `r` describes into the slot (a file texture later).
@@ -2216,6 +2269,7 @@ impl Views {
                     n += 1;
                 }
                 self.tell_borrowers(*slot);
+                self.flush_widened();
             }
         }
         n
@@ -2237,6 +2291,7 @@ impl Views {
                 self.own(v.slot, object, &v.shape, v.words.as_ref(), v.unordered);
             }
             self.tell_borrowers(v.slot);
+            self.flush_widened();
         }
         if textures::dead_may_go() || textures::twins_wait() {
             // Copies that were made of these slots in this frame show nothing.
@@ -2482,6 +2537,7 @@ impl Views {
                 self.describe_with(slot, &says, true);
             }
             self.tell_borrowers(slot);
+            self.flush_widened();
         }
     }
 
@@ -2502,6 +2558,7 @@ impl Views {
                 self.describe_with(slot, &says, false);
             }
             self.tell_borrowers(slot);
+            self.flush_widened();
         }
     }
 
@@ -2568,6 +2625,7 @@ impl Views {
             }
         }
         let mut resolved = tex.as_ref().and_then(|t| t.view(words, unordered));
+        let mut widened = false;
         if resolved.is_none()
             && let Some(asked) = words.map(|w| w[0])
             && let Some(t) = tex.as_ref()
@@ -2576,6 +2634,7 @@ impl Views {
         {
             resolved = wide.view(words, unordered);
             tex = Some(wide);
+            widened = true;
             self.went.fetch_add(1, Release);
         }
         match resolved {
@@ -2590,6 +2649,9 @@ impl Views {
                     return self.own(slot, object, shape, words, unordered);
                 }
                 self.texture(slot, tex.viewed(unordered, part.plane), Some(&view), unordered);
+                if widened && Self::of_ring(slot) {
+                    self.flush_widened();
+                }
             }
             None => {
                 self.turn(slot, None);
@@ -2759,6 +2821,9 @@ impl Views {
                 } else {
                     all.slots.insert(slot, (record, words));
                 }
+                if self.described.has_native() {
+                    self.note_native_slots(&all, false);
+                }
                 if self.described.has_parts() && stands == 0xff {
                     self.sampler_parts.store(mask, Relaxed);
                 }
@@ -2793,10 +2858,25 @@ impl Views {
                 written += 1;
             }
         }
+        if self.described.has_native() {
+            self.note_native_slots(&all, false);
+        }
         if self.described.has_parts() {
             self.sampler_parts.store(mask, Relaxed);
         }
         Some([written, all.slots.len()])
+    }
+
+    /// Updates `NATIVE_SAMPLERS` slot classification counters for the periodic log.
+    fn note_native_slots(&self, all: &Following, swapped: bool) {
+        let (mut capped, mut reverted, mut calmed) = (0u32, 0u32, 0u32);
+        for (record, _) in all.slots.values() {
+            let (r, c, m) = self.described.native_effect(record, all.part);
+            reverted += u32::from(r);
+            capped += u32::from(c);
+            calmed += u32::from(m);
+        }
+        samplers::native_note_slots(all.slots.len() as u32, capped, reverted, calmed, swapped);
     }
 
     /// At a frame's end: when live sampler parts turned since, the samplers as they are now go into the heap no list reads, and the lists that begin from then on
@@ -2805,8 +2885,14 @@ impl Views {
     /// (The one heap used to be written again while the card stood still. At a frame's end there is always a list begun already, so that never came, each frame
     /// of such a turn waited 20 ms for it, and the samplers stayed as they were: what such runs said of `aniso_cap` and `calm_mip` up to 1 January 2027 is void.)
     pub(super) fn turn_samplers(&self) -> Option<[usize; 2]> {
-        if self.described.has_speed() || samplers::tracks_speed() {
+        if self.described.has_speed() || self.described.has_speed_free() || samplers::tracks_speed() {
             samplers::frame();
+        }
+        if self.described.has_native() {
+            samplers::native_frame(crate::engine::parts::NATIVE_SAMPLERS.works());
+        }
+        if self.described.has_speed_free() {
+            samplers::speed_free_frame(crate::engine::parts::ANISO_SPEED_FREE.works() && samplers::is_fast());
         }
         let (stands, mask) = (self.sampler_parts.load(Relaxed), sampler_parts_mask());
         if !self.described.has_parts() || stands == mask || stands == 0xff {
@@ -2844,6 +2930,9 @@ impl Views {
         self.sampler_parts.store(mask, Relaxed);
         self.samplers_since.store(now, Relaxed);
         self.samplers_now.store(to, Release);
+        if self.described.has_native() {
+            self.note_native_slots(&all, true);
+        }
         Some([written, all.slots.len()])
     }
 

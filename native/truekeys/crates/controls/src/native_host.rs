@@ -12,7 +12,7 @@
 //! writes only the list's head, and the game's attach goes by the tail, so attaching the keyboard
 //! (lib.rs, KEYBIND) replaces it.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// The keys PengVIn makes of the mouse.
 pub fn mouse_key(code: u32) -> bool {
@@ -29,9 +29,24 @@ pub struct RawEvent {
 type Handler = unsafe extern "system" fn(usize, *const RawEvent);
 
 static HANDLER: AtomicUsize = AtomicUsize::new(0);
+/// Bitmask of arrow keys (`0x25..=0x28`: Left, Up, Right, Down) whose native D-pad jobs rest
+/// while flying as driver with `fly_keys = arrows` (or custom arrow flight bindings).
+static SUPPRESS_ARROWS: AtomicU8 = AtomicU8::new(0);
+
+/// Sets which arrow keys (`bit 0 = Left 0x25 .. bit 3 = Down 0x28`) are held back from the
+/// game's native D-pad bindings on this frame.
+pub fn set_suppress_arrows(mask: u8) {
+    SUPPRESS_ARROWS.store(mask & 0x0F, Ordering::Relaxed);
+}
+
+/// Whether `code` is an arrow key currently held back from native D-pad bindings.
+pub fn arrow_suppressed(code: u32) -> bool {
+    (0x25..=0x28).contains(&code) && (SUPPRESS_ARROWS.load(Ordering::Relaxed) >> (code - 0x25)) & 1 != 0
+}
 
 unsafe extern "system" fn keys(object: usize, event: *const RawEvent) {
-    if mouse_key((*event).packed >> 8) {
+    let code = (*event).packed >> 8;
+    if mouse_key(code) || arrow_suppressed(code) {
         return;
     }
     core::mem::transmute::<usize, Handler>(HANDLER.load(Ordering::Relaxed))(object, event);
@@ -85,6 +100,22 @@ mod tests {
                 GOT.store(0, Ordering::Relaxed);
                 call(mapper, &RawEvent { packed: key << 8, _rest: [7, 0, 0] });
                 assert_eq!(GOT.load(Ordering::Relaxed) != 0, passes, "{key:#x}");
+            }
+        }
+        // Arrow suppression blocks only the masked arrow keys and restores them at once.
+        unsafe {
+            let call: Handler = core::mem::transmute(core::ptr::read_volatile(&node[1]));
+            set_suppress_arrows(0b0101); // Left (0x25) and Right (0x27)
+            for (key, passes) in [(0x25u32, false), (0x26, true), (0x27, false), (0x28, true), (0x57, true)] {
+                GOT.store(0, Ordering::Relaxed);
+                call(mapper, &RawEvent { packed: key << 8, _rest: [7, 0, 0] });
+                assert_eq!(GOT.load(Ordering::Relaxed) != 0, passes, "{key:#x}");
+            }
+            set_suppress_arrows(0);
+            for key in 0x25u32..=0x28 {
+                GOT.store(0, Ordering::Relaxed);
+                call(mapper, &RawEvent { packed: key << 8, _rest: [7, 0, 0] });
+                assert_ne!(GOT.load(Ordering::Relaxed), 0, "{key:#x}");
             }
         }
         assert!(unsafe { filter_keys([0usize; 3].as_ptr() as usize, mapper, handler) }.is_err());

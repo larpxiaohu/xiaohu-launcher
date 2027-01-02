@@ -300,6 +300,8 @@ struct Asked {
     spare: Option<Feature>,
     /// The one that takes the noise out of rays too ([`super::rr`]), since when it has made every picture, and how many that were.
     rays: Option<Feature>,
+    /// While `rr_lighter` takes turns: the other Ray Reconstruction model, kept beside `rays` so turns do not recreate it.
+    rays_spare: Option<Feature>,
     steady: Option<(Instant, u32)>,
     /// Pictures in a row it could not make.
     missed: u32,
@@ -449,7 +451,7 @@ pub(super) fn takes() -> Option<Old> {
     let mut ngx = super::reset::at_once(&CONTEXTS, |all| {
         let mut gone = Vec::new();
         for asked in all.iter_mut().flat_map(|all| all.values_mut()) {
-            gone.extend([asked.feature.take(), asked.spare.take(), asked.rays.take()].into_iter().flatten().map(|f| (f.handle, f.params, f.measured_bytes)));
+            gone.extend([asked.feature.take(), asked.spare.take(), asked.rays.take(), asked.rays_spare.take()].into_iter().flatten().map(|f| (f.handle, f.params, f.measured_bytes)));
             (asked.last, asked.last_dispatch, asked.before, asked.steady) = (None, None, None, None);
         }
         gone
@@ -576,8 +578,11 @@ fn halton(mut index: i32, base: i32) -> f32 {
 
 const PHASES_MIN_SR: i32 = 16;
 const PHASES_WITH_RAYS: i32 = 32;
-/// Wall-clock gap after which temporal history is reset when `XIAOHU_NATIVE_DLSS_CLEAN_INPUTS=1`.
+/// Wall-clock gap after which temporal history is reset (`XIAOHU_NATIVE_DLSS_CLEAN_INPUTS`).
 const MAX_HISTORY_GAP: Duration = Duration::from_secs(1);
+const CLEAN_INPUTS_SWITCH: &str = "XIAOHU_NATIVE_DLSS_CLEAN_INPUTS";
+/// Whether [`CLEAN_INPUTS_SWITCH`] is on when unset (on since 2 January 2027: no frame lost in a run through the city).
+const CLEAN_INPUTS_BY_ITSELF: bool = true;
 
 /// Opt-in `XIAOHU_NATIVE_DLSS_MIN_PHASES=1` (default off): floors DLSS SR jitter phases to 16
 /// per NVIDIA's DLSS Programming Guide section 2.2 (raising DLAA from 8 and Ultra Quality from 14).
@@ -592,15 +597,23 @@ fn min_phases() -> bool {
     })
 }
 
-/// Opt-in `XIAOHU_NATIVE_DLSS_CLEAN_INPUTS=1` (default off): nulls `ExposureTexture` when
-/// `DLSS_AUTO_EXPOSURE` is set, sanitizes non-finite/non-positive scalars for DLSS and FSR,
-/// and resets temporal history after a >1 s pause or failed dispatch.
+/// Resolves [`CLEAN_INPUTS_SWITCH`] from raw environment value `value` and default `by_itself`.
+fn clean_inputs_in(value: Option<&OsStr>, by_itself: bool) -> bool {
+    match value {
+        None => by_itself,
+        Some(_) => xiaohu_native_core::switch::default_on_in(CLEAN_INPUTS_SWITCH, value),
+    }
+}
+
+/// `XIAOHU_NATIVE_DLSS_CLEAN_INPUTS` (by itself as [`CLEAN_INPUTS_BY_ITSELF`] says; `=1` turns it on, `=0` off):
+/// nulls `ExposureTexture` when `DLSS_AUTO_EXPOSURE` is set, sanitizes non-finite/non-positive scalars
+/// for DLSS and FSR, and resets temporal history after a >1 s pause or failed dispatch.
 fn clean_inputs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_DLSS_CLEAN_INPUTS");
+        let on = clean_inputs_in(std::env::var_os(CLEAN_INPUTS_SWITCH).as_deref(), CLEAN_INPUTS_BY_ITSELF);
         if on {
-            tracing::info!("DLSS/FSR: sanitized inputs, auto-exposure exclusion and pause-gap reset active (XIAOHU_NATIVE_DLSS_CLEAN_INPUTS=1)");
+            tracing::info!("DLSS/FSR: sanitized inputs, auto-exposure exclusion and pause-gap reset active ({CLEAN_INPUTS_SWITCH}=0: off)");
         }
         on
     })
@@ -972,6 +985,8 @@ impl Nothing {
 static MAKES_NONE: Mutex<Option<Nothing>> = Mutex::new(None);
 /// The model of ours (or the player's) this library or driver does not take, while it takes its own.
 static NOT_TAKEN: Mutex<Option<u32>> = Mutex::new(None);
+/// The Ray Reconstruction model request whose first candidate was refused here.
+static RR_NOT_TAKEN: Mutex<Option<u32>> = Mutex::new(None);
 
 /// Why it makes no picture, for the menu.
 pub(super) fn makes_none() -> Option<String> {
@@ -982,6 +997,50 @@ pub(super) fn makes_none() -> Option<String> {
 pub(super) fn begins_anew() {
     *held(&MAKES_NONE) = None;
     *held(&NOT_TAKEN) = None;
+    *held(&RR_NOT_TAKEN) = None;
+}
+
+/// A new Ray Reconstruction preset was asked for: forget any earlier refusal.
+pub(super) fn rr_begins_anew() {
+    *held(&RR_NOT_TAKEN) = None;
+}
+
+/// Tries Ray Reconstruction `candidates` in order (e.g. `A -> D -> Auto` for `lighter`), remembering if the first was refused for `wished`.
+fn with_rr_model<T>(wished: u32, candidates: &[u32], make: impl Fn(u32) -> Result<T, String>) -> Result<(T, u32), String> {
+    let known = *held(&RR_NOT_TAKEN) == Some(wished);
+    let skip_first = known && candidates.len() > 1;
+    let mut first_err: Option<String> = None;
+    let mut last_err = String::new();
+    for (idx, &cand) in candidates.iter().enumerate() {
+        if idx == 0 && skip_first {
+            continue;
+        }
+        match make(cand) {
+            Ok(made) => {
+                if idx > 0 && !known && candidates[0] != ITS_OWN {
+                    tracing::warn!(
+                        "Ray Reconstruction: model {} is refused here ({}), using {}",
+                        letter(candidates[0]),
+                        first_err.as_deref().unwrap_or("refused"),
+                        letter(cand)
+                    );
+                    *held(&RR_NOT_TAKEN) = Some(wished);
+                }
+                return Ok((made, cand));
+            }
+            Err(why) => {
+                if first_err.is_none() {
+                    first_err = Some(why.clone());
+                }
+                last_err = why;
+            }
+        }
+    }
+    Err(match first_err {
+        Some(first) if first != last_err => format!("{first}; fallback: {last_err}"),
+        Some(first) => first,
+        None => "no Ray Reconstruction model candidates".into(),
+    })
 }
 
 /// `make` with the model wished; where that is refused, with the library's own choice: an older file or driver does not know the newest models. An error
@@ -1027,7 +1086,6 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
     map.i32(c"DLSS.Feature.Create.Flags", marks(flags, auto_exposure, rays));
     map.i32(c"DLSS.Enable.Output.Subrects", 0);
     map.i32(c"FreeMemOnReleaseFeature", 1);
-    let model = if rays { rr::model() } else { model };
     if rays {
         // (One model for all of it, roughness beside the way surfaces face, depth as the engine has it.)
         map.i32(c"DLSS.Denoise.Mode", 1);
@@ -1224,9 +1282,19 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     if !lighter_part.turns() {
         leave(asked.spare.take());
     }
-    if !rr::on() || !asked.rays.as_ref().is_some_and(|f| fits(f, rr::model())) {
-        leave(asked.rays.take());
+    let rr_lighter_part = &crate::engine::parts::RR_LIGHTER;
+    let rr_wished = rr::model();
+    if !rr::on() || !asked.rays.as_ref().is_some_and(|f| fits(f, rr_wished)) {
+        if rr::on() && rr_lighter_part.turns() {
+            std::mem::swap(&mut asked.rays, &mut asked.rays_spare);
+        }
+        if !rr::on() || !asked.rays.as_ref().is_some_and(|f| fits(f, rr_wished)) {
+            leave(asked.rays.take());
+        }
         asked.last = asked.last.filter(|rays| !*rays);
+    }
+    if !rr_lighter_part.turns() {
+        leave(asked.rays_spare.take());
     }
     let jitter = [number(0x168), number(0x16C)];
     let (hdr, vectors_at_output) = (asked.flags & HDR != 0, asked.flags & VECTORS_AT_OUTPUT != 0);
@@ -1362,10 +1430,18 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 let made = (|| {
                     let scale = [0x170, 0x174].map(|at| if number(at) == 0.0 { 1.0 } else { number(at) });
                     let before = asked.before.take().filter(|_| !(reset || gap_reset) && asked.last == Some(true));
-                    let (guides, motion) = rr::guides(&renderer.device, list, found, render, &rr::Before { view: before.as_ref(), scale })?;
+                    let clean_in = (hdr && rr::raw()).then(|| (&*color, masks[0].as_deref()));
+                    let (guides, motion, clean) = rr::guides_and_light(&renderer.device, list, found, render, &rr::Before { view: before.as_ref(), scale }, clean_in)?;
                     if asked.rays.is_none() {
                         let rr_part = quality(most[0] as f32 / output[0].max(1) as f32);
-                        asked.rays = Some(feature(ngx, asked.flags, list.as_raw(), most, output, rr_part, auto_exposure, true, ITS_OWN, false)?);
+                        let candidates = rr::model_candidates();
+                        let (f, chosen) = with_rr_model(rr_wished, &candidates, |model| {
+                            feature(ngx, asked.flags, list.as_raw(), most, output, rr_part, auto_exposure, true, model, false)
+                        })?;
+                        if rr_wished == rr::LIGHTER {
+                            rr::says_lighter(chosen);
+                        }
+                        asked.rays = Some(Feature { model: rr_wished, ..f });
                     }
                     let f = asked.rays.as_ref().ok_or("it is not made")?;
                     let map = Map(f.params as *mut Params);
@@ -1384,7 +1460,6 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     let (of_world, projection) = (found.view.of_world(), found.view.projection);
                     map.pointer(c"WorldToViewMatrix", of_world.as_ptr().cast());
                     map.pointer(c"ViewToClipMatrix", projection.as_ptr().cast());
-                    let clean = if hdr && rr::raw() { rr::light(&renderer.device, list, &color, masks[0].as_deref(), render) } else { None };
                     let bind_mask = rr_bias_mask_wanted(masks[0].is_some(), rr_raw_no_spark_mask());
                     map.resource(c"DLSS.Input.Bias.Current.Color.Mask", clean.as_ref().filter(|_| bind_mask).map_or(std::ptr::null_mut(), |c| c[1].as_raw()));
                     make(f, asked.last != Some(true), clean.as_ref().map_or(&color.resource, |c| &c[0]), true)
@@ -1487,8 +1562,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         }
         neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
     };
+    // External upscaler DLLs (NGX DLSS/RR, AMD FSR, Intel XeSS) record legacy barriers and `CreateFeature`,
+    // and FG tracks `r.last()` as a dedicated submission boundary: always isolate them in their own list.
     // SAFETY: the caller's.
-    unsafe { r.aside(&used, record) };
+    unsafe { r.aside_alone(&used, record) };
     if let Some(inputs) = inputs {
         super::generate::recorded(r.last(), inputs);
     }
@@ -1570,6 +1647,30 @@ mod tests {
         assert_eq!((refused(), *held(&NOT_TAKEN)), (None, None));
         assert!(!is_the_models_fault(PRESET_K, None, refused().unwrap_or(0)));
         ask_model(None);
+    }
+
+    #[test]
+    fn rr_model_fallback_tries_candidates_in_order_and_remembers_refusal() {
+        let _alone = held(&ONE);
+        begins_anew();
+        let tried = std::cell::RefCell::new(Vec::new());
+        let no_cnn = |model: u32| {
+            tried.borrow_mut().push(model);
+            if model == 1 { Err("Preset A removed".to_owned()) } else { Ok(model) }
+        };
+        assert_eq!(with_rr_model(rr::LIGHTER, &[1, 4, 0], no_cnn), Ok((4, 4)));
+        assert_eq!(tried.take(), [1, 4]);
+        // Second call skips refused candidate 1 directly to 4.
+        assert_eq!(with_rr_model(rr::LIGHTER, &[1, 4, 0], no_cnn), Ok((4, 4)));
+        assert_eq!(tried.take(), [4]);
+        // Changing model clears refusal memory.
+        rr_begins_anew();
+        assert_eq!(with_rr_model(rr::LIGHTER, &[1, 4, 0], |m| Ok::<_, String>(m)), Ok((1, 1)));
+        // All fail: combines first and fallback error.
+        let none = |m: u32| -> Result<u32, String> { Err(format!("refused {m}")) };
+        let why = with_rr_model(rr::LIGHTER, &[1, 4, 0], none).unwrap_err();
+        assert!(why.contains("refused 1") && why.contains("refused 0"), "{why}");
+        begins_anew();
     }
 
     #[test]
@@ -1796,6 +1897,20 @@ mod tests {
         assert!(!history_gap_reset(None, t0));
         assert!(!history_gap_reset(Some(t0), t0 + Duration::from_millis(500)));
         assert!(history_gap_reset(Some(t0), t0 + Duration::from_millis(1001)));
+        assert!(clean_inputs_in(None, true));
+        assert!(!clean_inputs_in(None, false));
+        assert_eq!(clean_inputs_in(None, CLEAN_INPUTS_BY_ITSELF), CLEAN_INPUTS_BY_ITSELF);
+        for by_itself in [true, false] {
+            for off in ["", "0", " 0 ", "off", "OFF", "false", "no"] {
+                assert!(!clean_inputs_in(Some(OsStr::new(off)), by_itself), "{off:?} ({by_itself})");
+            }
+            for on in ["1", " on ", "ON", "true", "yes"] {
+                assert!(clean_inputs_in(Some(OsStr::new(on)), by_itself), "{on:?} ({by_itself})");
+            }
+        }
+        if std::env::var_os(CLEAN_INPUTS_SWITCH).is_none() {
+            assert_eq!(clean_inputs(), CLEAN_INPUTS_BY_ITSELF);
+        }
     }
 
     #[test]

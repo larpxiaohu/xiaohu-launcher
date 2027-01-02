@@ -427,10 +427,52 @@ pub(super) fn hooks() -> Vec<Hook> {
     }
 }
 
-/// `XIAOHU_NATIVE_RT_BUDGET_500MB=1` raises the engine's 250 MiB ray-structure limit (Series S / lowest RT) to 500 MiB (OFF by default).
+/// Minimum effective card memory (12.5 GiB, matching `render/limit.rs` `ALL_BELOW`: covers 16/24 GB cards
+/// while keeping 6/8/10/12 GB cards — including 12 GB Radeon where `Field::keeps()` pins uncompacted BLAS
+/// heaps — at 250 MiB) and ray-structure virtual span (1 GiB, leaving small explicit `XIAOHU_NATIVE_RT_PLACED`
+/// buffers at 250 MiB) for raising the engine's 250 MiB BLAS budget to 500 MiB by default.
+/// By nobody's own accord, 2 January 2027: three freezes of 0.7 to 1.6 s in two runs with the 500 MiB on an RTX 4070 (none in the runs without), and no frame won.
+const BUDGET_500MB_BY_ITSELF: bool = false;
+const BUDGET_500MB_MIN_VRAM: u64 = 25 << 29;
+const BUDGET_500MB_MIN_SPAN: u64 = 1 << 30;
+
+/// Resolves `XIAOHU_NATIVE_RT_BUDGET_500MB`: explicit `1`/`0` always wins; when unset, enables 500 MiB when ray
+/// tracing is on, effective VRAM is at least 12.5 GiB (16 GB+ cards), and ray-structure address space is at least
+/// 1 GiB so whole draw distance does not thrash the 250 MiB `bvh_quality=low` (`ROOM_LEAST`) eviction ceiling.
 /// Series S 500 MiB ray-structure budget (Avngr001, GPL-3.0).
-fn budget_500mb() -> bool {
-    xiaohu_native_core::switch::on("XIAOHU_NATIVE_RT_BUDGET_500MB")
+fn budget_500mb_for(said: Option<&str>, rays_on: bool, effective_vram: u64, structures_span: u64) -> (bool, bool) {
+    match said.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => (true, true),
+        Some("0" | "off" | "false" | "no") => (false, true),
+        _ => (BUDGET_500MB_BY_ITSELF && rays_on && effective_vram >= BUDGET_500MB_MIN_VRAM && structures_span >= BUDGET_500MB_MIN_SPAN, false),
+    }
+}
+
+/// Checks that `[at, at + len)` lies inside a committed page before patching.
+fn is_committed(at: usize, len: usize) -> bool {
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: plain VirtualQuery on `at`.
+    let got = unsafe { VirtualQuery(Some(at as *const _), &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    let end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+    got != 0 && mbi.State == MEM_COMMIT && at.saturating_add(len) <= end
+}
+
+/// Patches the two 250 MiB ray-structure budget immediates to 500 MiB when `want` is true and both sites are committed.
+///
+/// # Safety
+/// `base` is the mapped title image (or a test reservation) with no code running at `ROOM_LEAST` or `ROOM`.
+unsafe fn install_room_500mb(base: usize, want: bool) -> Result<bool, String> {
+    if !want {
+        return Ok(false);
+    }
+    let (least_at, small_at) = (base + place::ROOM_LEAST, base + place::ROOM);
+    if !is_committed(least_at, place::ROOM_LEAST_SMALL.len()) || !is_committed(small_at, place::ROOM_SMALL.len()) {
+        return Err(format!("title+{:#x}/{:#x} is not committed", place::ROOM_LEAST, place::ROOM));
+    }
+    // SAFETY: verified committed and caller guarantees no code is running there.
+    unsafe { patch_room_at(least_at, small_at)? };
+    Ok(true)
 }
 
 /// Patches the two 250 MiB immediates to 500 MiB after verifying the expected machine code.
@@ -506,9 +548,26 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
             .map_err(|e| format!("the memory the engine insists on: {e}"))?;
         xiaohu_native_loader::patch(base + place::MATERIALS_FIT, &place::MATERIALS_FIT_SMALL, &place::MATERIALS_FIT_LARGE)
             .map_err(|e| format!("how many materials rays may hit: {e}"))?;
-        if budget_500mb() {
-            patch_room_at(base + place::ROOM_LEAST, base + place::ROOM)?;
-            tracing::info!("PC renderer: ray-structure budget raised from 250 to 500 MiB (XIAOHU_NATIVE_RT_BUDGET_500MB=1)");
+        let rays_on = STATE.get().is_some_and(|s| s.r.rays.on());
+        let structures_span = STATE.get().map_or(0, |s| s.r.rays.structures_span());
+        let effective_vram = super::super::limit::of(
+            super::super::card::get().map_or_else(super::super::card::memory_of_the_first, |c| c.memory),
+        );
+        let said_budget = std::env::var("XIAOHU_NATIVE_RT_BUDGET_500MB").ok();
+        let (want_500mb, explicit_500mb) = budget_500mb_for(said_budget.as_deref(), rays_on, effective_vram, structures_span);
+        match install_room_500mb(base, want_500mb) {
+            Ok(true) if explicit_500mb => {
+                tracing::info!("PC renderer: ray-structure budget raised from 250 to 500 MiB (XIAOHU_NATIVE_RT_BUDGET_500MB=1)");
+            }
+            Ok(true) => {
+                tracing::info!(
+                    "PC renderer: ray-structure budget raised from 250 to 500 MiB for {} MiB card (XIAOHU_NATIVE_RT_BUDGET_500MB=0: keep 250 MiB)",
+                    effective_vram >> 20
+                );
+            }
+            Ok(false) => {}
+            Err(why) if explicit_500mb => return Err(why),
+            Err(why) => tracing::warn!("PC renderer: ray-structure budget stays at 250 MiB: {why}"),
         }
         if cap_new_files() {
             let small = std::env::var("XIAOHU_NATIVE_CONSOLE").is_ok_and(|which| which.trim().eq_ignore_ascii_case("series-s"));
@@ -516,7 +575,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         }
         if super::super::rays::new_ones_wait() {
             match xiaohu_native_loader::call_site(base + place::COMES_WITH, &place::COMES_WITH_CALL, comes_with as *const () as usize) {
-                Ok(()) => tracing::info!("PC renderer: new structures of files wait for room on a full card (XIAOHU_NATIVE_RAYS_WAIT=1)"),
+                Ok(()) => tracing::info!("PC renderer: new structures of files wait for room once the engine's budget is full (XIAOHU_NATIVE_RAYS_WAIT=0: do not wait)"),
                 Err(why) => tracing::warn!("PC renderer: new structures of files do not wait for room: {why}"),
             }
         }
@@ -556,6 +615,28 @@ mod tests {
         // Second call must reject mismatched bytes.
         let err = unsafe { super::patch_room_at(least.as_mut_ptr() as usize, small.as_mut_ptr() as usize) }.unwrap_err();
         assert!(err.contains("how much memory structures may take"), "{err}");
+    }
+
+    #[test]
+    fn ray_structure_budget_auto_enables_on_16gb_with_rays_and_respects_overrides() {
+        const SPAN_2G: u64 = 2 << 30;
+        const SPAN_640M: u64 = 640 << 20;
+        // 6/8/10/12 GB and unknown stay at 250 MiB by default; 16 GB+ with rays on get 500 MiB.
+        assert_eq!(super::budget_500mb_for(None, true, 0, SPAN_2G), (false, false));
+        assert_eq!(super::budget_500mb_for(None, true, 7_891 << 20, SPAN_2G), (false, false));
+        assert_eq!(super::budget_500mb_for(None, true, 8_192 << 20, SPAN_2G), (false, false));
+        assert_eq!(super::budget_500mb_for(None, true, 10_053 << 20, SPAN_2G), (false, false));
+        assert_eq!(super::budget_500mb_for(None, true, 12_086 << 20, SPAN_2G), (false, false));
+        assert_eq!(super::budget_500mb_for(None, true, 16_376 << 20, SPAN_2G), (super::BUDGET_500MB_BY_ITSELF, false));
+        // Rayless runs never auto-patch ROOM_LEAST/ROOM.
+        assert_eq!(super::budget_500mb_for(None, false, 16_376 << 20, SPAN_2G), (false, false));
+        // Small placed buffer (< 1 GiB) stays at 250 MiB unless explicitly forced.
+        assert_eq!(super::budget_500mb_for(None, true, 16_376 << 20, SPAN_640M), (false, false));
+        // Explicit overrides always win.
+        assert_eq!(super::budget_500mb_for(Some("0"), true, 16_376 << 20, SPAN_2G), (false, true));
+        assert_eq!(super::budget_500mb_for(Some("off"), true, 12_086 << 20, SPAN_2G), (false, true));
+        assert_eq!(super::budget_500mb_for(Some("1"), false, 7_891 << 20, SPAN_640M), (true, true));
+        assert_eq!(super::budget_500mb_for(Some("on"), false, 0, 0), (true, true));
     }
 
     fn new_files(mut code: [u8; 8], small: bool) -> (bool, [u8; 8]) {

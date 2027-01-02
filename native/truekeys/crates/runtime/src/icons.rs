@@ -163,12 +163,20 @@ pub fn primary(state: &str, button: &str) -> &'static [&'static str] {
         ("heli", "LT") => &["VEH_FLY_THROTTLE_DOWN"],
         ("heli", "RT") => &["VEH_FLY_THROTTLE_UP"],
         ("heli", "RB") => &["VEH_FLY_ATTACK"],
+        ("heli", "LS_UP") => &["VEH_FLY_PITCH_DOWN_ONLY"],
+        ("heli", "LS_DOWN") => &["VEH_FLY_PITCH_UP_ONLY"],
+        ("heli", "LS_LEFT") => &["VEH_FLY_ROLL_LEFT_ONLY"],
+        ("heli", "LS_RIGHT") => &["VEH_FLY_ROLL_RIGHT_ONLY"],
         ("plane", "X") => &["VEH_PLANE_YAW_LEFT", "VEH_FLY_YAW_LEFT"],
         ("plane", "B") => &["VEH_PLANE_YAW_RIGHT", "VEH_FLY_YAW_RIGHT"],
         ("plane", "Y") => &["VEH_EXIT"],
         ("plane", "LT") => &["VEH_PLANE_THROTTLE_DOWN", "VEH_FLY_THROTTLE_DOWN"],
         ("plane", "RT") => &["VEH_PLANE_THROTTLE_UP", "VEH_FLY_THROTTLE_UP"],
         ("plane", "RB") => &["VEH_PLANE_ATTACK", "VEH_FLY_ATTACK"],
+        ("plane", "LS_UP") => &["VEH_PLANE_PITCH_DOWN_ONLY", "VEH_FLY_PITCH_DOWN_ONLY"],
+        ("plane", "LS_DOWN") => &["VEH_PLANE_PITCH_UP_ONLY", "VEH_FLY_PITCH_UP_ONLY"],
+        ("plane", "LS_LEFT") => &["VEH_PLANE_ROLL_LEFT_ONLY", "VEH_FLY_ROLL_LEFT_ONLY"],
+        ("plane", "LS_RIGHT") => &["VEH_PLANE_ROLL_RIGHT_ONLY", "VEH_FLY_ROLL_RIGHT_ONLY"],
         (_, "UP") => &["FRONTEND_UP"],
         (_, "DOWN") => &["FRONTEND_DOWN"],
         (_, "LEFT") => &["FRONTEND_LEFT"],
@@ -298,6 +306,7 @@ pub fn is_paired_axis(action: &str) -> bool {
     matches!(
         action,
         "GAME_MENU_LEFT_AXIS_X" | "VEH_ARTICULATED_ARM_MOVE_UD" | "SCRIPT_RIGHT_AXIS_X" | "FRONTEND_RIGHT_AXIS_X" | "GAME_MENU_RIGHT_AXIS_X"
+            | "VEH_FLY_PITCH_UD" | "VEH_FLY_ROLL_LR" | "VEH_PLANE_PITCH_UD" | "VEH_PLANE_ROLL_LR"
     )
 }
 
@@ -615,6 +624,43 @@ mod tests {
         assert_eq!(wheel_level_key(&c, "car"), Some(0x57));
         assert_eq!(wheel_level_key(&c, "foot"), None);
     }
+    #[test]
+    fn fly_keys_arrows_updates_heli_and_plane_prompts_only() {
+        let stock = include_str!("../../../config/truekeys.ini").replace("\r\n", "\n");
+        let (numpad, _) = Config::parse(&stock);
+        let (arrows, _) = Config::parse(&stock.replace("fly_keys = numpad", "fly_keys = arrows"));
+        for axis in ["VEH_FLY_PITCH_UD", "VEH_FLY_ROLL_LR", "VEH_PLANE_PITCH_UD", "VEH_PLANE_ROLL_LR"] {
+            assert!(is_paired_axis(axis), "{axis}");
+        }
+        let k = |c: &Config, state: &str, name: &str| {
+            let &(_, pad, _) = BUTTONS.iter().find(|b| b.2 == name).unwrap();
+            key_for(c, state, pad, name)
+        };
+        for state in ["heli", "plane"] {
+            assert_eq!(key_for_action(&numpad, state, "VEH_FLY_PITCH_DOWN_ONLY"), key_code("Num8"));
+            assert_eq!(key_for_action(&numpad, state, "VEH_FLY_ROLL_LEFT_ONLY"), key_code("Num4"));
+            assert_eq!(axis_keys(&numpad, state, "VEH_FLY_PITCH_UD"), Some([key_code("Num8").unwrap(), key_code("Num5").unwrap()]));
+            assert_eq!(axis_keys(&numpad, state, "VEH_FLY_ROLL_LR"), Some([key_code("Num4").unwrap(), key_code("Num6").unwrap()]));
+            assert_eq!(k(&numpad, state, "LS_UP"), key_code("Num8"));
+            assert_eq!(key_for_action(&arrows, state, "VEH_FLY_PITCH_DOWN_ONLY"), key_code("Up"));
+            assert_eq!(key_for_action(&arrows, state, "VEH_FLY_PITCH_UP_ONLY"), key_code("Down"));
+            assert_eq!(key_for_action(&arrows, state, "VEH_FLY_ROLL_LEFT_ONLY"), key_code("Left"));
+            assert_eq!(key_for_action(&arrows, state, "VEH_FLY_ROLL_RIGHT_ONLY"), key_code("Right"));
+            assert_eq!(axis_keys(&arrows, state, "VEH_FLY_PITCH_UD"), Some([key_code("Up").unwrap(), key_code("Down").unwrap()]));
+            assert_eq!(axis_keys(&arrows, state, "VEH_FLY_ROLL_LR"), Some([key_code("Left").unwrap(), key_code("Right").unwrap()]));
+            assert_eq!(axis_keys(&arrows, state, "VEH_PLANE_PITCH_UD"), Some([key_code("Up").unwrap(), key_code("Down").unwrap()]));
+            assert_eq!(axis_keys(&arrows, state, "VEH_PLANE_ROLL_LR"), Some([key_code("Left").unwrap(), key_code("Right").unwrap()]));
+            assert_eq!(k(&arrows, state, "LS_UP"), key_code("Up"));
+            assert_eq!(k(&arrows, state, "LS_DOWN"), key_code("Down"));
+            assert_eq!(k(&arrows, state, "LS_LEFT"), key_code("Left"));
+            assert_eq!(k(&arrows, state, "LS_RIGHT"), key_code("Right"));
+        }
+        // Passenger, menu and car prompts stay unchanged.
+        assert_eq!(k(&arrows, "car", "LS_UP"), key_code("W"));
+        assert_eq!(k(&arrows, "menu", "A"), key_code("Space"));
+        assert_eq!(key_for_action(&arrows, "passenger", "VEH_FLY_PITCH_DOWN_ONLY"), None);
+    }
+
     #[test]
     fn shop_hints_only_override_the_active_shop_actions() {
         assert_eq!(shop_hint_key("GAME_MENU_TAB_LEFT", true, [0x51, 0x45]), Some(0x51));

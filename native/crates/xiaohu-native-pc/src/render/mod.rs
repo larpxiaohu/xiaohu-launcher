@@ -41,6 +41,7 @@ mod call_cost;
 mod carry;
 mod changed;
 mod backdrop;
+mod bilateral_grid;
 pub(crate) mod canvas;
 pub(crate) mod careful;
 mod card;
@@ -77,8 +78,10 @@ pub mod values;
 pub(crate) mod decode;
 mod defer;
 mod delay;
+mod empty_draw;
 mod ends;
 mod even;
+mod exposure_direct;
 pub(crate) mod exposure_rest;
 pub(crate) mod engine;
 pub(crate) mod fast;
@@ -89,6 +92,8 @@ pub(crate) mod figures;
 mod filling;
 mod finished;
 pub(crate) mod fog_rest;
+mod gather_fast;
+pub(crate) mod gather_quarter;
 pub(crate) mod gather_rest;
 pub mod generate;
 mod gaps;
@@ -96,10 +101,11 @@ mod given_back;
 mod gi_pace;
 mod grass_depth;
 mod guard;
-mod hair;
+pub(crate) mod hair;
 mod half_gather;
 mod far_lit;
 mod rayless_refl;
+mod rested_hit_bins;
 mod alpha_gi_rest;
 mod history_rest;
 pub(crate) mod files;
@@ -134,6 +140,7 @@ pub(crate) mod libraries;
 pub(crate) mod limit;
 mod line;
 pub(crate) mod mapper;
+mod material_masks;
 mod meanwhile;
 pub(crate) use meanwhile::is_full as pc_is_full;
 pub(crate) use meanwhile::{full_with as pc_full_with, processors_lately as pc_lately};
@@ -144,7 +151,7 @@ mod mirror_ahead;
 mod mirror_decals;
 mod ngx_memory;
 mod noise_cycle;
-mod nvidia;
+pub(crate) mod nvidia;
 mod objects;
 mod on256;
 mod orderly;
@@ -160,12 +167,20 @@ mod post_at_speed;
 mod present;
 pub(crate) mod present_hook;
 pub(crate) mod pressure;
+mod proj_decal;
 mod purpose;
 mod reactive_mask;
+mod alpha_blur;
 mod reflection_depth;
 mod smoke_light;
-mod sun_chequered;
+mod bent_cones;
+mod eval_rays;
+mod gi_barriers;
+mod shader_bins;
+mod spatial_filter;
+pub(crate) mod sun_chequered;
 mod sun_prop_cull;
+pub(crate) mod sun_tiled_queue;
 mod listing;
 mod looks;
 mod room_left;
@@ -342,6 +357,29 @@ pub(crate) fn compiles() -> bool {
     /// Milliseconds in a second that are nothing (`driver::quiet` has the same measure).
     const NOTHING: f64 = 20.0;
     pipelines_waiting() > 0 || driver::lately() > NOTHING
+}
+
+/// Processors used lately by D3D12 background shader-compile threads (0.0 when idle).
+pub(crate) fn driver_compile_cores() -> f64 {
+    driver::lately() / 1000.0
+}
+
+/// Commits D3D12 background shader measurements before process termination when `XIAOHU_NATIVE_PC_DRIVER_KEEPS=1`.
+pub(crate) fn commit_driver_learnt(wait: std::time::Duration) {
+    if !driver::keeps_wanted() {
+        return;
+    }
+    let Some(card) = card::get() else { return };
+    match driver::commit_learnt(&card.device, wait) {
+        Ok(out) => tracing::info!(
+            "PC renderer: committed driver background shader measurements (shutdown, completed={}, further_desired={}, took {:.0} ms; {}=1)",
+            out.completed,
+            out.further_desired,
+            out.elapsed.as_secs_f64() * 1000.0,
+            driver::KEEPS_SWITCH,
+        ),
+        Err(why) => tracing::warn!(why, "PC renderer: could not commit driver background shader measurements at shutdown"),
+    }
 }
 
 /// How many bytes of the card's memory are in pictures that the engine gave up and that are not gone yet.

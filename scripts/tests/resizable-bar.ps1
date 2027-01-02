@@ -40,8 +40,11 @@ try {
     $say = { param([string]$Text) $f = Join-Path $dir 'x.log'; [IO.File]::WriteAllText($f, "2026-12-29T01:00:00Z  INFO xiaohu: start`n$Text`n"); Get-RebarLogWord $f }
     $e = [char]27
     $got = @((& $say '  INFO xiaohu_gpu::host: card memory the CPU maps supported=true way="GPU_UPLOAD"'), (& $say "card memory the CPU maps $e[3msupported$e[0m$e[2m=$e[0mtrue"), (& $say '  INFO xiaohu_gpu::host: card memory the CPU maps supported=false'),
-        (& $say 'card memory the CPU maps (NVAPI CVV is not larger than 256 MiB) supported=false cvv_mib=214'), (& $say "nvapi_cvv: of no use: the processor sees 214 MiB of the card's memory (Resizable BAR is off)"), (Get-RebarLogWord (Join-Path $dir 'none.log')), (Get-RebarLogWord '')) -join ','
-    Check ($got -ceq 'on,on,,off,off,,') "the log of the last run, and nothing where it leaves it open ($got)"
+        (& $say 'card memory the CPU maps (NVAPI CVV is not larger than 256 MiB) supported=false cvv_mib=214'), (& $say "nvapi_cvv: of no use: the processor sees 214 MiB of the card's memory (Resizable BAR is off)"),
+        (& $say "  INFO xiaohu_native_pc::render::cvv: nvapi_cvv: not needed, Windows has memory of this card the processor writes in place"),
+        (& $say "  WARN xiaohu_native_pc::render::card: PC renderer: the processor cannot write NVIDIA GeForce RTX 5070's memory in place (is Resizable BAR on in the computer's firmware?): what it writes goes there by copies"),
+        (Get-RebarLogWord (Join-Path $dir 'none.log')), (Get-RebarLogWord '')) -join ','
+    Check ($got -ceq 'on,on,,off,off,on,off,,') "the log of the last run, and nothing where it leaves it open ($got)"
 } finally { [IO.Directory]::Delete($dir, $true) }
 
 # (Asked for real: every Windows we run on can say it, and a wrong question gives no answer at all.)

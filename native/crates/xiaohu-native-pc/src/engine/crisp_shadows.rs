@@ -123,7 +123,12 @@ static PATCHED_SPLITS: AtomicBool = AtomicBool::new(false);
 
 /// Whether the master "Crisp shadows" switch is on in this process (off by default).
 pub(crate) fn enabled() -> bool {
-    xiaohu_native_core::switch::on(SWITCH)
+    enabled_of(std::env::var_os(SWITCH).as_deref())
+}
+
+/// [`enabled`] from the switch's raw value already read: unset is off.
+fn enabled_of(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|_| xiaohu_native_core::switch::default_on_in(SWITCH, value))
 }
 
 /// Whether Crisp shadows asks `shadow_sharpness.rs` to narrow the sun's near edge (zero GPU/VRAM cost).
@@ -134,6 +139,12 @@ pub(crate) fn wants_shadow_sharpness() -> bool {
 /// Whether Crisp shadows asks `small.rs` to unlock the 4th cascade when ray tracing is off (zero extra VRAM).
 pub(crate) fn wants_sun_layers() -> bool {
     enabled()
+}
+
+/// Whether the sun's shadow is filtered for every pixel in this run, whatever the title wants: with Crisp shadows unless [`CHEQUERED_SWITCH`] is 1, and with
+/// that switch at 0 by itself.
+pub(crate) fn filters_every_pixel() -> bool {
+    parse_bool_switch(std::env::var(CHEQUERED_SWITCH).ok().as_deref()).map_or_else(enabled, |keeps| !keeps)
 }
 
 /// Whether Crisp shadows disables the half-res fallback (respecting explicit `XIAOHU_NATIVE_FULL_SUN_SHADOWS=0`
@@ -645,6 +656,19 @@ mod tests {
         assert_eq!(p.sun_sizes, None);
         assert_eq!(p.lambda, None);
         assert!(!p.no_half_res && !p.no_bubble && !p.no_chequered);
+    }
+
+    /// Stays off by itself until explicitly asked for (costs fps/VRAM and visibly changes shadows).
+    #[test]
+    fn stays_off_by_itself_until_asked_for() {
+        use std::ffi::OsStr;
+        assert!(!enabled_of(None), "unset: off");
+        for off in ["0", "off", "false", "no", "", " 0 "] {
+            assert!(!enabled_of(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", " 1 "] {
+            assert!(enabled_of(Some(OsStr::new(on))), "{on:?}");
+        }
     }
 
     #[test]

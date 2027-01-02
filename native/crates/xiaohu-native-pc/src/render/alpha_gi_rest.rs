@@ -37,9 +37,9 @@ use crate::engine::probe_rest;
 /// Maximum interval between full alpha-GI refreshes (30 Hz console rate, microseconds), so `PROBES_SLOW` (15 Hz) never drags alpha GI below 30 Hz.
 const MAX_REST_US: u64 = 33_333;
 /// Safety cap when locked 1:1 to `probe_rest` with ray tracing on: avoids ±2 ms scheduling jitter between `update()` and `CS_VarianceFilterAlpha`
-/// (and 20 Hz `motion_rest` at speed) forcing a trace on a `probe_rest`-rested frame (which lacks the light caches' `(1, 13)` constants), while still
-/// guaranteeing >= 15 Hz refresh.
-const MAX_RAYS_REST_US: u64 = 66_667;
+/// (and 20 Hz `motion_rest` at speed, or 1-in-2 `rest_slow_even` down to 24 fps = 83 ms + jitter) forcing a trace on a `probe_rest`-rested frame
+/// (which lacks the light caches' `(1, 13)` constants).
+const MAX_RAYS_REST_US: u64 = 120_000;
 
 /// Which stage of the alpha bounced-light volume chain a compute program belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

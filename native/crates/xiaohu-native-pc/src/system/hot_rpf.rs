@@ -594,7 +594,7 @@ pub(super) fn install() {
         return;
     }
     let looks = std::thread::Builder::new().name("pc-rpf-ram".into()).spawn(|| {
-        super::cores::anywhere();
+        super::cores::background();
         if let Some(hot) = HOT.get() {
             hot.look_after();
         }

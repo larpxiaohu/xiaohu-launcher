@@ -37,7 +37,7 @@ pub(in crate::panels::f1) fn left_out(item: Item) -> bool {
 
 /// Rows of the menu's own file that do what they say here: the menu's own, the figures of F9, and the mouse's.
 const WORKS: &[&str] =
-    &["perf_overlay", "panel_shown", "menu_layout", "menu_graphs", "menu_opens", "picture_preset", "sensitivity", "invert_y", "vehicle_auto_center", "gas_rise", "cutscene_gate", "fg_keep_full", "fg_room", "fg_few_real_warn", "cutscene_bars", "view_notice", "view_key", "quiet_behind", "building_notice", "lt_strength", "rt_strength",
+    &["perf_overlay", "panel_shown", "menu_layout", "menu_graphs", "menu_opens", "picture_preset", "sensitivity", "invert_y", "vehicle_auto_center", "gas_rise", "fly_keys", "cutscene_gate", "fg_keep_full", "fg_room", "fg_few_real_warn", "cutscene_bars", "view_notice", "view_key", "quiet_behind", "building_notice", "lt_strength", "rt_strength",
       "strength_step", "trigger_vibration_strength", "preload_workers", "ultrawide", "ultrawide_scale"];
 
 /// Rows whose question this program does not have: what it always does.
@@ -66,6 +66,16 @@ fn of_option(key: &str) -> &'static str {
 
 /// Why a row of the menu's own file cannot be changed.
 fn why(row: &str) -> &'static str {
+    if row == "fly_keys" && !xiaohu_native_input::truekeys::on() {
+        return "look.not_ready.fly_keys_native";
+    }
+    if row == "fine_hair" {
+        return if !super::begin::nvidia_draws() {
+            "look.not_ready.fine_hair_card"
+        } else {
+            "look.not_ready.fine_hair_dlss"
+        };
+    }
     if row == "shorter_waits" {
         return extra::name("look.start.shorter_waits.card");
     }
@@ -114,6 +124,12 @@ fn why_not(s: &State, item: Item) -> Option<&'static str> {
 
 /// The same for a row of the menu's own file.
 pub(in crate::panels::f1) fn start(row: &str) -> bool {
+    if row == "fly_keys" && !xiaohu_native_input::truekeys::on() {
+        return false;
+    }
+    if row == "fine_hair" {
+        return super::begin::nvidia_draws() && crate::render::upscaler::is_dlss();
+    }
     if row == "shorter_waits" && !super::begin::waits_fit() {
         return false;
     }

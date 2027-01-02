@@ -893,6 +893,7 @@ fn is_depth(format: u32, whole: bool) -> bool {
 /// A texture at an entry.
 struct Seen {
     slot: u32,
+    record: u64,
     object: usize,
     tex: Arc<Tex>,
     words: Option<[u32; 10]>,
@@ -924,14 +925,14 @@ impl Recorder {
     unsafe fn seen(&mut self, n: usize, roots: &Roots, (param, entry): Place) -> Option<Seen> {
         let i = roots.table_at(param)?;
         // SAFETY: the caller's: the records are bound now.
-        let (slot, says) = unsafe {
+        let (slot, record, says) = unsafe {
             let record = self.cell(n, i, entry).record;
             if record == 0 {
                 return None;
             }
             // (First what it is: with a slot given, nothing goes past the question for room.)
             let says = self.r.views.read(record)?;
-            (self.slot_of(n, i, entry), says)
+            (self.slot_of(n, i, entry), record, says)
         };
         if !self.had_room() {
             return None;
@@ -945,7 +946,7 @@ impl Recorder {
             }
             _ => return None,
         };
-        Some(Seen { slot, object, tex: self.r.textures.get(object)?, words })
+        Some(Seen { slot, record, object, tex: self.r.textures.get(object)?, words })
     }
 
     /// The first texture a program reads (two dimensions, no whole numbers) that `fits`; else the first that does of what it takes from the heap by
@@ -1050,6 +1051,9 @@ impl Recorder {
             let image = image.filter(|i| pc_format(i.tex.title.format) == history_rest::ANSWERS_FORMAT && !i.tex.title.volume());
             let there = if let Some(image) = image {
                 let uav_is_unorm = image.words.is_none_or(|w| w[0] == 0 || pc_format(w[0]) == history_rest::ANSWERS_FORMAT);
+                if uav_is_unorm && !self.r.views.has_plain(image.slot) {
+                    self.r.views.ensure_plain(image.slot, image.record, false);
+                }
                 if uav_is_unorm && self.r.views.has_plain(image.slot) {
                     // (`barrier(list, false)` only syncs `COMPUTE_SHADING`, not `CLEAR_UNORDERED_ACCESS_VIEW`; `barrier(list, true)` syncs both sides.)
                     // Hardware UAV clear avoids initializing `Passes::new` (12 compute PSOs + ~7 MiB buffers) mid-play when rays are on.
@@ -1090,18 +1094,23 @@ impl Recorder {
                         Some(roots) => self.seen(1, &roots, far_lit::MASK),
                         None => None,
                     };
-                    let image = image.filter(|i| {
-                        pc_format(i.tex.title.format) == far_lit::MASK_FORMAT && !i.tex.title.volume() && self.r.views.has_plain(i.slot)
-                    });
+                    let image = image.filter(|i| pc_format(i.tex.title.format) == far_lit::MASK_FORMAT && !i.tex.title.volume());
                     if let Some(image) = image {
-                        // (`barrier(list, false)` only syncs `COMPUTE_SHADING`, not `CLEAR_UNORDERED_ACCESS_VIEW`; `barrier(list, true)` syncs both sides.)
-                        barrier(list, true);
-                        let ok = self.r.views.fill(list, image.slot, &image.tex.resource, far_lit::LIT);
-                        if ok {
-                            barrier(list, true);
-                            self.waits_for_ours();
+                        if !self.r.views.has_plain(image.slot) {
+                            self.r.views.ensure_plain(image.slot, image.record, false);
                         }
-                        ok
+                        if self.r.views.has_plain(image.slot) {
+                            // (`barrier(list, false)` only syncs `COMPUTE_SHADING`, not `CLEAR_UNORDERED_ACCESS_VIEW`; `barrier(list, true)` syncs both sides.)
+                            barrier(list, true);
+                            let ok = self.r.views.fill(list, image.slot, &image.tex.resource, far_lit::LIT);
+                            if ok {
+                                barrier(list, true);
+                                self.waits_for_ours();
+                            }
+                            ok
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
@@ -1509,6 +1518,9 @@ impl Recorder {
             return false;
         }
         r.views.own(slot, c.object, &c.shape, c.words.as_ref(), false);
+        if r.textures.has_widen_copies() || r.textures.has_widen_rebinds() {
+            self.flush_widened(list);
+        }
         self.tracker.visit(&from, Range::whole(&from));
         self.tracker.memory();
         self.tracker.emit(list);

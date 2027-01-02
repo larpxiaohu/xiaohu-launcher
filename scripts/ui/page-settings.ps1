@@ -14,7 +14,7 @@ $script:NuSettingsState = @{
     Shown = ''; ListStamp = ''; Rows = @(); Last = @()
     Busy = $false; Dirty = $true; Beat = 0; Painted = 0
     Seen = $null; XessSeen = $null; Xess = $null; Table = $null; Verdicts = $null; ResetRows = @()
-    ScreenStamp = ''; LangStamp = ''
+    ScreenStamp = ''; ResStamp = ''; ModeStamp = ''; LangStamp = ''
 }
 
 Add-NuEnglish @{
@@ -40,16 +40,20 @@ Add-NuEnglish @{
     'set.row.fg.line'      = 'Adds frames between the real ones.'
     'set.row.before'       = 'Before you play'
     'set.row.before.line'  = 'Get the world ready, tune for your PC.'
-    'set.before.asks'      = 'Get the world ready, tune for your PC. Now: Play asks each time.'
-    'set.before.kept'      = 'Get the world ready, tune for your PC. Now: remembered, Play starts at once.'
+    'set.before.asks'      = 'Play asks each time.'
+    'set.before.kept'      = 'Remembered: Play starts at once.'
     'set.before.again'     = 'Ask me again'
     'set.row.screen'       = 'Screen'
-    'set.row.screen.line'  = 'The screen the game opens on.'
+    'set.row.screen.line'  = 'Picture size, window mode, and which screen the game opens on.'
+    'set.screen.size'      = 'Picture size'
+    'set.screen.window'    = 'Window'
+    'set.screen.monitor'   = 'Monitor'
     'set.row.lang'         = 'Language'
     'set.row.lang.line'    = 'Changes the launcher and the menus in the game.'
     'set.row.saves'        = 'Saves'
     'set.row.saves.line'   = 'Back up your saves, or bring one in.'
     'set.saves.now'        = 'Back up now'
+    'set.saves.manage'     = 'Open / Import'
     'set.row.keys'         = 'Keys and controller'
     'set.keys.pad'         = 'Controller connected.'
     'set.keys.nopad'       = 'No controller connected.'
@@ -113,6 +117,7 @@ Add-NuEnglish @{
     'set.name.texture_detail'   = 'Texture detail'
     'set.name.hdr'              = 'HDR'
     'set.name.display_monitor'  = 'Screen'
+    'set.name.display_mode'     = 'Window mode'
     'set.name.language'         = 'Language'
     'set.x.modes'          = 'The old modes'
     'set.x.modes.about'    = 'Look and speed chooses among them for this PC now.'
@@ -146,6 +151,21 @@ Add-NuEnglish @{
     'set.x.support.about'  = 'Xiaohu is free and stays free. How to say thank you, if you want to.'
     'set.hint.press'       = 'Change'
     'set.hint.back'        = 'Back to Settings'
+    'set.g8.picture'       = 'Picture & Upscaling'
+    'set.g8.smooth'        = 'Smoothness & Frame Gen'
+    'set.g8.light'         = 'Light, Shadows & Effects'
+    'set.g8.textures'      = 'Textures & Memory'
+    'set.g8.screen'        = 'Screen, Sound & HUD'
+    'set.g8.controls'      = 'Controls & Camera'
+    'set.g8.files'         = 'Files, Saves & Tools'
+    'set.g8.tests'         = 'Advanced & Tests'
+    'set.custom.one'       = '1 custom setting from Advanced is active.'
+    'set.custom.many'      = '{0} custom settings from Advanced are active.'
+    'set.custom.review'    = 'Review in Advanced'
+    'set.simple.more'      = 'More settings are in Advanced (top right).'
+    'set.simple.open_adv'  = 'Switch to Advanced'
+    'set.search.inline'    = '{0} settings match your search'
+    'set.search.clear'     = 'Clear search'
 }
 
 # ---- The XAML -------------------------------------------------------------------------------------------------------
@@ -171,9 +191,11 @@ function Get-NuSettingsXaml {
         </ContentControl>
 "@
     }
-    $line = { param([string]$Name, [string]$Key) "<TextBlock x:Name=`"NuSettings${Name}Line`" Style=`"{StaticResource NuMuted}`" FontSize=`"13.5`" Text=`"@@$Key@@`"/>" }
+    $line = { param([string]$Name, [string]$Key, [bool]$Hidden = $false) "<TextBlock x:Name=`"NuSettings${Name}Line`" Style=`"{StaticResource NuMuted}`" FontSize=`"13.5`" Text=`"@@$Key@@`"$(if ($Hidden) { ' Visibility="Collapsed"' })/>" }
     $button = { param([string]$Name, [string]$Key) "<Button x:Name=`"NuSettings${Name}Btn`" Style=`"{StaticResource NuBtn}`" Focusable=`"False`" Content=`"@@$Key@@`"/>" }
     $look = @(foreach ($w in 'Fps', 'Balanced', 'Picture') { "<RadioButton x:Name=`"NuSettingsLook$w`" Style=`"{StaticResource NuChoice}`" GroupName=`"NuSettingsLook`" Focusable=`"False`" Margin=`"4,0,0,0`" Content=`"@@set.look.$($w.ToLowerInvariant())@@`"/>" }) -join ''
+    $screenPick = '<WrapPanel VerticalAlignment="Center"><StackPanel x:Name="NuSettingsResWrap" Margin="0,0,8,0" Visibility="Collapsed"><TextBlock Style="{StaticResource NuMuted}" FontSize="11.5" Margin="2,0,0,2" TextWrapping="NoWrap" Text="@@set.screen.size@@"/><ComboBox x:Name="NuSettingsResBox" Style="{StaticResource NuCombo}" MinWidth="120" Focusable="False" Visibility="Collapsed" AutomationProperties.Name="@@set.name.resolution@@"/></StackPanel><StackPanel x:Name="NuSettingsModeWrap" Margin="0,0,8,0" Visibility="Collapsed"><TextBlock Style="{StaticResource NuMuted}" FontSize="11.5" Margin="2,0,0,2" TextWrapping="NoWrap" Text="@@set.screen.window@@"/><ComboBox x:Name="NuSettingsModeBox" Style="{StaticResource NuCombo}" MinWidth="130" Visibility="Collapsed" AutomationProperties.Name="@@set.name.display_mode@@"/></StackPanel><StackPanel x:Name="NuSettingsScreenWrap"><TextBlock Style="{StaticResource NuMuted}" FontSize="11.5" Margin="2,0,0,2" TextWrapping="NoWrap" Text="@@set.screen.monitor@@"/><ComboBox x:Name="NuSettingsScreenBox" Style="{StaticResource NuCombo}" MinWidth="130" AutomationProperties.Name="@@set.name.display_monitor@@"/></StackPanel></WrapPanel>'
+    $savesBtns = '<Button x:Name="NuSettingsSavesOpenBtn" Style="{StaticResource NuBtnGhost}" Margin="0,0,8,0" Content="@@set.saves.manage@@"/><Button x:Name="NuSettingsSavesBtn" Style="{StaticResource NuBtn}" Focusable="False" Content="@@set.saves.now@@"/>'
     $keysLine = @"
 <WrapPanel>
                 <TextBlock x:Name="NuSettingsKeysLine" Style="{StaticResource NuMuted}" FontSize="13.5" Margin="0,0,10,0" Text="@@set.keys.nopad@@"/>
@@ -183,17 +205,17 @@ function Get-NuSettingsXaml {
               </WrapPanel>
 "@
     $rows = @(
-        (& $row 'Look' 'set.row.look' '' (& $line 'Look' 'set.row.look.line') $look),
-        (& $row 'Rays' 'set.row.rays' 'set.row.rays.tag' (& $line 'Rays' 'set.row.rays.line') '<ToggleButton x:Name="NuSettingsRaysSwitch" Style="{StaticResource NuToggle}" Focusable="False" AutomationProperties.Name="@@set.row.rays@@"/>'),
-        (& $row 'Fg' 'set.row.fg' 'set.row.fg.tag' (& $line 'Fg' 'set.row.fg.line') '<Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><ToggleButton x:Name="NuSettingsFgSwitch" Grid.Column="1" Style="{StaticResource NuToggle}" Focusable="False" VerticalAlignment="Center" AutomationProperties.Name="@@set.row.fg@@"/><Button x:Name="NuSettingsXessBtn" Style="{StaticResource NuBtnAccent}" Margin="0,0,12,0" Visibility="Collapsed"/></Grid>'),
-        (& $row 'Before' 'set.row.before' '' (& $line 'Before' 'set.row.before.line') (& $button 'Before' 'set.open')),
-        (& $row 'Screen' 'set.row.screen' '' (& $line 'Screen' 'set.row.screen.line') '<ComboBox x:Name="NuSettingsScreenBox" Style="{StaticResource NuCombo}" MinWidth="150" Focusable="False" AutomationProperties.Name="@@set.row.screen@@"/>'),
-        (& $row 'Lang' 'set.row.lang' '' (& $line 'Lang' 'set.row.lang.line') '<ComboBox x:Name="NuSettingsLangBox" Style="{StaticResource NuCombo}" MinWidth="150" Focusable="False" AutomationProperties.Name="@@set.row.lang@@"/>'),
-        (& $row 'Saves' 'set.row.saves' '' (& $line 'Saves' 'set.row.saves.line') (& $button 'Saves' 'set.saves.now')),
+        (& $row 'Look' 'set.row.look' '' (& $line 'Look' 'set.wait' $true) $look),
+        (& $row 'Rays' 'set.row.rays' 'set.row.rays.tag' (& $line 'Rays' 'set.row.rays.line' $true) '<ToggleButton x:Name="NuSettingsRaysSwitch" Style="{StaticResource NuToggle}" Focusable="False" AutomationProperties.Name="@@set.row.rays@@"/>'),
+        (& $row 'Fg' 'set.row.fg' 'set.row.fg.tag' (& $line 'Fg' 'set.row.fg.line' $true) '<Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><ToggleButton x:Name="NuSettingsFgSwitch" Grid.Column="1" Style="{StaticResource NuToggle}" Focusable="False" VerticalAlignment="Center" AutomationProperties.Name="@@set.row.fg@@"/><Button x:Name="NuSettingsXessBtn" Style="{StaticResource NuBtnAccent}" Margin="0,0,12,0" Visibility="Collapsed"/></Grid>'),
+        (& $row 'Before' 'set.row.before' '' (& $line 'Before' 'set.row.before.line' $true) (& $button 'Before' 'set.open')),
+        (& $row 'Screen' 'set.row.screen' '' '' $screenPick),
+        (& $row 'Lang' 'set.row.lang' '' '' '<ComboBox x:Name="NuSettingsLangBox" Style="{StaticResource NuCombo}" MinWidth="150" Focusable="False" AutomationProperties.Name="@@set.row.lang@@"/>'),
+        (& $row 'Saves' 'set.row.saves' '' '' $savesBtns),
         (& $row 'Keys' 'set.row.keys' '' $keysLine (& $button 'Keys' 'set.change')),
         (& $row 'Folder' 'set.row.folder' '' (& $line 'Folder' 'set.folder.none') (& $button 'Folder' 'set.change')),
         (& $row 'Files' 'set.row.files' '' (& $line 'Files' 'set.wait') (& $button 'Files' 'set.change')),
-        (& $row 'All' 'set.row.all' '' (& $line 'All' 'set.row.all.line') (& $button 'All' 'set.open'))
+        (& $row 'All' 'set.row.all' '' '' (& $button 'All' 'set.open'))
     ) -join "`n"
     return @"
 <Grid x:Name="NuSettingsRoot">
@@ -223,12 +245,32 @@ function Get-NuSettingsXaml {
     </ScrollViewer>
     <ScrollViewer x:Name="NuSettingsScroll" Grid.Column="1" Margin="0,0,-16,0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
       <Grid Style="{StaticResource NuListBody}">
-        <Border x:Name="NuSettingsRowsBox" Style="{StaticResource NuCard}" Padding="0" VerticalAlignment="Top">
-          <StackPanel>
+        <StackPanel x:Name="NuSettingsSimpleWrap" VerticalAlignment="Top">
+          <Border x:Name="NuSettingsCustomCard" Style="{StaticResource NuCardChosen}" Padding="16,10" Margin="0,0,0,12" Visibility="Collapsed">
+            <DockPanel>
+              <Button x:Name="NuSettingsCustomBtn" DockPanel.Dock="Right" Style="{StaticResource NuBtnAccent}" Padding="12,5" MinHeight="32" Margin="12,0,0,0" Content="@@set.custom.review@@"/>
+              <TextBlock x:Name="NuSettingsCustomText" Style="{StaticResource NuBody}" FontSize="14.5" VerticalAlignment="Center"/>
+            </DockPanel>
+          </Border>
+          <Border x:Name="NuSettingsRowsBox" Style="{StaticResource NuCard}" Padding="0" VerticalAlignment="Top">
+            <StackPanel>
 $rows
-          </StackPanel>
-        </Border>
+              <Border x:Name="NuSettingsSimpleFoot" Background="{StaticResource NuPanel2}" BorderBrush="{StaticResource NuLine}" BorderThickness="0,1,0,0" Padding="20,10" Visibility="Collapsed">
+                <DockPanel>
+                  <Button x:Name="NuSettingsSimpleAdvBtn" DockPanel.Dock="Right" Style="{StaticResource NuBtnGhost}" Padding="10,4" MinHeight="30" Content="@@set.simple.open_adv@@"/>
+                  <TextBlock Style="{StaticResource NuMuted}" FontSize="13.5" VerticalAlignment="Center" Text="@@set.simple.more@@"/>
+                </DockPanel>
+              </Border>
+            </StackPanel>
+          </Border>
+        </StackPanel>
         <StackPanel x:Name="NuSettingsAllBox" Visibility="Collapsed">
+          <Border x:Name="NuSettingsInlineBar" Style="{StaticResource NuCard}" Padding="16,8" Margin="0,0,0,10" Visibility="Collapsed">
+            <DockPanel>
+              <Button x:Name="NuSettingsInlineClear" DockPanel.Dock="Right" Style="{StaticResource NuBtnGhost}" Padding="10,4" MinHeight="30" Content="@@set.search.clear@@"/>
+              <TextBlock x:Name="NuSettingsInlineText" Style="{StaticResource NuMuted}" FontSize="14" VerticalAlignment="Center"/>
+            </DockPanel>
+          </Border>
           <Border x:Name="NuSettingsListBox" Style="{StaticResource NuCard}" Padding="0">
             <StackPanel x:Name="NuSettingsList"/>
           </Border>
@@ -276,22 +318,18 @@ function Get-NuSettingsVerdicts {
     if ($st.Verdicts) { return $st.Verdicts }
     $of = @{}; $place = @{}
     $lists = @{
-        S = 'language resolution frame_rate upscaler_mode frame_generation texture_detail ray_tracing fps60 extra_fps display_monitor hdr'
-        A = 'vsync shadow_sharpness antilag2 dlss_nr aniso_16 scaling_mode steady_shadows sharp_shadows fg_room adaptive_frame phone_photos hdr_peak perf_panel mnk_mode env_prompts ds5_icons ps_input launcher_mode launcher_render_scale launcher_close_while_playing launcher_frame_rate_by_screen launcher_playthroughs launcher_pad trophy_notice trophy_size trophy_place trophy_volume env_adapter env_dstorage_cache_gb env_pad_focus_only env_home env_data_dir env_cache_dir env_game_dir env_log_file'
+        S = 'language resolution display_mode frame_rate upscaler_mode frame_generation frame_generator texture_detail ray_tracing fps60 extra_fps display_monitor hdr'
+        A = 'vsync shadow_sharpness antilag2 dlss_nr aniso_16 scaling_mode steady_shadows sharp_shadows fg_room adaptive_frame phone_photos hdr_peak perf_panel nvapi_cvv mnk_mode env_prompts ds5_icons ps_input first_person fov_third_on_foot fov_third_vehicle fov_first_on_foot fov_first_vehicle ds_trigger_strength ds_light sync_interval skip_intro hdr_paper_white fps_pill trophies exposure gamma volumetrics_quality water_quality volumetrics_lighting_quality volumetrics_raymarch_resolution_unclamped water_lighting_quality water_reflection_res_x water_reflection_res_y water_reflection_ssr water_simulation_quality water_surface_wave_sim_quality water_tessellation_quality texture_quality decoration_texture_shift grass_lod object_detail_distance texture_distance_all texture_distance_high_mat texture_distance_medium_mat texture_distance_low_mat texture_distance_buildings texture_distance_objects texture_distance_hd_models texture_distance_lone_hd texture_distance_distant texture_distance_far_1 texture_distance_far_2 texture_distance_far_3 texture_distance_far_4 small_cull_threshold texture_upgrades_a_frame texture_streaming_quality people_texture_limit people_props_texture_limit vehicle_lod_bias vehicle_texture_limit weapon_texture_limit texture_level_bias screen_textures ram_profile launcher_card6_profile launcher_ram16_profile upscaler_sharpening frame_warp draw_scale taa desired_fps global_illumination_quality graphics_quality_preset lighting_quality mirror_quality particle_quality reflection_quality subsurface_scatter_quality tessellation async_compute_enabled alpha_transmission bvh_quality damage_models_enabled decal_quality deepsurface_quality fur_display_quality hair_gpu_memory_budget hair_simulation_quality lens_flares_screen_res_div_exponent pom_quality sharpen_intensity ssro_sample_count transfer_queues_enabled tree_quality tree_tessellation_enabled imposter_quality vehicle_hd_count map_msaa vrs_enabled timecycle_quality dlss_rr_shadows weather vignette screen_gradient lens_flares motion_blur motion_blur_limit motion_blur_scale directional_shadow_quality local_shadow_quality directional_screen_space_shadow_quality rt_directional_shadows rt_lod_light_shadows rt_dynamic_shadows shadow_alpha_shadow_quality shadow_alpha_tinted_shadows shadow_grass_shadows shadow_long_shadows shadow_particle_shadows shadow_soft_shadows world_height_shadow_quality launcher_mode launcher_render_scale launcher_close_while_playing launcher_frame_rate_by_screen launcher_playthroughs launcher_pad trophy_notice trophy_size trophy_place trophy_volume env_adapter env_dstorage_cache_gb env_pad_focus_only env_home env_data_dir env_cache_dir env_game_dir env_log_file'
         B = 'upscaler reflex view_menu dlss_preset room_light console env_console env_window_hold_feed env_front_at_start env_fit_monitor'
-        G = 'upscaler_stabilise reflection_calm mfg_unlocker nvapi_cvv film_grain color_filter graphics_preset performance_preset radeon_fast radeon_test indoor_light even_frames fg_by_load neural_forecast skip_hidden tune_pc steady_fps fast_detail road_ahead console_pace saved_place camera_suite load_tip fresh_autosave mnk_preset pad_left_sens pad_left_curve pad_left_dead pad_right_sens pad_right_curve pad_right_dead pad_trigger_dead pad_vibration xbox_triggers launcher_flip_cover launcher_pipeline_lru_cap launcher_weak_cpu launcher_load_mods env_monitor env_hdr_min_nits env_access_keys_guard env_window_ghost env_click_to_front env_rumble_idle_pad env_pad_taps env_driving_rmb_lb env_audio_fallback env_dsp_reverb env_sound_threads env_xma_cores env_reset_next_start env_mods_dir'
+        G = 'upscaler_stabilise reflection_calm mfg_unlocker film_grain color_filter graphics_preset performance_preset radeon_fast radeon_test indoor_light even_frames fg_by_load neural_forecast skip_hidden tune_pc steady_fps fast_detail road_ahead console_pace saved_place camera_suite load_tip fresh_autosave mnk_preset pad_left_sens pad_left_curve pad_left_dead pad_right_sens pad_right_curve pad_right_dead pad_trigger_dead launcher_flip_cover launcher_pipeline_lru_cap launcher_weak_cpu launcher_load_mods env_monitor env_hdr_min_nits env_access_keys_guard env_window_ghost env_click_to_front env_rumble_idle_pad env_pad_taps env_driving_rmb_lb env_audio_fallback env_dsp_reverb env_sound_threads env_xma_cores env_reset_next_start env_mods_dir'
     }
     foreach ($k in @($lists.Keys)) { foreach ($id in ($lists[$k] -split ' ')) { if ($id) { $of[$id] = $k } } }
-    # The rows of F1, by the tab of F1 they are on (the key of its name: set.f1.<key>).
+    # Rows that still lose to F1 or Native (24 bind_* in [controller], pad_vibration/xbox_triggers in controls.ini,
+    # rt_local_shadows forced to low by lamps_nobody_shows, partial rows reflection_rays/ds5_triggers): stay marked as in the game.
     $f1 = @{
-        controls = 'first_person fov_third_on_foot fov_third_vehicle fov_first_on_foot fov_first_vehicle ds5_triggers ds_trigger_strength ds_light'
-        display  = 'sync_interval skip_intro display_mode hdr_paper_white fps_pill trophies'
-        fg       = 'frame_generator'
-        lighting = 'exposure gamma volumetrics_quality water_quality volumetrics_lighting_quality volumetrics_raymarch_resolution_unclamped water_lighting_quality water_reflection_res_x water_reflection_res_y water_reflection_ssr water_simulation_quality water_surface_wave_sim_quality water_tessellation_quality'
-        memory   = 'texture_quality decoration_texture_shift grass_lod object_detail_distance texture_distance_all texture_distance_high_mat texture_distance_medium_mat texture_distance_low_mat texture_distance_buildings texture_distance_objects texture_distance_hd_models texture_distance_lone_hd texture_distance_distant texture_distance_far_1 texture_distance_far_2 texture_distance_far_3 texture_distance_far_4 small_cull_threshold texture_upgrades_a_frame texture_streaming_quality people_texture_limit people_props_texture_limit vehicle_lod_bias vehicle_texture_limit weapon_texture_limit texture_level_bias screen_textures ram_profile launcher_card6_profile launcher_ram16_profile'
-        picture  = 'upscaler_sharpening frame_warp draw_scale taa desired_fps global_illumination_quality graphics_quality_preset lighting_quality mirror_quality particle_quality reflection_quality subsurface_scatter_quality tessellation async_compute_enabled alpha_transmission bvh_quality damage_models_enabled decal_quality deepsurface_quality fur_display_quality hair_gpu_memory_budget hair_simulation_quality lens_flares_screen_res_div_exponent pom_quality sharpen_intensity ssro_sample_count transfer_queues_enabled tree_quality tree_tessellation_enabled imposter_quality vehicle_hd_count map_msaa vrs_enabled timecycle_quality dlss_rr_shadows reflection_rays'
-        effects  = 'weather vignette screen_gradient lens_flares motion_blur motion_blur_limit motion_blur_scale'
-        shadows  = 'directional_shadow_quality local_shadow_quality directional_screen_space_shadow_quality rt_directional_shadows rt_local_shadows rt_lod_light_shadows rt_dynamic_shadows shadow_alpha_shadow_quality shadow_alpha_tinted_shadows shadow_grass_shadows shadow_long_shadows shadow_particle_shadows shadow_soft_shadows world_height_shadow_quality'
+        controls = 'pad_vibration xbox_triggers ds5_triggers'
+        picture  = 'reflection_rays'
+        shadows  = 'rt_local_shadows'
     }
     foreach ($tab in @($f1.Keys)) { foreach ($id in ($f1[$tab] -split ' ')) { if ($id) { $of[$id] = 'F'; $place[$id] = $tab } } }
     # Old names and words people search by, in English whatever the language (the old launcher said them in English).
@@ -308,6 +346,7 @@ function Get-NuSettingsVerdicts {
         env_console           = 'series x series s console detail'
         upscaler              = 'dlss fsr xess upscaler'
         display_monitor       = 'monitor display'
+        display_mode          = 'window mode fullscreen borderless windowed screen'
         language              = 'interface language'
         launcher_mode         = 'mode 1 mode 2 mode 3 mode 4 mode 5 mode 6 mode 7 mode 9 mode 16'
         launcher_render_scale = 'render scale medium 0.58 high 0.75'
@@ -329,6 +368,62 @@ function Get-NuSettingsVerdict([string]$Id, [bool]$NextStart = $false, [string]$
     if ($How -eq 'always') { return 'B' }
     if ($How -eq 'launcher' -or $NextStart) { return 'A' }
     return 'F'
+}
+
+# ---- The ONE shared list of 8 groups --------------------------------------------------------------------------------
+$script:NuSettingsGroup8Order = @('picture', 'smooth', 'light', 'textures', 'screen', 'controls', 'files', 'tests')
+function Get-NuSettingsGroup8([string]$Id, [string]$PageId = '') {
+    switch -Wildcard ($Id) {
+        'bind_*' { return 'controls' }
+        'texture_distance_*' { return 'textures' }
+        'fov_*' { return 'controls' }
+        'trophy_*' { return 'screen' }
+        'water_*' { return 'light' }
+        'volumetrics_*' { return 'light' }
+        'shadow_*' { return 'light' }
+        'rt_*' { return 'light' }
+        'motion_blur*' { return 'light' }
+        'lens_flares*' { return 'light' }
+    }
+    switch ($Id) {
+        { $_ -in 'resolution', 'upscaler_mode', 'upscaler', 'upscaler_sharpening', 'sharpen_intensity', 'dlss_preset', 'dlss_nr', 'taa', 'scaling_mode', 'draw_scale', 'console', 'env_console', 'graphics_quality_preset', 'global_illumination_quality', 'mirror_quality', 'particle_quality', 'reflection_quality', 'subsurface_scatter_quality', 'tessellation', 'decal_quality', 'deepsurface_quality', 'pom_quality', 'fur_display_quality', 'hair_simulation_quality', 'hair_gpu_memory_budget', 'tree_quality', 'tree_tessellation_enabled', 'imposter_quality', 'damage_models_enabled', 'map_msaa', 'vrs_enabled', 'timecycle_quality', 'ssro_sample_count', 'x_full' } { return 'picture' }
+        { $_ -in 'fps60', 'extra_fps', 'frame_rate', 'launcher_frame_rate_by_screen', 'desired_fps', 'frame_generation', 'frame_generator', 'fg_room', 'reflex', 'antilag2', 'frame_warp', 'adaptive_frame', 'vsync', 'sync_interval', 'nvapi_cvv' } { return 'smooth' }
+        { $_ -in 'ray_tracing', 'dlss_rr_shadows', 'reflection_rays', 'steady_shadows', 'sharp_shadows', 'shadow_sharpness', 'directional_shadow_quality', 'local_shadow_quality', 'directional_screen_space_shadow_quality', 'world_height_shadow_quality', 'lighting_quality', 'exposure', 'gamma', 'weather', 'vignette', 'screen_gradient', 'room_light', 'alpha_transmission', 'bvh_quality' } { return 'light' }
+        { $_ -in 'texture_detail', 'texture_quality', 'screen_textures', 'aniso_16', 'texture_streaming_quality', 'texture_upgrades_a_frame', 'decoration_texture_shift', 'texture_level_bias', 'people_texture_limit', 'people_props_texture_limit', 'vehicle_texture_limit', 'weapon_texture_limit', 'vehicle_hd_count', 'vehicle_lod_bias', 'grass_lod', 'object_detail_distance', 'small_cull_threshold', 'launcher_card6_profile', 'ram_profile', 'launcher_ram16_profile', 'x_textures' } { return 'textures' }
+        { $_ -in 'display_monitor', 'display_mode', 'hdr', 'hdr_peak', 'hdr_paper_white', 'language', 'skip_intro', 'phone_photos', 'fps_pill', 'perf_panel', 'trophies', 'view_menu', 'env_window_hold_feed', 'env_front_at_start', 'env_fit_monitor' } { return 'screen' }
+        { $_ -in 'first_person', 'mnk_mode', 'env_prompts', 'ds5_icons', 'ps_input', 'ds5_triggers', 'ds_trigger_strength', 'ds_light', 'pad_vibration', 'xbox_triggers', 'env_pad_focus_only', 'launcher_pad' } { return 'controls' }
+        { $_ -in 'launcher_close_while_playing', 'launcher_playthroughs', 'env_game_dir', 'env_home', 'env_data_dir', 'env_cache_dir', 'env_log_file', 'x_folder', 'x_files', 'x_prep', 'x_oldplay', 'x_oldset', 'x_face', 'x_support' } { return 'files' }
+        { $_ -in 'env_adapter', 'env_dstorage_cache_gb', 'async_compute_enabled', 'transfer_queues_enabled', 'x_file', 'x_oldpc' } { return 'tests' }
+    }
+    if ($PageId -eq 'controller') { return 'controls' }
+    if ($PageId -eq 'display') { return 'screen' }
+    if ($PageId -eq 'graphics') { return 'picture' }
+    return 'tests'
+}
+
+# Settings changed in Advanced that are not among the Simple page's own controls.
+$script:NuSettingsSimpleIds = @('ray_tracing', 'frame_generation', 'display_monitor', 'display_mode', 'resolution', 'language')
+function Get-NuSettingsCustomCount($Index) {
+    $n = 0
+    foreach ($r in @($Index)) {
+        if ($r.Kind -eq 'row' -and $r.Changed -and $r.Verdict -notin 'F', 'G' -and $script:NuSettingsSimpleIds -notcontains [string]$r.Id) { $n++ }
+    }
+    return $n
+}
+function Get-NuSettingsCustomCountFromModel($Model) {
+    if (-not $Model -or -not $Model.AllItems) { return 0 }
+    $seen = @{}; $n = 0
+    foreach ($it in @($Model.AllItems)) {
+        $id = [string]$it.Id
+        if (-not $id -or $seen.ContainsKey($id)) { continue }
+        $seen[$id] = $true
+        if ([string]$it.CurrentId -ieq [string]$it.DefaultId) { continue }
+        if ($script:NuSettingsSimpleIds -contains $id) { continue }
+        $v = Get-NuSettingsVerdict $id ([bool]$it.RestartNeeded) ''
+        if ($v -in 'F', 'G') { continue }
+        $n++
+    }
+    return $n
 }
 
 # ---- The index and the search ---------------------------------------------------------------------------------------
@@ -359,6 +454,8 @@ function New-NuSettingsIndex($Model, [hashtable]$Table = @{}) {
                 }
                 $how = if ($Table -and $Table.ContainsKey($id)) { [string]$Table[$id].How } else { '' }
                 $verdict = Get-NuSettingsVerdict $id ([bool]$it.RestartNeeded) $how
+                $advMode = Test-NuModeOffered
+                if ($advMode -and $verdict -eq 'G') { continue }
                 $label = [string]$it.Label
                 $plain = if ($script:NuEnglish.ContainsKey("set.name.$id")) { Get-NuText "set.name.$id" } else { '' }
                 $name = if ($plain) { $plain } else { $label }
@@ -373,7 +470,7 @@ function New-NuSettingsIndex($Model, [hashtable]$Table = @{}) {
                 $r = @{
                     Id = $id; Kind = 'row'; Verdict = $verdict; How = $how; Item = $it
                     Name = $name; Old = $(if ($plain -and $label -and $label -ne $plain) { $label } else { '' }); About = [string]$it.About
-                    Key = [string]$it.Key; Group = $(if ($verdict -eq 'G') { 'classic' } elseif ($verdict -eq 'S') { 'top' } else { $pageId })
+                    Key = [string]$it.Key; Group = $(if ($advMode) { Get-NuSettingsGroup8 $id $pageId } elseif ($verdict -eq 'G') { 'classic' } elseif ($verdict -eq 'S') { 'top' } elseif ($id -in 'mnk_mode', 'env_prompts', 'ds5_icons', 'ps_input', 'pad_vibration', 'xbox_triggers') { 'controller' } else { $pageId })
                     WasIn = "$old > $pageLabel"; F1 = $f1
                     Changed = ([string]$it.CurrentId -ine [string]$it.DefaultId)
                     Low = "$name $label".ToLowerInvariant(); Hay = ''
@@ -404,15 +501,19 @@ function New-NuSettingsIndex($Model, [hashtable]$Table = @{}) {
         # (Support has its place at the foot of Help; here it is only found, by these words.)
         @{ Id = 'x_support'; Text = 'set.x.support'; Do = 'support'; Button = 'set.open'; Group = 'launcher'; Also = 'support donate donation coffee buy me a coffee thank you tip money free' }
     )
+    $advMode = Test-NuModeOffered
     foreach ($x in $extras) {
+        if ($advMode -and $x.Group -eq 'classic') { continue }
+        if ($advMode -and $x.Id -eq 'x_modes') { continue }
         # (A part today's launcher does not show here has nothing to show: the choice of the engine while Classic is hidden, what Classic's PLAY prepares.)
         $part = switch ([string]$x.Do) { 'engine' { Get-OldPart 'EngineBox' } 'prep' { Get-OldPart 'PrebuildPrefBox' } default { $null } }
         if ($part -and "$($part.Visibility)" -ne 'Visible') { continue }
         $name = Get-NuText $x.Text
         $about = if ($script:NuEnglish.ContainsKey("$($x.Text).about")) { Get-NuText "$($x.Text).about" } else { '' }
+        $grp = if ($advMode) { Get-NuSettingsGroup8 ([string]$x.Id) '' } else { [string]$x.Group }
         [void]$list.Add(@{
                 Id = $x.Id; Kind = 'extra'; Verdict = 'A'; How = ''; Item = $null; Do = $x.Do; Button = [string]$x.Button
-                Name = $name; Old = ''; About = $about; Key = ''; Group = $x.Group; WasIn = $(if ($x.Id -in 'x_files', 'x_face' -or $x.Id -like 'x_old*') { '' } else { $old }); F1 = ''; Changed = $false
+                Name = $name; Old = ''; About = $about; Key = ''; Group = $grp; WasIn = $(if ($x.Id -in 'x_files', 'x_face' -or $x.Id -like 'x_old*') { '' } else { $old }); F1 = ''; Changed = $false
                 Low = $name.ToLowerInvariant(); Hay = ("$name $about $($x.Also)").ToLowerInvariant()
             })
     }
@@ -426,6 +527,12 @@ function Get-NuSettingsGroups($Index, $Model) {
     foreach ($r in @($Index)) { $n[[string]$r.Group] = [int]$n[[string]$r.Group] + 1 }
     $out = New-Object System.Collections.ArrayList
     [void]$out.Add(@{ Id = ''; Label = (Get-NuText 'set.group.all'); Count = @($Index).Count })
+    if (Test-NuModeOffered) {
+        foreach ($gid in $script:NuSettingsGroup8Order) {
+            if ($n[$gid]) { [void]$out.Add(@{ Id = $gid; Label = (Get-NuText "set.g8.$gid"); Count = $n[$gid] }) }
+        }
+        return @($out)
+    }
     if ($n['top']) { [void]$out.Add(@{ Id = 'top'; Label = (Get-NuText 'set.group.top'); Count = $n['top'] }) }
     if ($Model) { foreach ($page in @($Model.Pages)) { $id = [string]$page.Id; if ($n[$id] -and $id -notin 'top', 'classic', 'launcher') { [void]$out.Add(@{ Id = $id; Label = [string]$page.Label; Count = $n[$id] }) } } }
     if ($n['launcher']) { [void]$out.Add(@{ Id = 'launcher'; Label = (Get-NuText 'set.group.launcher'); Count = $n['launcher'] }) }
@@ -450,7 +557,7 @@ function Find-NuSettingsRows($Index, [string]$Query = '', [string]$Group = '', [
             if ($inName -and $r.Low.IndexOf($w, $ordinal) -lt 0) { $inName = $false }
         }
         if (-not $hit) { continue }
-        if ($inName) { [void]$first.Add($r) } else { [void]$rest.Add($r) }
+        if ($inName -or ($Group -in 'controller', 'controls' -and -not $words.Count -and $r.Verdict -ne 'F')) { [void]$first.Add($r) } else { [void]$rest.Add($r) }
     }
     return @(@($first) + @($rest))
 }
@@ -480,7 +587,7 @@ function Get-NuSettingsFacts {
     if ($st.Facts -is [hashtable]) { return $st.Facts }
     $f = @{
         Ready = $false; ReadOnly = [bool]$script:ReadOnlyMode; Model = $script:F1Model
-        Wish = ''; CanWish = $false; Rays = $null; RaysOn = $false; Fg = $null; FgOn = $false; Screen = $null; Lang = $null
+        Wish = ''; CanWish = $false; Rays = $null; RaysOn = $false; Fg = $null; FgOn = $false; Res = $null; DisplayMode = $null; Screen = $null; Lang = $null
         Pad = $false; Drive = ''; Folder = ''; Found = $false; Before = ''
     }
     try { $f.Pad = [bool]($script:Pad -and $script:Pad.Slot -ge 0) } catch { }
@@ -513,6 +620,8 @@ function Get-NuSettingsFacts {
             try { if (Test-NuSettingsFn 'Test-ModeFrameGen') { $byMode = [bool](Test-ModeFrameGen "$($script:Mode)") } } catch { }
             $f.FgOn = if ($cur -ieq 'off') { $false } elseif (-not $cur -or $cur -ieq 'default') { $byMode } else { $true }
         }
+        if ($by.ContainsKey('resolution')) { $f.Res = $by['resolution'] }
+        if ($by.ContainsKey('display_mode')) { $f.DisplayMode = $by['display_mode'] }
         if ($by.ContainsKey('display_monitor')) { $f.Screen = $by['display_monitor'] }
         if ($by.ContainsKey('language')) { $f.Lang = $by['language'] }
     }
@@ -730,17 +839,25 @@ function Complete-NuSettingsReset {
 function Set-NuSettingsLayout {
     $st = $script:NuSettingsState
     if (-not $nu.NuSettingsRoot) { return }
-    $all = $st.View -eq 'all'
+    $offered = Test-NuModeOffered
+    $modeAdv = $offered -and ((Get-NuMode) -eq 'advanced')
+    $all = if ($offered) { $modeAdv } else { $st.View -eq 'all' }
+    $inline = $offered -and (-not $modeAdv) -and [bool]"$($st.Query)".Trim()
     $st.Busy = $true
     try {
-        $nu.NuSettingsBack.Visibility = if ($all) { 'Visible' } else { 'Collapsed' }
-        $nu.NuSettingsAbout.Visibility = if ($all -and -not $script:NuSmall) { 'Visible' } else { 'Collapsed' }
+        $nu.NuSettingsBack.Visibility = if ($all -and -not $offered) { 'Visible' } else { 'Collapsed' }
+        $nu.NuSettingsAbout.Visibility = 'Collapsed'
+        Set-NuHelpTip $nu.NuSettingsTitle $(if ($all) { Get-NuText 'set.all.about' } else { '' })
         $nu.NuSettingsTitle.Text = Get-NuText $(if ($all) { 'set.all.title' } else { 'set.title' })
         $nu.NuSettingsAllBar.Visibility = if ($all) { 'Visible' } else { 'Collapsed' }
         $nu.NuSettingsGroupsScroll.Visibility = if ($all) { 'Visible' } else { 'Collapsed' }
-        $nu.NuSettingsRowsBox.Visibility = if ($all) { 'Collapsed' } else { 'Visible' }
-        $nu.NuSettingsAllBox.Visibility = if ($all) { 'Visible' } else { 'Collapsed' }
-        $want = if ($all) { [string]$st.Query } else { '' }
+        $nu.NuSettingsSimpleWrap.Visibility = if ($all -or $inline) { 'Collapsed' } else { 'Visible' }
+        $nu.NuSettingsRowsBox.Visibility = if ($all -or $inline) { 'Collapsed' } else { 'Visible' }
+        $nu.NuSettingsAllRow.Visibility = if ($offered) { 'Collapsed' } else { 'Visible' }
+        $nu.NuSettingsSimpleFoot.Visibility = if ($offered) { 'Visible' } else { 'Collapsed' }
+        $nu.NuSettingsAllBox.Visibility = if ($all -or $inline) { 'Visible' } else { 'Collapsed' }
+        $nu.NuSettingsInlineBar.Visibility = if ($inline) { 'Visible' } else { 'Collapsed' }
+        $want = if ($all -or $inline) { [string]$st.Query } else { '' }
         if ([string]$nu.NuSettingsSearch.Text -cne $want) { $nu.NuSettingsSearch.Text = $want }
         $nu.NuSettingsSearchHint.Visibility = if ($want) { 'Collapsed' } else { 'Visible' }
         $nu.NuSettingsChipAll.IsChecked = ($st.Chip -ne 'mine')
@@ -752,7 +869,13 @@ function Set-NuSettingsLayout {
 function Show-NuSettingsView([string]$View, [string]$Query = '', [string]$Group = '') {
     $st = $script:NuSettingsState
     $st.View = if ($View -eq 'all') { 'all' } else { 'rows' }
-    $st.Query = if ($st.View -eq 'all') { $Query } else { '' }
+    if (Test-NuModeOffered) {
+        $wantMode = if ($st.View -eq 'all') { 'advanced' } else { 'simple' }
+        if ((Get-NuMode) -ne $wantMode) { Set-NuMode $wantMode -NoSave }
+        if ($Group -eq 'controller') { $Group = 'controls' }
+        if ($Group -eq 'top') { $Group = '' }
+    }
+    $st.Query = if ($st.View -eq 'all' -or (Test-NuModeOffered)) { $Query } else { '' }
     $st.Group = $Group
     $st.Limit = 24
     $st.Dirty = $true; $st.Shown = ''; $st.ListStamp = ''; $st.GroupsStamp = ''
@@ -770,11 +893,26 @@ function Show-NuSettingsView([string]$View, [string]$Query = '', [string]$Group 
     } catch { }
 }
 
-# What is typed into the search box. In the ten rows a word opens Advanced with it; there a search looks in every group.
+# What is typed into the search box. With the Simple|Advanced switch on, Simple searches inline without flipping mode;
+# without the switch, typing opens Advanced as before.
 function Set-NuSettingsQuery([string]$Text) {
     $st = $script:NuSettingsState
     if ($st.Busy) { return }
     try { $nu.NuSettingsSearchHint.Visibility = if ($Text) { 'Collapsed' } else { 'Visible' } } catch { }
+    if (Test-NuModeOffered -and (Get-NuMode) -ne 'advanced') {
+        if ([string]$st.Query -ceq $Text) { return }
+        $st.Query = $Text; $st.Group = ''; $st.Chip = 'all'; $st.Limit = 24
+        $st.Dirty = $true; $st.ListStamp = ''
+        $has = [bool]"$Text".Trim()
+        $nu.NuSettingsSimpleWrap.Visibility = if ($has) { 'Collapsed' } else { 'Visible' }
+        $nu.NuSettingsRowsBox.Visibility = if ($has) { 'Collapsed' } else { 'Visible' }
+        $nu.NuSettingsAllBox.Visibility = if ($has) { 'Visible' } else { 'Collapsed' }
+        $nu.NuSettingsInlineBar.Visibility = if ($has) { 'Visible' } else { 'Collapsed' }
+        if (-not $has) { return }
+        if ($null -eq $st.Index) { try { Update-NuSettings } catch { }; return }
+        Request-NuSettingsList
+        return
+    }
     if ($st.View -ne 'all') {
         if (-not "$Text".Trim()) { return }
         $st.View = 'all'; $st.Query = $Text; $st.Group = ''; $st.Limit = 24
@@ -796,10 +934,12 @@ function Set-NuSettingsQuery([string]$Text) {
 # The layout for Advanced while the player types: everything but the search box itself, which they are typing in.
 function Set-NuSettingsLayoutQuiet {
     $nu.NuSettingsBack.Visibility = 'Visible'
-    $nu.NuSettingsAbout.Visibility = if ($script:NuSmall) { 'Collapsed' } else { 'Visible' }
+    $nu.NuSettingsAbout.Visibility = 'Collapsed'
+    Set-NuHelpTip $nu.NuSettingsTitle (Get-NuText 'set.all.about')
     $nu.NuSettingsTitle.Text = Get-NuText 'set.all.title'
     $nu.NuSettingsAllBar.Visibility = 'Visible'
     $nu.NuSettingsGroupsScroll.Visibility = 'Visible'
+    $nu.NuSettingsSimpleWrap.Visibility = 'Collapsed'
     $nu.NuSettingsRowsBox.Visibility = 'Collapsed'
     $nu.NuSettingsAllBox.Visibility = 'Visible'
 }
@@ -816,9 +956,13 @@ function Request-NuSettingsList {
     $st.Typed.Stop(); $st.Typed.Start()
 }
 
-# Back (Esc, B): from Advanced to the ten rows.
+# Back (Esc, B): clears inline Simple search, or leaves Advanced for the ten rows when the switch is off.
 function Invoke-NuSettingsBack {
-    if ($script:NuSettingsState.View -eq 'all') { Show-NuSettingsView 'rows'; return $true }
+    $st = $script:NuSettingsState
+    if (Test-NuModeOffered -and (Get-NuMode) -ne 'advanced' -and "$($st.Query)".Trim()) {
+        $st.Query = ''; $nu.NuSettingsSearch.Text = ''; Set-NuSettingsLayout; return $true
+    }
+    if (-not (Test-NuModeOffered) -and $st.View -eq 'all') { Show-NuSettingsView 'rows'; return $true }
     return $false
 }
 
@@ -1040,7 +1184,7 @@ function Set-NuSettingsOpen($Made, [bool]$On) {
         $Made.Full.Margin = New-Object Windows.Thickness(0, 2, 0, 0)
         $Made.Left.Children.Insert(2, $Made.Full)
     }
-    $Made.Short.Visibility = if ($On -or -not $Made.Short.Text) { 'Collapsed' } else { 'Visible' }
+    $Made.Short.Visibility = 'Collapsed'
     if ($Made.Full) { $Made.Full.Visibility = if ($On) { 'Visible' } else { 'Collapsed' } }
     $Made.Note.TextWrapping = if ($On) { 'Wrap' } else { 'NoWrap' }
     Set-NuSettingsNote $Made.Note $Made.Rec $On
@@ -1086,9 +1230,14 @@ function New-NuSettingsRow($Rec) {
     }
     if ($Rec.Verdict -eq 'G') { $left.Opacity = 0.7 }
     $row.Child = $grid
+    $tip = ([string]$Rec.About).Trim()
+    if ($tip) {
+        Set-NuHelpTip $row $tip
+        if ($made.Control) { Set-NuHelpTip $made.Control $tip }
+    }
     $o = @{ Rec = $Rec; Row = $row; Kind = $made.Kind; Control = $made.Control; Note = $note; Left = $left; Short = $line; Full = $null; Was = $was; More = $null; Open = $false }
-    # (Nothing to fold where the one line is all there is to say.)
-    if ($Rec.Old -or $Rec.Key -or ([string]$Rec.About).Trim() -cne $line.Text) {
+    # (Nothing to fold where there is neither an old name, a key nor an explanation.)
+    if ($Rec.Old -or $Rec.Key -or $tip) {
         $b = New-Object Windows.Controls.Button
         $s = Get-NuSettingsRes 'NuBtnGhost'; if ($s) { $b.Style = $s }
         $s = Get-NuSettingsRes 'NuTextMuted'; if ($s) { $b.Foreground = $s }
@@ -1233,6 +1382,7 @@ function Show-NuSettingsList {
         Start-NuSettingsRows $found $take
     }
     $nu.NuSettingsCount.Text = Get-NuText 'set.count' @($hits, $index.Count)
+    if ($nu.NuSettingsInlineText) { $nu.NuSettingsInlineText.Text = Get-NuText 'set.search.inline' @($hits) }
     $nu.NuSettingsListBox.Visibility = if ($take) { 'Visible' } else { 'Collapsed' }
     $nu.NuSettingsEmpty.Visibility = if ($found.Count) { 'Collapsed' } else { 'Visible' }
     $nu.NuSettingsMore.Visibility = if ($found.Count -gt $take) { 'Visible' } else { 'Collapsed' }
@@ -1255,7 +1405,7 @@ function Step-NuSettingsAhead {
     if ($null -eq $st.Table) { $st.Table = @{}; try { if (Test-NuSettingsFn 'Read-NativeTable') { $st.Table = Read-NativeTable $repo } } catch { $st.Table = @{} } }
     $sb = New-Object Text.StringBuilder
     [void]$sb.Append([string]$model.LocaleTag); foreach ($it in @($model.AllItems)) { [void]$sb.Append('|').Append([string]$it.CurrentId) }
-    $st.IndexShape = "$($script:NuLang)|$([bool]$script:ShowClassic)|$($script:Engine)|$($model.LocaleTag)|$(@($model.AllItems).Count)"
+    $st.IndexShape = "$($script:NuLang)|$(Test-NuModeOffered)|$([bool]$script:ShowClassic)|$($script:Engine)|$($model.LocaleTag)|$(@($model.AllItems).Count)"
     $st.IndexStamp = "$($script:NuLang)|$([bool]$script:ShowClassic)|$($script:Engine)|$($sb.ToString())"
     $st.Index = New-NuSettingsIndex $model $st.Table
     $st.Groups = Get-NuSettingsGroups $st.Index $model
@@ -1288,7 +1438,7 @@ function Connect-NuSettings {
     $st.Index = $null; $st.IndexShape = ''; $st.Made = @{}; $st.Fill = $null; $st.Look = ''
     Start-NuSettingsAhead
     # (The face was built anew: nothing of the old one is shown any more.)
-    $st.Shown = ''; $st.ListStamp = ''; $st.GroupsStamp = ''; $st.Rows = @(); $st.Dirty = $true; $st.ScreenStamp = ''; $st.LangStamp = ''; $st.IndexStamp = ''; $st.Res = @{}; $st.Words = $null
+    $st.Shown = ''; $st.ListStamp = ''; $st.GroupsStamp = ''; $st.Rows = @(); $st.Dirty = $true; $st.ScreenStamp = ''; $st.ResStamp = ''; $st.ModeStamp = ''; $st.LangStamp = ''; $st.IndexStamp = ''; $st.Res = @{}; $st.Words = $null
     foreach ($w in 'Fps', 'Balanced', 'Picture') {
         $b = $nu["NuSettingsLook$w"]
         $b.Tag = $w.ToLowerInvariant()
@@ -1298,20 +1448,46 @@ function Connect-NuSettings {
     $nu.NuSettingsFgSwitch.Add_Click({ param($s, $e) if (-not $script:NuSettingsState.Busy) { Invoke-NuSettingsSwitch 'frame_generation' ([bool]$s.IsChecked) } })
     $nu.NuSettingsXessBtn.Add_Click({ Invoke-NuSettingsXess })
     $nu.NuSettingsBeforeBtn.Add_Click({ Invoke-NuSettingsBefore })
+    $nu.NuSettingsResBox.Add_SelectionChanged({ param($s, $e) Invoke-NuSettingsPick 'resolution' $s })
+    $nu.NuSettingsModeBox.Add_SelectionChanged({ param($s, $e) Invoke-NuSettingsPick 'display_mode' $s })
     $nu.NuSettingsScreenBox.Add_SelectionChanged({ param($s, $e) Invoke-NuSettingsPick 'display_monitor' $s })
     $nu.NuSettingsLangBox.Add_SelectionChanged({ param($s, $e) Invoke-NuSettingsPick 'language' $s })
-    # (The copy is Help's: it makes it and shows how it went. Without that page: Help as it is.)
+    # (Open / Import goes straight to Help's Saves view without firing a backup; Back up now copies as before.)
+    $nu.NuSettingsSavesOpenBtn.Add_Click({ Show-NuPage 'Help'; if (Test-NuSettingsFn 'Show-NuHelpView') { Show-NuHelpView 'Saves' } })
     $nu.NuSettingsSavesBtn.Add_Click({ Show-NuPage 'Help'; if (Test-NuSettingsFn 'Start-NuHelpBackup') { Start-NuHelpBackup } })
-    $nu.NuSettingsKeysBtn.Add_Click({ Show-NuSettingsView 'all' '' 'controller' })
+    $nu.NuSettingsKeysBtn.Add_Click({ if (Test-NuModeOffered) { Set-NuMode 'advanced'; Show-NuSettingsView 'all' '' 'controls' } else { Show-NuSettingsView 'all' '' 'controller' } })
     $nu.NuSettingsFolderBtn.Add_Click({ Invoke-NuSettingsFolder })
     $nu.NuSettingsFilesBtn.Add_Click({ if (-not $script:ReadOnlyMode -and (Test-NuSettingsFn 'Show-NuPlaceAsk')) { Show-NuPlaceAsk } })
     $nu.NuSettingsAllBtn.Add_Click({ Show-NuSettingsView 'all' '' 'top' })
+    $nu.NuSettingsSimpleAdvBtn.Add_Click({ Set-NuMode 'advanced' })
+    $nu.NuSettingsCustomBtn.Add_Click({
+            $script:NuSettingsState.Chip = 'mine'
+            $script:NuSettingsState.Group = ''
+            $script:NuSettingsState.Query = ''
+            Set-NuMode 'advanced'
+            Show-NuSettingsView 'all' '' ''
+        })
+    $nu.NuSettingsInlineClear.Add_Click({ $script:NuSettingsState.Query = ''; $nu.NuSettingsSearch.Text = ''; Set-NuSettingsLayout })
     $nu.NuSettingsBack.Add_Click({ Show-NuSettingsView 'rows' })
     $nu.NuSettingsSearch.Add_TextChanged({ param($s, $e) Set-NuSettingsQuery ([string]$s.Text) })
     $nu.NuSettingsChipAll.Add_Checked({ $state = $script:NuSettingsState; if (-not $state.Busy) { $state.Chip = 'all'; $state.Limit = 24; Show-NuSettingsList } })
     $nu.NuSettingsChipMine.Add_Checked({ $state = $script:NuSettingsState; if (-not $state.Busy) { $state.Chip = 'mine'; $state.Limit = 24; Show-NuSettingsList } })
     $nu.NuSettingsMore.Add_Click({ $state = $script:NuSettingsState; $state.Limit = [int]$state.Limit + 24; Show-NuSettingsList })
     $nu.NuSettingsResetShown.Add_Click({ Invoke-NuSettingsReset })
+    foreach ($pair in @(
+            @('NuSettingsLookRow', 'set.row.look.line'),
+            @('NuSettingsRaysRow', 'set.row.rays.line'),
+            @('NuSettingsFgRow', 'set.row.fg.line'),
+            @('NuSettingsBeforeRow', 'set.row.before.line'),
+            @('NuSettingsScreenRow', 'set.row.screen.line'),
+            @('NuSettingsResBox', 'set.row.screen.line'),
+            @('NuSettingsModeBox', 'set.row.screen.line'),
+            @('NuSettingsScreenBox', 'set.row.screen.line'),
+            @('NuSettingsLangRow', 'set.row.lang.line'),
+            @('NuSettingsSavesRow', 'set.row.saves.line'),
+            @('NuSettingsSavesOpenBtn', 'set.row.saves.line'),
+            @('NuSettingsAllRow', 'set.row.all.line')
+        )) { Set-NuHelpTip $nu[$pair[0]] (Get-NuText $pair[1]) }
     Set-NuSettingsLayout
 }
 
@@ -1378,25 +1554,29 @@ function Update-NuSettings {
     $places = if ($f.Places) { $f.Places } elseif (Test-NuSettingsFn 'Get-NuPlaces') { Get-NuPlaces } else { $null }
     $placesStamp = if ($places) { "$($places.Shaders.Line)/$($places.Shaders.CanChange)/$($places.World.Line)/$($places.World.CanChange)" } else { '' }
     $xStamp = if ($x) { "$($x.State)/$($x.Button)/$([bool]$st.Xess)" } else { "-/$([bool]$st.Xess)" }
-    $stamp = "$($script:NuLang)|$($script:NuSmall)|$($st.View)|$($f.Ready)|$($f.ReadOnly)|$($f.Wish)|$($f.CanWish)|$($f.RaysOn)|$($f.FgOn)|$(Get-NuSettingsMany $f.Fg)|$($f.Pad)|$($f.Drive)|$($f.Folder)|$($f.Found)|$($f.Before)|$placesStamp|$xStamp|$modelStamp"
+    $offered = Test-NuModeOffered; $curMode = Get-NuMode
+    if ($offered) { $st.View = if ($curMode -eq 'advanced') { 'all' } else { 'rows' }; Set-NuSettingsLayout }
+    $stamp = "$($script:NuLang)|$($script:NuSmall)|$offered|$curMode|$($st.View)|$($f.Ready)|$($f.ReadOnly)|$($f.Wish)|$($f.CanWish)|$($f.RaysOn)|$($f.FgOn)|$(Get-NuSettingsMany $f.Fg)|$($f.Pad)|$($f.Drive)|$($f.Folder)|$($f.Found)|$($f.Before)|$placesStamp|$xStamp|$modelStamp"
     if ($stamp -ne $st.Shown) {
         $st.Shown = $stamp
         $st.Painted = [int]$st.Painted + 1
         $st.Busy = $true
         try {
             $can = $f.Ready -and -not $f.ReadOnly
-            # Look and speed.
-            $nu.NuSettingsLookLine.Text = Get-NuText $(if ($f.Ready -or $f.CanWish) { 'set.row.look.line' } else { 'set.wait' })
+            # Look and speed (state only when still waiting; explanation lives in the shared help card).
+            $nu.NuSettingsLookLine.Text = if ($f.Ready -or $f.CanWish) { '' } else { Get-NuText 'set.wait' }
+            $nu.NuSettingsLookLine.Visibility = if ($f.Ready -or $f.CanWish) { 'Collapsed' } else { 'Visible' }
             foreach ($w in 'Fps', 'Balanced', 'Picture') {
                 $b = $nu["NuSettingsLook$w"]
                 $b.IsChecked = ([string]$f.Wish -eq $w.ToLowerInvariant())
                 $b.IsEnabled = [bool]($f.CanWish -and -not $f.ReadOnly)
             }
-            # The two switches.
-            # (While "60 fps" keeps the rays off the switch shows off, whatever the file says, and the line under it says why.)
-            $nu.NuSettingsRaysLine.Text = if ($sixtyRays) { $sixtyRays } else { Get-NuText 'set.row.rays.line' }
+            # The two switches (only state/warnings show inline; explanations live in the shared help card).
+            $nu.NuSettingsRaysLine.Text = $sixtyRays
+            $nu.NuSettingsRaysLine.Visibility = if ($sixtyRays) { 'Visible' } else { 'Collapsed' }
             $many = if ($f.FgOn) { Get-NuSettingsMany $f.Fg } else { '' }
-            $nu.NuSettingsFgLine.Text = if ($many) { $many } else { Get-NuText 'set.row.fg.line' }
+            $nu.NuSettingsFgLine.Text = $many
+            $nu.NuSettingsFgLine.Visibility = if ($many) { 'Visible' } else { 'Collapsed' }
             foreach ($pair in @(@('Rays', $f.Rays, ($f.RaysOn -and -not $sixtyOff)), @('Fg', $f.Fg, $f.FgOn))) {
                 $sw = $nu["NuSettings$($pair[0])Switch"]
                 $sw.IsChecked = [bool]$pair[2]
@@ -1408,11 +1588,21 @@ function Update-NuSettings {
             $nu.NuSettingsXessBtn.Visibility = if ($offer -or $st.Xess) { 'Visible' } else { 'Collapsed' }
             $nu.NuSettingsXessBtn.Content = if ($st.Xess) { Get-NuText 'set.xess.busy' } elseif ($offer) { [string]$x.Button } else { '' }
             $nu.NuSettingsXessBtn.IsEnabled = [bool]($offer -and -not $st.Xess -and -not $f.ReadOnly)
-            # Before you play.
-            $nu.NuSettingsBeforeLine.Text = Get-NuText $(if ($f.Before -eq 'kept') { 'set.before.kept' } elseif ($f.Before -eq 'asks') { 'set.before.asks' } else { 'set.row.before.line' })
+            # Before you play (state only inline).
+            $beforeLine = if ($f.Before -eq 'kept') { Get-NuText 'set.before.kept' } elseif ($f.Before -eq 'asks') { Get-NuText 'set.before.asks' } else { '' }
+            $nu.NuSettingsBeforeLine.Text = $beforeLine
+            $nu.NuSettingsBeforeLine.Visibility = if ($beforeLine) { 'Visible' } else { 'Collapsed' }
             $nu.NuSettingsBeforeBtn.Content = Get-NuText $(if ($f.Before -eq 'kept') { 'set.before.again' } else { 'set.open' })
-            # The screen (a row only where today's model has it) and the language.
-            $nu.NuSettingsScreenRow.Visibility = if ($f.Screen -or -not $f.Ready) { 'Visible' } else { 'Collapsed' }
+            # Screen (picture size, window mode, monitor) and language.
+            $nu.NuSettingsScreenRow.Visibility = if ($f.Res -or $f.DisplayMode -or $f.Screen -or -not $f.Ready) { 'Visible' } else { 'Collapsed' }
+            $resVis = if ($f.Res) { 'Visible' } else { 'Collapsed' }
+            $modeVis = if ($f.DisplayMode) { 'Visible' } else { 'Collapsed' }
+            $scrVis = if ($f.Screen -or -not $f.Ready) { 'Visible' } else { 'Collapsed' }
+            $nu.NuSettingsResWrap.Visibility = $resVis; $nu.NuSettingsResBox.Visibility = $resVis
+            $nu.NuSettingsModeWrap.Visibility = $modeVis; $nu.NuSettingsModeBox.Visibility = $modeVis
+            $nu.NuSettingsScreenWrap.Visibility = $scrVis; $nu.NuSettingsScreenBox.Visibility = $scrVis
+            Set-NuSettingsBox $nu.NuSettingsResBox $f.Res 'ResStamp'
+            Set-NuSettingsBox $nu.NuSettingsModeBox $f.DisplayMode 'ModeStamp'
             Set-NuSettingsBox $nu.NuSettingsScreenBox $f.Screen 'ScreenStamp'
             Set-NuSettingsBox $nu.NuSettingsLangBox $f.Lang 'LangStamp'
             # Keys and controller, the game folder.
@@ -1422,32 +1612,37 @@ function Update-NuSettings {
             # Where the shaders and the prepared world are kept.
             $nu.NuSettingsFilesLine.Text = if (-not $places -or -not $places.Shaders.Line) { Get-NuText 'set.wait' } elseif ($places.World.Line -ceq $places.Shaders.Line) { Get-NuText 'set.files.same' @($places.Shaders.Line) } elseif ($places.World.Line) { Get-NuText 'set.files.both' @($places.Shaders.Line, $places.World.Line) } else { Get-NuText 'set.files.one' @($places.Shaders.Line) }
             $nu.NuSettingsFilesBtn.IsEnabled = [bool]($places -and -not $f.ReadOnly -and ($places.Shaders.CanChange -or $places.World.CanChange))
-            $nu.NuSettingsAbout.Visibility = if ($st.View -eq 'all' -and -not $script:NuSmall) { 'Visible' } else { 'Collapsed' }
+            $nu.NuSettingsAbout.Visibility = 'Collapsed'
         } finally { $st.Busy = $false }
     }
-    if ($st.View -eq 'all') {
-        $indexStamp = "$($script:NuLang)|$([bool]$script:ShowClassic)|$($script:Engine)|$modelStamp"
-        # (The index is made anew when the rows themselves are others: another language, another model. A changed choice
-        # only puts today's row of each into its place.)
-        $shape = "$($script:NuLang)|$([bool]$script:ShowClassic)|$($script:Engine)|$(if ($model) { "$($model.LocaleTag)|$(@($model.AllItems).Count)" })"
+    $needList = ($st.View -eq 'all') -or ($offered -and [bool]"$($st.Query)".Trim())
+    if ($needList -or $offered) {
+        $indexStamp = "$($script:NuLang)|$offered|$([bool]$script:ShowClassic)|$($script:Engine)|$modelStamp"
+        $shape = "$($script:NuLang)|$offered|$([bool]$script:ShowClassic)|$($script:Engine)|$(if ($model) { "$($model.LocaleTag)|$(@($model.AllItems).Count)" })"
         if ($shape -ceq [string]$st.IndexShape -and $null -ne $st.Index -and $indexStamp -ne $st.IndexStamp) {
             $st.IndexStamp = $indexStamp
             foreach ($r in @($st.Index)) {
-                if ($r.Kind -ne 'row' -or -not $model.ItemsById.ContainsKey([string]$r.Id)) { continue }
+                if ($r.Kind -ne 'row' -or -not $model -or -not $model.ItemsById.ContainsKey([string]$r.Id)) { continue }
                 $r.Item = $model.ItemsById[[string]$r.Id]
                 $r.Changed = ([string]$r.Item.CurrentId -ine [string]$r.Item.DefaultId)
             }
-            Show-NuSettingsList
+            if ($needList) { Show-NuSettingsList }
         } elseif ($shape -cne [string]$st.IndexShape -or $null -eq $st.Index) {
             $st.IndexShape = $shape
             $st.IndexStamp = $indexStamp
             if ($null -eq $st.Table) { $st.Table = @{}; try { if (Test-NuSettingsFn 'Read-NativeTable') { $st.Table = Read-NativeTable $repo } } catch { $st.Table = @{} } }
             $st.Index = New-NuSettingsIndex $model $st.Table
             $st.Groups = Get-NuSettingsGroups $st.Index $model
-            # (A group that is no longer there: all of them.)
             if ($st.Group -and -not @($st.Groups | Where-Object { $_.Id -eq $st.Group }).Count) { $st.Group = '' }
-            Show-NuSettingsList
-        } elseif (-not $st.ListStamp) { Show-NuSettingsList }
+            if ($needList) { Show-NuSettingsList }
+        } elseif ($needList -and -not $st.ListStamp) { Show-NuSettingsList }
+    }
+    if ($nu.NuSettingsCustomCard) {
+        $custom = if ($offered -and $curMode -ne 'advanced' -and $null -ne $st.Index) { Get-NuSettingsCustomCount $st.Index } else { 0 }
+        $nu.NuSettingsCustomCard.Visibility = if ($custom -gt 0) { 'Visible' } else { 'Collapsed' }
+        if ($custom -gt 0) {
+            $nu.NuSettingsCustomText.Text = if ($custom -eq 1) { Get-NuText 'set.custom.one' } else { Get-NuText 'set.custom.many' @($custom) }
+        }
     }
     # (Taken anew: today's own look at the file, above, may have made the rows anew.)
     $st.Look = Get-NuSettingsLook
@@ -1463,7 +1658,9 @@ function Get-NuSettingsShots {
         @{ Name = 'advanced'; Set = { Set-NuSettingsDrawn; Show-NuSettingsView 'all' '' 'top' } },
         @{ Name = 'advanced-open'; Set = { Set-NuSettingsDrawn; Show-NuSettingsView 'all' '' 'top'; foreach ($r in @($script:NuSettingsState.Rows | Select-Object -First 1)) { Set-NuSettingsOpen $r $true } } },
         @{ Name = 'advanced-search'; Set = { $script:NuSettingsState.Open = @{}; Set-NuSettingsDrawn; Show-NuSettingsView 'all' 'scale' '' } },
-        @{ Name = 'advanced-frames'; Set = { $script:NuSettingsState.Open = @{}; Set-NuSettingsDrawn; Show-NuSettingsView 'all' 'frame gen' '' } }
+        @{ Name = 'advanced-frames'; Set = { $script:NuSettingsState.Open = @{}; Set-NuSettingsDrawn; Show-NuSettingsView 'all' 'frame gen' '' } },
+        @{ Name = 'adv-simple'; Set = { $script:NuState.ForceAdvanced = $true; $script:NuMode = 'simple'; $script:NuState.ModeStamp = ''; Sync-NuModeUi; Set-NuSettingsDrawn; Show-NuSettingsView 'rows' } },
+        @{ Name = 'adv-groups'; Set = { $script:NuState.ForceAdvanced = $true; $script:NuMode = 'advanced'; $script:NuState.ModeStamp = ''; Sync-NuModeUi; Set-NuSettingsDrawn; Show-NuSettingsView 'all' '' '' } }
     )
 }
 
@@ -1471,7 +1668,7 @@ function Get-NuSettingsShots {
 # would write is a stand-in defined here. It leaves the page as it found it.
 function Test-NuSettings([scriptblock]$check) {
     $st = $script:NuSettingsState
-    $names = 'Root', 'Title', 'Search', 'Back', 'LookFps', 'LookBalanced', 'LookPicture', 'RaysSwitch', 'FgSwitch', 'XessBtn', 'BeforeBtn', 'ScreenBox', 'LangBox', 'SavesBtn', 'KeysBtn', 'FolderBtn', 'FilesBtn', 'AllBtn', 'List', 'Groups', 'Count', 'More', 'ChipAll', 'ChipMine', 'ResetShown', 'OldHost', 'Scroll'
+    $names = 'Root', 'Title', 'Search', 'Back', 'LookFps', 'LookBalanced', 'LookPicture', 'RaysSwitch', 'FgSwitch', 'XessBtn', 'BeforeBtn', 'ResWrap', 'ResBox', 'ModeWrap', 'ModeBox', 'ScreenWrap', 'ScreenBox', 'LangBox', 'SavesOpenBtn', 'SavesBtn', 'KeysBtn', 'FolderBtn', 'FilesBtn', 'AllBtn', 'List', 'Groups', 'Count', 'More', 'ChipAll', 'ChipMine', 'ResetShown', 'OldHost', 'Scroll'
     $lack = @($names | Where-Object { -not $nu["NuSettings$_"] })
     & $check (-not $lack.Count) "page Settings: built, with every control it wires ($($lack -join ', '))"
     $rows = @('Look', 'Rays', 'Fg', 'Before', 'Screen', 'Lang', 'Saves', 'Keys', 'Folder', 'Files', 'All' | Where-Object { $nu["NuSettings${_}Row"] }).Count
@@ -1494,15 +1691,23 @@ function Test-NuSettings([scriptblock]$check) {
         (& $item 'draw_scale' 'Draw scale' 'choice' 'default' 'default' @((& $choice 'default' 'Default')) 'XIAOHU_DRAW_SCALE' $false),
         (& $item 'film_grain' 'Film grain' 'toggle' 'off' 'off' $onOff 'XIAOHU_FILM_GRAIN'),
         (& $item 'language' 'Interface language' 'choice' 'auto' 'auto' @((& $choice 'auto' 'Same as Windows'), (& $choice 'de' 'Deutsch')) 'XIAOHU_LANGUAGE'),
-        (& $item 'display_monitor' 'Monitor (Native)' 'choice' 'auto' 'auto' @((& $choice 'auto' 'Automatic'), (& $choice '2' 'Display 2')) 'XIAOHU_NATIVE_DISPLAY')
+        (& $item 'display_monitor' 'Monitor (Native)' 'choice' 'auto' 'auto' @((& $choice 'auto' 'Automatic'), (& $choice '2' 'Display 2')) 'XIAOHU_NATIVE_DISPLAY'),
+        (& $item 'resolution' 'Resolution' 'choice' '1080p' '1080p' @((& $choice '1080p' '1920x1080'), (& $choice '1440p' '2560x1440')) 'XIAOHU_RESOLUTION'),
+        (& $item 'display_mode' 'Window mode' 'choice' 'automatic' 'automatic' @((& $choice 'automatic' 'Automatic'), (& $choice 'windowed' 'Window'), (& $choice 'fullscreen' 'Full screen')) 'XIAOHU_DISPLAY_MODE'),
+        (& $item 'mnk_mode' 'Mouse & Keyboard' 'choice' 'auto' 'auto' @((& $choice 'auto' 'Automatic'), (& $choice 'off' 'Off')) 'VICTORY_MNK'),
+        (& $item 'pad_vibration' 'Vibration' 'choice' '100' '100' @((& $choice '0' 'Off'), (& $choice '100' '100%')) 'XIAOHU_PAD_VIBRATION'),
+        (& $item 'ds_light' 'Lightbar' 'choice' 'own' 'own' @((& $choice 'own' 'Own')) 'XIAOHU_DS_LIGHTBAR' $false),
+        (& $item 'rt_local_shadows' 'RT local shadows' 'choice' 'low' 'low' @((& $choice 'low' 'Low'), (& $choice 'high' 'High')) 'XIAOHU_RT_LOCAL_SHADOWS' $false)
     )
     $byId = @{}; foreach ($i in $items) { $byId[$i.Id] = $i }
     $model = [pscustomobject]@{ LocaleTag = 'en'; AllItems = $items; ItemsById = $byId; Pages = @(
             [pscustomobject]@{ Id = 'quick'; Label = 'Quick'; Items = @($items[0], $items[1], $items[2]) },
-            [pscustomobject]@{ Id = 'graphics'; Label = 'Graphics'; Items = @($items[2], $items[3], $items[4], $items[5]) },
-            [pscustomobject]@{ Id = 'display'; Label = 'Display'; Items = @($items[6], $items[7]) }) }
+            [pscustomobject]@{ Id = 'graphics'; Label = 'Graphics'; Items = @($items[2], $items[3], $items[4], $items[5], $items[13]) },
+            [pscustomobject]@{ Id = 'display'; Label = 'Display'; Items = @($items[6], $items[7], $items[8], $items[9]) },
+            [pscustomobject]@{ Id = 'xiaohu'; Label = 'Xiaohu'; Items = @($items[10]) },
+            [pscustomobject]@{ Id = 'controller'; Label = 'Controller'; Items = @($items[11], $items[12]) }) }
     $facts = { param([bool]$Ready) @{ Ready = $Ready; ReadOnly = $false; Model = $(if ($Ready) { $model } else { $null }); Wish = 'balanced'; CanWish = $Ready; Rays = $(if ($Ready) { $byId['ray_tracing'] }); RaysOn = $false; Fg = $(if ($Ready) { $byId['frame_generation'] }); FgOn = $false
-            Screen = $(if ($Ready) { $byId['display_monitor'] }); Lang = $(if ($Ready) { $byId['language'] }); Pad = $false; Drive = 'D'; Folder = 'Games'; Found = $Ready; Before = ''; Xess = $null } }
+            Res = $(if ($Ready) { $byId['resolution'] }); DisplayMode = $(if ($Ready) { $byId['display_mode'] }); Screen = $(if ($Ready) { $byId['display_monitor'] }); Lang = $(if ($Ready) { $byId['language'] }); Pad = $false; Drive = 'D'; Folder = 'Games'; Found = $Ready; Before = ''; Xess = $null } }
     try {
         # Nothing read yet: calm, nothing to press that would write, nothing thrown.
         $st.Facts = & $facts $false
@@ -1523,18 +1728,23 @@ function Test-NuSettings([scriptblock]$check) {
             function Invoke-Ask([string]$Id) { $told.Asks += $Id }
             function Show-NuPage([string]$Page) { $told.Pages += $Page }
             function Start-NuHelpBackup { $told.Pages += 'copy' }
+            function Show-NuHelpView([string]$View) { $told.Pages += "view:$View" }
             $nu.NuSettingsRaysSwitch.IsChecked = $true; & $click $nu.NuSettingsRaysSwitch
             $st.Dirty = $true; Update-NuSettings
             $nu.NuSettingsFgSwitch.IsChecked = $true; & $click $nu.NuSettingsFgSwitch
             $st.Dirty = $true; Update-NuSettings
             $nu.NuSettingsLookFps.IsChecked = $true
             $st.Dirty = $true; Update-NuSettings
+            $nu.NuSettingsResBox.SelectedIndex = 1
+            $nu.NuSettingsModeBox.SelectedIndex = 1
+            $nu.NuSettingsScreenBox.SelectedIndex = 1
             $nu.NuSettingsLangBox.SelectedIndex = 1
             $st.Dirty = $true; Update-NuSettings
+            & $click $nu.NuSettingsSavesOpenBtn
             & $click $nu.NuSettingsSavesBtn
             & $click $nu.NuSettingsBeforeBtn
         }
-        & $check (($told.Changes -join ' ') -ceq 'ray_tracing=on frame_generation=2x language=de' -and ($told.Asks -join ' ') -ceq 'wish:fps' -and ($told.Pages -join ' ') -ceq 'Help copy Before') "page Settings: the switches and lists write through today's row, Look and speed through today's question, Saves and Before you play open their pages ($($told.Changes -join ' ') / $($told.Asks -join ' ') / $($told.Pages -join ' '))"
+        & $check (($told.Changes -join ' ') -ceq 'ray_tracing=on frame_generation=2x resolution=1440p display_mode=windowed display_monitor=2 language=de' -and ($told.Asks -join ' ') -ceq 'wish:fps' -and ($told.Pages -join ' ') -ceq 'Help view:Saves Help copy Before') "page Settings: switches, Screen (size/mode/monitor), language, Saves (Open/Import and Back up) and Before you play call what they say ($($told.Changes -join ' ') / $($told.Asks -join ' ') / $($told.Pages -join ' '))"
         # Where files are kept: the line says both drives, the button asks, a drive chosen goes to today's setter, and the words people use find it.
         $pf = & $facts $true; $pf.Places = New-NuPlacesSample; $st.Facts = $pf; $st.Dirty = $true; Update-NuSettings
         $plTold = @{ Set = @() }
@@ -1597,10 +1807,10 @@ function Test-NuSettings([scriptblock]$check) {
             $fmIt = (@($model.AllItems | Where-Object { $_.Id -eq 'frame_generation' })[0]) | Select-Object -Property *; $fmIt | Add-Member -NotePropertyName Many -NotePropertyValue $say -Force
             $st.Facts = & $facts $true; $st.Facts.Fg = $fmIt; $st.Facts.FgOn = $true; $st.Dirty = $true; Update-NuSettings
             $fmText = New-NuSettingsText '' 'NuMuted'; Set-NuSettingsNote $fmText @{ Kind = 'row'; Id = 'frame_generation'; Item = $fmIt; Verdict = 'S' } $false
-            "$($nu.NuSettingsFgLine.Text -ceq $(if ($say) { $say } else { Get-NuText 'set.row.fg.line' }))/$($fmText.Text -ceq $say)/$($fmText.TextWrapping)/$($fmText.Visibility)"
+            "$($nu.NuSettingsFgLine.Text -ceq $say)/$($nu.NuSettingsFgLine.Visibility)/$($fmText.Text -ceq $say)/$($fmText.TextWrapping)/$($fmText.Visibility)"
         }
-        & $check (($fmSee -join ' ') -ceq 'True/True/Wrap/Visible True/True/NoWrap/Collapsed') "page Settings: beside 3x and more of frame generation stands what it is like, at 2x nothing ($($fmSee -join ' '))"
-        $see = { param($X) $st.Facts = & $facts $true; $st.Facts.RaysOn = $true; $st.Facts.Sixty = $X; $st.Dirty = $true; Update-NuSettings; "$([bool]$nu.NuSettingsRaysSwitch.IsChecked)/$($nu.NuSettingsRaysSwitch.IsEnabled)/$(if ($nu.NuSettingsRaysLine.Text -ceq (Get-NuText 'set.row.rays.line')) { 'plain' } else { $nu.NuSettingsRaysLine.Text })" }
+        & $check (($fmSee -join ' ') -ceq 'True/Visible/True/Wrap/Visible True/Collapsed/True/NoWrap/Collapsed') "page Settings: beside 3x and more of frame generation stands its warning, at 2x the explanation stays in the help card ($($fmSee -join ' '))"
+        $see = { param($X) $st.Facts = & $facts $true; $st.Facts.RaysOn = $true; $st.Facts.Sixty = $X; $st.Dirty = $true; Update-NuSettings; "$([bool]$nu.NuSettingsRaysSwitch.IsChecked)/$($nu.NuSettingsRaysSwitch.IsEnabled)/$(if ($nu.NuSettingsRaysLine.Visibility -eq 'Collapsed') { 'plain' } else { $nu.NuSettingsRaysLine.Text })" }
             try {
                 $sxSaid = @((& $see $null), (& $see (& $plan $false @() $false)), (& $see (& $plan $true @() $true)), (& $see (& $plan $true @('rays') $false)), (& $see (& $plan $true @() $false)))
                 $nu.NuSettingsRaysSwitch.IsChecked = $true; & $click $nu.NuSettingsRaysSwitch
@@ -1612,12 +1822,16 @@ function Test-NuSettings([scriptblock]$check) {
         # Advanced: the index, the search, the rows.
         $index = New-NuSettingsIndex $model @{ film_grain = @{ How = 'classic' } }
         $found = { param([string]$q) @((Find-NuSettingsRows $index $q) | ForEach-Object { $_.Id }) -join ' ' }
-        & $check (@($index | Where-Object { $_.Kind -eq 'row' }).Count -eq 8 -and (& $found 'render scale') -ceq 'upscaler_mode' -and (& $found 'victory_menu_dlss') -ceq 'upscaler_mode' -and (& $found 'sharp') -ceq 'upscaler_mode' -and (& $found 'mode 7') -ceq 'x_modes' -and (& $found 'quick') -like '*ray_tracing*' -and (& $found 'no such thing') -ceq '') "page Settings: every row is in the index once, and is found by its new name, its old name, its old tab and the name of its line ($(& $found 'render scale') / $(& $found 'mode 7'))"
-        $kinds = @('upscaler_mode', 'vsync', 'draw_scale', 'film_grain' | ForEach-Object { $id = $_; $r = @($index | Where-Object { $_.Id -eq $id })[0]; "$($r.Verdict)$($r.Group)" }) -join ' '
-        & $check ($kinds -ceq 'Stop Agraphics Fgraphics Gclassic') "page Settings: each row stands where the judge put it: most used, Advanced, F1, Classic ($kinds)"
+        & $check (@($index | Where-Object { $_.Kind -eq 'row' }).Count -eq $items.Count -and (& $found 'render scale') -ceq 'upscaler_mode' -and (& $found 'victory_menu_dlss') -ceq 'upscaler_mode' -and (& $found 'sharp') -ceq 'upscaler_mode' -and (& $found 'mode 7') -ceq 'x_modes' -and (& $found 'quick') -like '*ray_tracing*' -and (& $found 'no such thing') -ceq '') "page Settings: every row is in the index once, and is found by its new name, its old name, its old tab and the name of its line ($(& $found 'render scale') / $(& $found 'mode 7'))"
+        $kinds = @('upscaler_mode', 'display_mode', 'vsync', 'mnk_mode', 'ds_light', 'draw_scale', 'pad_vibration', 'rt_local_shadows', 'film_grain' | ForEach-Object { $id = $_; $r = @($index | Where-Object { $_.Id -eq $id })[0]; "$($r.Verdict)$($r.Group)" }) -join ' '
+        & $check ($kinds -ceq 'Stop Stop Agraphics Acontroller Acontroller Agraphics Fcontroller Fgraphics Gclassic') "page Settings: verified rows unlock while rows that lose to F1/Native stay marked as F1 ($kinds)"
+        $ctrlFound = @((Find-NuSettingsRows $index '' 'controller') | ForEach-Object { "$($_.Id):$($_.Verdict)" }) -join ' '
+        & $check ($ctrlFound -ceq 'mnk_mode:A ds_light:A pad_vibration:F') "page Settings: Keys and controller opens onto editable controls before F1-only rows ($ctrlFound)"
+        Show-NuSettingsView 'all' 'rt_local_shadows' ''
+        $f1Shown = @($st.Rows | ForEach-Object { "$($_.Rec.Id):$($_.Kind)" }) -join ' '
         Show-NuSettingsView 'all' 'scale' ''
         $shown = @($st.Rows | ForEach-Object { "$($_.Rec.Id):$($_.Kind)" }) -join ' '
-        & $check ($nu.NuSettingsAllBox.Visibility -eq 'Visible' -and $nu.NuSettingsRowsBox.Visibility -eq 'Collapsed' -and $shown -ceq 'upscaler_mode:choice draw_scale:f1' -and $nu.NuSettingsSearch.Text -ceq 'scale') "page Settings: Advanced shows what the search finds, a setting with its control and an F1 row with its place instead ($shown)"
+        & $check ($nu.NuSettingsAllBox.Visibility -eq 'Visible' -and $nu.NuSettingsRowsBox.Visibility -eq 'Collapsed' -and $shown -ceq 'upscaler_mode:choice draw_scale:choice' -and $f1Shown -ceq 'rt_local_shadows:f1' -and $nu.NuSettingsSearch.Text -ceq 'scale') "page Settings: Advanced shows live controls for unlocked rows and F1 place for rows that lose to F1 ($shown / $f1Shown)"
         # "Extra fps": a row of its own, found by what people say; while "60 fps" is on it stands under that, and only there.
         $xfItem = & $item 'extra_fps' 'Extra fps (Native)' 'choice' 'off' 'off' @((& $choice 'off' 'Off'), (& $choice 'faster' 'Faster'), (& $choice 'fastest' 'Fastest')) 'XIAOHU_EXTRA_FPS'
         $xsItem = & $item 'fps60' '60 fps (Native)' 'toggle' 'off' 'off' @((& $choice 'off' 'Off'), (& $choice 'on' 'On')) 'XIAOHU_FPS60'
@@ -1641,14 +1855,16 @@ function Test-NuSettings([scriptblock]$check) {
             $st.Rows[0].Control.SelectedIndex = 0
         }
         & $check (($told.Changes -join ' ') -ceq 'upscaler_mode=balanced') "page Settings: a row of Advanced writes through today's row ($($told.Changes -join ' '))"
-        # A row says one line; the rest of it comes with a press, and goes with the next.
+        # Explanations of rows stay in the shared help card when folded up; the small button still folds full details open and up.
         $fold = $st.Rows[0]; $wasOpen = $st.Open; $st.Open = @{}
-        $fold.Rec = $fold.Rec.Clone(); $fold.Rec.About = 'It does this. And all of that besides.'; $fold.Short.Text = Get-NuSettingsShort $fold.Rec
+        $foldTip = [Windows.Automation.AutomationProperties]::GetHelpText($fold.Row)
+        $fold.Rec = $fold.Rec.Clone(); $fold.Rec.About = 'It does this. And all of that besides.'
         $folds = @("$($fold.Short.Visibility) $([bool]$fold.Full)")
         & $click $fold.More; $folds += "$($fold.Short.Visibility) $($fold.Full.Text -ceq $fold.Rec.About) $($fold.Full.Visibility) $($st.Open.Count)"
         & $click $fold.More; $folds += "$($fold.Short.Visibility) $($fold.Full.Visibility) $($st.Open.Count)"
         $st.Open = $wasOpen; $st.Made = $null   # (the row with the made-up words is not kept)
-        & $check ($fold.Short.Text -ceq 'It does this.' -and ($folds -join ', ') -ceq 'Visible False, Collapsed True Visible 1, Visible Collapsed 0') "page Settings: a row of Advanced says one line, and its small button folds the rest open and up ($($fold.Short.Text) $($folds -join ', '))"
+        $rowTip = [Windows.Automation.AutomationProperties]::GetHelpText($nu.NuSettingsAllRow)
+        & $check ($foldTip -like 'About*' -and $rowTip -ceq (Get-NuText 'set.row.all.line') -and ($folds -join ', ') -ceq 'Collapsed False, Collapsed True Visible 1, Collapsed Collapsed 0') "page Settings: row explanations stay in the shared help card when folded up, and the small button still folds details open and up ($($folds -join ', '))"
         # Typed letter by letter as in the window, where the list is drawn a moment behind the keys: what stands there at the end is what was
         # typed. (The list stood at the first letter, and no test saw it: without a window it is drawn at once.)
         $typed = & {
@@ -1677,6 +1893,29 @@ function Test-NuSettings([scriptblock]$check) {
         Hide-NuAsk
         $f2 = & $facts $true; $st.Facts = $f2; $st.Dirty = $true; Update-NuSettings
         & $check ($offered -and $asked -and $nu.NuSettingsXessBtn.Visibility -eq 'Collapsed') "page Settings: Intel's XeSS has its one button where it is offered, asks before anything is fetched, and is not there otherwise ($offered $asked)"
+        # Step 2 (XIAOHU_LAUNCHER_ADVANCED=1): 8 shared groups (no Classic), inline search in Simple without flipping mode,
+        # and changes made in Advanced stay when returning to Simple with a 1-line count banner.
+        $wasAdv2 = [bool]$script:NuState.ForceAdvanced; $wasMode2 = [string]$script:NuMode
+        try {
+            $script:NuState.ForceAdvanced = $true; $script:NuMode = 'advanced'; $script:NuState.ModeStamp = ''; Sync-NuModeUi
+            $st.Facts = & $facts $true; $st.Index = $null; $st.IndexShape = ''; $st.Dirty = $true; Update-NuSettings
+            $g8Ids = @($st.Groups | ForEach-Object { $_.Id }) -join ' '
+            $noClassic = -not @($st.Index | Where-Object { $_.Verdict -eq 'G' -or $_.Id -eq 'film_grain' }).Count
+            # Return to Simple: upscaler_mode is changed ('quality' vs 'balanced'), so custom banner shows 1 active setting.
+            Set-NuMode 'simple' -NoSave
+            $st.Dirty = $true; Update-NuSettings
+            $customUp = ($nu.NuSettingsCustomCard.Visibility -eq 'Visible') -and ($nu.NuSettingsCustomText.Text -ceq (Get-NuText 'set.custom.one'))
+            # Inline search in Simple finds rows across all 8 groups without flipping mode to Advanced.
+            $nu.NuSettingsSearch.Text = 'vsync'; Set-NuSettingsQuery 'vsync'
+            $inlineOk = ((Get-NuMode) -ceq 'simple') -and ($nu.NuSettingsInlineBar.Visibility -eq 'Visible') -and (@($st.Rows | Where-Object { $_.Rec.Id -eq 'vsync' }).Count -eq 1)
+            [void](Invoke-NuSettingsBack)
+            $clearedOk = ($nu.NuSettingsInlineBar.Visibility -eq 'Collapsed') -and ($nu.NuSettingsSimpleWrap.Visibility -eq 'Visible')
+            & $check ($noClassic -and $g8Ids -like '*picture*' -and $g8Ids -like '*smooth*' -and $g8Ids -like '*controls*' -and $customUp -and $inlineOk -and $clearedOk) "page Settings (Step 2): 8 shared groups exclude Classic, Simple shows custom Advanced count, and inline search finds every row without flipping mode ($g8Ids | custom=$customUp | inline=$inlineOk | cleared=$clearedOk)"
+        } finally {
+            $script:NuState.ForceAdvanced = $wasAdv2; $script:NuMode = $wasMode2; $script:NuState.ModeStamp = ''; Sync-NuModeUi
+            $st.Index = $null; $st.IndexShape = ''; $st.Query = ''; $st.Group = ''; $st.Chip = 'all'
+        }
+
         # Read-only: nothing is written.
         $wasRo = $script:ReadOnlyMode
         $told.Changes = @(); $told.Asks = @()

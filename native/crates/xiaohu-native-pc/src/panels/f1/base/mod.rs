@@ -106,7 +106,11 @@ pub(crate) mod gpu {
         }
 
         pub(crate) fn rr_preset_of(value: Option<&str>) -> Result<u32, &str> {
-            value.map(str::trim).filter(|v| !v.is_empty()).map_or(Ok(0), parse_preset)
+            match value.map(str::trim).filter(|v| !v.is_empty()) {
+                None => Ok(0),
+                Some(v) if v.eq_ignore_ascii_case("lighter") => Ok(crate::render::rr::LIGHTER),
+                Some(v) => parse_preset(v),
+            }
         }
 
         pub(crate) mod framewarp {

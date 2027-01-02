@@ -511,34 +511,75 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         frameIdx5504 = cb5504_384.x;
 
         float depthWater = depth;
+#ifndef XIAOHU_MATERIAL_MASKS_LEAN
         if (cb5504_384.z != 0u)
         {
             depthWater = abs(altDepthTex.Load(int3(pix, 0)).x);
         }
+#endif
 
         // Load remaining GBuffer channels.
         float4 gbNorm = gbNormTex.Load(int3(pix, 0));
-        float4 gbSpec = gbSpecTex.Load(int3(pix, 0));
         uint   gbMetaY = gbMetaTex.Load(int3(pix, 0)).y;
-        float4 gbAux  = gbAuxTex.Load(int3(pix, 0));
-        float4 gbExt  = gbExtTex.Load(int3(pix, 0));
-
         gbufBit3 = ((gbMetaY >> 3u) & 1u) != 0u;
         gbufType = gbMetaY & 7u;
         isType2  = (gbufType == 2u);
+
+        float  rough0  = 1.0f - gbNorm.x;
+        float3 N       = decode_oct24(gbNorm.yzw);
+#ifdef XIAOHU_MATERIAL_MASKS_LEAN
+        float4 gbSpec  = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float3 baseAlb = float3(0.0f, 0.0f, 0.0f);
+        [branch]
+        if (matFlags != 0u)
+        {
+            gbSpec = gbSpecTex.Load(int3(pix, 0));
+            // The game's own: x^2 (2 - x^2) (`v_fma_f32 v24, -v39, v39, 2.0`). Found by fromthemoonx (NOTICE#04 #4684; GPL-3.0-or-later).
+            float3 specSq = gbSpec.xyz * gbSpec.xyz;
+            baseAlb = specSq * (2.0f - specSq);
+        }
+        float4 gbAux = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        uint aux16 = 0u;
+        [branch]
+        if ((matFlags & 0x240du) != 0u)
+        {
+            gbAux = gbAuxTex.Load(int3(pix, 0));
+            aux16 = ((uint)(255.0f * gbAux.z)) | (((uint)(255.0f * gbAux.w)) << 8u);
+            auxInvY = 1.0f - gbAux.y;
+        }
+        float4 gbExt = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        [branch]
+        if ((matFlags & 0x248du) != 0u)
+        {
+            gbExt = gbExtTex.Load(int3(pix, 0));
+        }
+        [branch]
+        if ((wetRaw > 0.0f) || ((matFlags & 9216u) != 0u))
+        {
+            Nwet = decode_oct24(gb1.xyz);
+        }
+#else
+        float4 gbSpec = gbSpecTex.Load(int3(pix, 0));
+        float4 gbAux  = gbAuxTex.Load(int3(pix, 0));
+        float4 gbExt  = gbExtTex.Load(int3(pix, 0));
         uint aux16 = ((uint)(255.0f * gbAux.z)) | (((uint)(255.0f * gbAux.w)) << 8u);
 
         // The game's own: x^2 (2 - x^2) (`v_fma_f32 v24, -v39, v39, 2.0`). Found by fromthemoonx (NOTICE#04 #4684; GPL-3.0-or-later).
         float3 specSq  = gbSpec.xyz * gbSpec.xyz;
         float3 baseAlb = specSq * (2.0f - specSq);
-        float  rough0  = 1.0f - gbNorm.x;
-        float3 N       = decode_oct24(gbNorm.yzw);
         Nwet           = decode_oct24(gb1.xyz);
         auxInvY        = 1.0f - gbAux.y;
+#endif
 
         // Underwater depth computation (only when waterMaskBit is set).
         if (waterMaskBit)
         {
+#ifdef XIAOHU_MATERIAL_MASKS_LEAN
+            if (cb5504_384.z != 0u)
+            {
+                depthWater = abs(altDepthTex.Load(int3(pix, 0)).x);
+            }
+#endif
             float camNegZ = asfloat(cbCam_d(12).z); // +192 .z
 
             float waterPlaneZ = asfloat(cbTile_d(147).x);
@@ -1033,6 +1074,24 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     }
 
     // Write outSpecNormRough (tab1+96) and outDiffNormRough (tab1+160).
+#ifdef XIAOHU_MATERIAL_MASKS_LEAN
+    float3 specEnc = encode_oct24(specN);
+    RWTexture2D<float4> outSpecNR = uavTab1_96;
+    outSpecNR[pix] = float4(specEnc, specRough0);
+
+    float3 diffN = ((flags2 & 128u) == 0u)
+        ? Ndiff
+        : ((gbufType == 5u) ? normalize(mad(0.99000001f, Nbase, Nfuzz)) : Nfuzz);
+    float diffW = (float)(((uint)(127.0f * rMainOrCar)) | (flags2 & 128u)) * 0.00392156886f;
+    float3 diffEnc = specEnc;
+    [branch]
+    if (!all(diffN == specN))
+    {
+        diffEnc = encode_oct24(diffN);
+    }
+    RWTexture2D<float4> outDiffNR = uavTab1_160;
+    outDiffNR[pix] = float4(diffEnc, diffW);
+#else
     RWTexture2D<float4> outSpecNR = uavTab1_96;
     outSpecNR[pix] = float4(encode_oct24(specN), specRough0);
 
@@ -1042,6 +1101,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     float diffW = (float)(((uint)(127.0f * rMainOrCar)) | (flags2 & 128u)) * 0.00392156886f;
     RWTexture2D<float4> outDiffNR = uavTab1_160;
     outDiffNR[pix] = float4(encode_oct24(diffN), diffW);
+#endif
 
     // Pack and write outGiFlags (tab1+192).
     uint giFlags = (lobe0 << 4u) | (hasSecLobe ? 8u : 0u);
@@ -1060,6 +1120,15 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         if ((specRoughAdj < 0.0500000007f) & ((lobe0 - 1u) > 1u))
         {
             float3 alb = baseColor;
+#ifdef XIAOHU_MATERIAL_MASKS_LEAN
+            [branch]
+            if (flags2 == 0u)
+            {
+                float3 specS = gbSpecTex.Load(int3(pix, 0)).xyz;
+                float3 specSq = specS * specS;
+                alb = specSq * (2.0f - specSq);
+            }
+#endif
             if ((flags2 & 12u) == 12u)
             {
                 float3 c = saturate(25.0f * sssEff * alb);

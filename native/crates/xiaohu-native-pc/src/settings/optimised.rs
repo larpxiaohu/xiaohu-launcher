@@ -17,8 +17,8 @@
 //! wins, and no field is ever raised above the console preset's own value.
 //!
 //! `XIAOHU_NATIVE_OPTIMISED=2` is a second set, for the city: trees, their far pictures and the fog stay as the console has them (lowered they gave
-//! about nothing there by day, and in the woods the trees were seen to turn flat), and what is small or far goes sooner instead: `draw_distance` 70 %,
-//! `small_cull_threshold` 2 (Series S has 1). `bvh_quality` is as in the first set.
+//! about nothing there by day, and in the woods the trees were seen to turn flat), and what is small goes sooner instead: `small_cull_threshold` 2 (Series S
+//! has 1). Everything keeps its detail as far as on the console (until 4.3.2: 70 %, see `DRAW_SCALE_2`). `bvh_quality` is as in the first set.
 //!
 //! `XIAOHU_NATIVE_OPTIMISED=3` is both together: all that the first set lowers, and small and far things go as soon as in the second. Nothing in it is
 //! new; it is for "60 fps", which had the first set alone and so drew more small things, and further, than a start without it has by itself.
@@ -40,8 +40,10 @@ pub(super) const DRAW_SCALE: f64 = 0.75;
 /// How far cars keep their detail in every set.
 const CAR_DETAIL: f64 = 0.75;
 
-/// The same of the second set. The size under which things are left out goes only with the set's own draw distance, not with one the player chose.
-pub(super) const DRAW_SCALE_2: f64 = 0.7;
+/// The same of the second set, which is on where nobody chose: the console's whole distance. (Until 4.3.2 it was 70 %, and with "Extra fps" 55 %. The title has one
+/// number for things, trees and the fronts of houses alike, so trees and buildings stepped to their simpler models much too near: a tester saw it, 2 January 2027.)
+/// The size under which things are left out goes only with the set's own draw distance, not with one the player chose.
+pub(super) const DRAW_SCALE_2: f64 = 1.0;
 const SMALL_THINGS_2: f64 = 2.0;
 
 /// One step further than the set that is on.
@@ -143,13 +145,115 @@ fn which(word: Option<&str>) -> Set {
     }
 }
 
-/// The size under which things are left out in the second set; none: another field, the player wants the engine's own, or the engine leaves out as much.
-pub(super) fn small_things(key: &str, alone: bool, own: f64) -> Option<f64> {
-    if farther() { small_things_farther(key, alone, own) } else { small_things_in(small_sooner(), key, alone, own) }
+/// One switch for pixel-bounded trimming of tiny/far things while keeping near and middle trees, palms, and
+/// building fronts at 100 % console distance (`object_detail_distance = 1.0`). Off by itself; `1`, `2`, or `3`
+/// select the three measurement steps, and each part can also be dialled live via its own environment variable.
+pub(crate) const TINY_SOONER: &str = "XIAOHU_NATIVE_TINY_SOONER";
+const TINY_SMALL_CULL: &str = "XIAOHU_NATIVE_TINY_SMALL_CULL";
+const TINY_GRASS: &str = "XIAOHU_NATIVE_TINY_GRASS";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TinyPlan {
+    pub step: u8,
+    pub small_cull: f64,
+    pub grass_lod: f64,
+    pub pixel_area: f32,
+    pub max_px: f32,
+    pub meshlet_px: f32,
 }
 
+fn parse_tiny_f64(raw: Option<&str>, fallback: f64, lo: f64, hi: f64) -> f64 {
+    raw.and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(fallback, |v| v.clamp(lo, hi))
+}
+
+/// Parses `XIAOHU_NATIVE_TINY_SOONER` (`1`/`2`/`3`, off by default) with optional live overrides for
+/// `small_cull_threshold` (`1.0..=4.0`) and `grass_lod` (`0.25..=1.0`).
+pub(crate) fn parse_tiny(raw: Option<&str>, cull_env: Option<&str>, grass_env: Option<&str>) -> Option<TinyPlan> {
+    let word = raw?.trim().to_ascii_lowercase();
+    let base = match word.as_str() {
+        "" | "0" | "off" | "false" | "no" => return None,
+        "1" | "on" | "true" | "yes" | "step1" | "mild" => TinyPlan {
+            step: 1,
+            small_cull: 2.5,
+            grass_lod: 0.85,
+            pixel_area: 1.0,
+            max_px: 32.0,
+            meshlet_px: 0.8,
+        },
+        "2" | "step2" | "mid" => TinyPlan {
+            step: 2,
+            small_cull: 3.0,
+            grass_lod: 0.75,
+            pixel_area: 1.5,
+            max_px: 48.0,
+            meshlet_px: 1.0,
+        },
+        "3" | "step3" | "firm" => TinyPlan {
+            step: 3,
+            small_cull: 3.5,
+            grass_lod: 0.65,
+            pixel_area: 2.0,
+            max_px: 64.0,
+            meshlet_px: 1.5,
+        },
+        _ => return None,
+    };
+    Some(TinyPlan {
+        small_cull: parse_tiny_f64(cull_env, base.small_cull, 1.0, 4.0),
+        grass_lod: parse_tiny_f64(grass_env, base.grass_lod, 0.25, 1.0),
+        ..base
+    })
+}
+
+/// Active pixel-bounded tiny-things plan for this run (`None` when off or when `XIAOHU_NATIVE_FARTHER=1`).
+pub(crate) fn tiny_plan() -> Option<TinyPlan> {
+    static PLAN: OnceLock<Option<TinyPlan>> = OnceLock::new();
+    *PLAN.get_or_init(|| {
+        if farther() {
+            return None;
+        }
+        let plan = parse_tiny(
+            std::env::var(TINY_SOONER).ok().as_deref(),
+            std::env::var(TINY_SMALL_CULL).ok().as_deref(),
+            std::env::var(TINY_GRASS).ok().as_deref(),
+        );
+        if let Some(p) = plan {
+            tracing::info!(
+                "settings: tiny things sooner step {} ({TINY_SOONER}={}): small_cull={:.2}, grass_lod={:.2}, models_by_pixels area={:.2} px max_obj={:.0} display px, small_meshlets={:.1} drawn px; object_detail_distance stays at console 1.0",
+                p.step, p.step, p.small_cull, p.grass_lod, p.pixel_area, p.max_px, p.meshlet_px
+            );
+        }
+        plan
+    })
+}
+
+/// The size under which things are left out in the second set; none: another field, the player wants the engine's own, or the engine leaves out as much.
+pub(super) fn small_things(key: &str, alone: bool, own: f64) -> Option<f64> {
+    if farther() { small_things_farther(key, alone, own) } else { small_things_with(small_sooner(), key, alone, own, tiny_plan()) }
+}
+
+fn small_things_with(second: bool, key: &str, alone: bool, own: f64, tiny: Option<TinyPlan>) -> Option<f64> {
+    if !second || alone {
+        return None;
+    }
+    match key {
+        "small_cull_threshold" => {
+            let target = tiny.map_or(SMALL_THINGS_2, |p| p.small_cull);
+            (own < target).then_some(target)
+        }
+        "grass_lod" => {
+            let target = tiny?.grass_lod;
+            (own > target).then_some(target)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 fn small_things_in(second: bool, key: &str, alone: bool, own: f64) -> Option<f64> {
-    (second && key == "small_cull_threshold" && !alone && own < SMALL_THINGS_2).then_some(SMALL_THINGS_2)
+    small_things_with(second, key, alone, own, None)
 }
 
 /// Whether the optimised profile, or [`farther`], is enabled in this process (OFF unless explicitly set).
@@ -172,11 +276,16 @@ pub(super) fn enabled() -> bool {
 }
 
 pub(super) fn draw_scale_with(on: bool) -> Option<f64> {
-    on.then(|| match () {
-        () if farther() => BY,
-        () if small_sooner() => DRAW_SCALE_2,
+    on.then(|| scale_of(farther(), second()))
+}
+
+/// (Both sets together, which "60 fps" has, keep the first one's three quarters.)
+fn scale_of(farther: bool, second: bool) -> f64 {
+    match () {
+        () if farther => BY,
+        () if second => DRAW_SCALE_2,
         () => DRAW_SCALE,
-    })
+    }
 }
 
 /// How far cars keep their detail where the player chose nothing: a quarter further with [`farther`], three quarters with a set, else as the engine has it.
@@ -243,7 +352,7 @@ mod tests {
     #[test]
     fn a_step_further_is_less_than_either_set_and_never_more() {
         assert_eq!([DRAW_SCALE, DRAW_SCALE_2].map(|own| deeper(own, true, DRAW_SCALE_FURTHER)), [0.55; 2]);
-        assert_eq!([DRAW_SCALE, DRAW_SCALE_2].map(|own| deeper(own, false, DRAW_SCALE_FURTHER)), [0.75, 0.7]);
+        assert_eq!([DRAW_SCALE, DRAW_SCALE_2].map(|own| deeper(own, false, DRAW_SCALE_FURTHER)), [0.75, 1.0]);
         assert_eq!(deeper(0.3, true, DRAW_SCALE_FURTHER), 0.3);
         if std::env::var_os(FURTHER).is_none() {
             assert!(!further(), "off by itself");
@@ -315,6 +424,35 @@ mod tests {
         }
         assert_eq!(small_things_in(sooner, "small_cull_threshold", false, 1.0), Some(2.0));
         assert_eq!(small_things_in(sooner, "small_cull_threshold", true, 1.0), None, "`own`");
-        assert_eq!((DRAW_SCALE_2, DRAW_SCALE), (0.7, 0.75));
+        assert_eq!([scale_of(false, true), scale_of(false, false), scale_of(true, false)], [1.0, 0.75, BY], "by itself the console's whole distance; both sets and the first: three quarters");
+    }
+
+    #[test]
+    fn tiny_sooner_steps_and_overrides_leave_object_detail_untouched() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("bogus")] {
+            assert_eq!(parse_tiny(off, None, None), None, "{off:?}");
+        }
+        let s1 = parse_tiny(Some("1"), None, None).unwrap();
+        let s2 = parse_tiny(Some("2"), None, None).unwrap();
+        let s3 = parse_tiny(Some("3"), None, None).unwrap();
+        assert_eq!((s1.step, s2.step, s3.step), (1, 2, 3));
+        assert!(s1.small_cull < s2.small_cull && s2.small_cull < s3.small_cull);
+        assert!(s1.grass_lod > s2.grass_lod && s2.grass_lod > s3.grass_lod);
+        assert!(s1.max_px < s2.max_px && s2.max_px < s3.max_px);
+        assert!(s1.meshlet_px < s2.meshlet_px && s2.meshlet_px < s3.meshlet_px);
+
+        // Live env overrides clamp cleanly.
+        let custom = parse_tiny(Some("2"), Some("3.25"), Some("0.8")).unwrap();
+        assert_eq!((custom.small_cull, custom.grass_lod), (3.25, 0.8));
+        let clamped = parse_tiny(Some("2"), Some("9.0"), Some("0.05")).unwrap();
+        assert_eq!((clamped.small_cull, clamped.grass_lod), (4.0, 0.25));
+
+        // Only small_cull_threshold and grass_lod move; object_detail_distance stays untouched.
+        assert_eq!(small_things_with(true, "small_cull_threshold", false, 1.0, Some(s2)), Some(3.0));
+        assert_eq!(small_things_with(true, "grass_lod", false, 1.0, Some(s2)), Some(0.75));
+        assert_eq!(small_things_with(true, "grass_lod", false, 0.5, Some(s2)), None, "never raises grass_lod");
+        assert_eq!(small_things_with(true, "grass_lod", true, 1.0, Some(s2)), None, "`own` wins");
+        assert_eq!(small_things_with(true, "object_detail_distance", false, 1.0, Some(s2)), None);
+        assert_eq!(small_things_with(false, "grass_lod", false, 1.0, Some(s2)), None, "needs set 2 or 3");
     }
 }

@@ -183,7 +183,7 @@ What is off for every card alike is not here.
 - *Our own programs for the ground's plants, things on bones and leaves* (`render/nvidia.rs`, forms 5 and 6; -0.18 ms in the city, -1.2 in a meadow, leaves
   -0.21 on an RTX 4070 in the other engine). They read views out of the heap by a number, in HLSL by hand, and the cure for that (`views_of_the_first_lane`)
   is the converter's. Built with the care of `build_radeon.rs` they could come; as they are, not.
-- *The second queue by itself* (`engine/threads_async.rs`, `is_for`): "the class it was measured on, and no other". `XIAOHU_NATIVE_SECOND_QUEUE=1` works on any
+- *The second queue by itself* (`engine/threads_async.rs`, `is_for`): RTX 30, 40 and 50 from 10 GB on, with rays. `XIAOHU_NATIVE_SECOND_QUEUE=1` works on any
   card. On every Radeon in the logs the compute queue did 0.00 ms and compute was the largest cost; all four lost cards stood inside runs of compute.
 - *The set for full cards by itself* (`render/limit.rs`, `by_itself`): "nobody has tried it on other makers' cards". `XIAOHU_NATIVE_CARD_SET=1` works on any. Some of
   its parts give memory back, which `KEEPS_HEAPS` above is there to keep.

@@ -62,7 +62,7 @@ mod lists_of_returns;
 mod lock_loop;
 mod many_doors;
 pub mod map_cursor;
-mod mends;
+pub(crate) mod mends;
 pub(crate) mod meshlet_cull_lazy;
 pub(crate) mod mirror_rest;
 pub(crate) mod model_detail;
@@ -103,6 +103,7 @@ mod sound_effects;
 mod stale_job;
 mod street_lamps;
 mod sun_bias;
+pub(crate) mod sun_every_other;
 pub(crate) mod sun_form;
 mod tables;
 mod textures;
@@ -134,7 +135,7 @@ mod world_fade;
 
 pub(crate) use mends::{over_60, scripts_asked};
 pub use small::leave_out_levels;
-pub(crate) use small::set_auto_coarser;
+pub(crate) use small::{TEXTURE_NEAR_SWITCH, TEXTURE_NEAREST_SWITCH, parse_texture_zone, set_auto_coarser, set_near_choice, set_nearest_choice};
 
 /// Whether something is looked at closely ([`fast_sim::close`]), for who is no part of the engine's. Where the title's program lies is not known: yes.
 pub(crate) fn is_looked_at_closely() -> bool {
@@ -285,6 +286,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         meshlet_cull_lazy::install(base);
         face_reach::install(base);
         sun_form::install(base);
+        sun_every_other::install(base);
         shadow_sharpness::install(base);
         crisp_shadows::install(base);
         sun_bias::install(base);

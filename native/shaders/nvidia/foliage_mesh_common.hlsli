@@ -18,6 +18,10 @@
 #include "host_forms.hlsli"
 #include "list_words.hlsli"
 
+#if defined(XIAOHU_LEAF_FAR_WIND) && !defined(XIAOHU_GROUP_VOTE) && !defined(XIAOHU_FAR_LEAVES) && !defined(XIAOHU_SHORT_CHAIN) && !defined(XIAOHU_SHORT_PAIR)
+#define XIAOHU_LEAF_FAR_WIND_ACTIVE 1
+#endif
+
 // Both of the other builds at once (`short-pair/`).
 #ifdef XIAOHU_SHORT_PAIR
 #define XIAOHU_SHORT_CHAIN
@@ -860,33 +864,127 @@ float3 eval_foliage_displacement(
     float2 lDir,
     float  leafAmpF,
     float  fadeStart,
-    float  fadeInvRange)
+    float  fadeInvRange
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+    , bool farWindOn
+    , uint instIdx
+    , out float3 outTrunkDisp
+#endif
+)
 {
+    float fade     = eval_distance_fade(ctx, instRelTrans, fadeStart, fadeInvRange);
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+    outTrunkDisp     = float3(0.0f, 0.0f, 0.0f);
+    bool trunkOnly   = farWindOn && (fade == 0.0f);
+    bool uniformInst = farWindOn && WaveActiveAllEqual(instIdx) && WaveActiveAllEqual(usePrev ? 1u : 0u);
+    float windMask   = 0.0f;
+    if (!trunkOnly)
+    {
+        if (uniformInst)
+        {
+            if (WaveIsFirstLane())
+            {
+                windMask = sample_wind_mask_tile(ctx, instRelTrans.xy);
+            }
+            windMask = WaveReadLaneFirst(windMask);
+        }
+        else
+        {
+            windMask = sample_wind_mask_tile(ctx, instRelTrans.xy);
+        }
+    }
+    float invMask  = 1.0f - windMask;
+#else
     float windMask = sample_wind_mask_tile(ctx, instRelTrans.xy);
     float invMask  = 1.0f - windMask;
-    float fade     = eval_distance_fade(ctx, instRelTrans, fadeStart, fadeInvRange);
+#endif
 
     float rootH08 = mad(ctx.rootRigHeight, 0.8f, 0.0f);
     float3 samplePos1 = mad(rootH08, instRowZ, instRelTrans) - ctx.windOrigin;
     float3 samplePos2 = mad(ctx.rootRigHeight, instRowZ, instRelTrans) - ctx.windOrigin;
     float3 worldWind1 = float3(0.0f, 0.0f, 0.0f);
     float3 worldWind2 = float3(0.0f, 0.0f, 0.0f);
-    uint numWindEvals = (fade < 1.0f) ? 2u : 1u;
-    [loop]
-    for (uint wi = 0u; wi < numWindEvals; ++wi)
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+    if (uniformInst)
     {
-        bool evalPrev = (wi == 0u) && usePrev;
-        float3 sPos   = (wi == 0u) ? samplePos1 : samplePos2;
-        float3 wVec   = eval_wind_field(ctx, sPos, evalPrev);
-        float  wScale = raw_f1(ctx.windStateBuf, (evalPrev ? 0x2a8u : 0x0u) + 0x118u);
-        wVec = lmul3(wVec, float3(wScale, wScale, wScale));
-        if (wi == 0u)
+        if (trunkOnly)
         {
-            worldWind1 = wVec;
+            float3 w2 = float3(0.0f, 0.0f, 0.0f);
+            if (WaveIsFirstLane())
+            {
+                float3 wVec   = eval_wind_field(ctx, samplePos2, false);
+                float  wScale = raw_f1(ctx.windStateBuf, 0x118u);
+                w2 = lmul3(wVec, float3(wScale, wScale, wScale));
+            }
+            worldWind2 = WaveReadLaneFirst(w2);
+        }
+        else if (fade < 1.0f)
+        {
+            uint lane       = WaveGetLaneIndex();
+            uint firstLane  = WaveReadLaneFirst(lane);
+            uint secondLane = WaveActiveMin((lane > firstLane) ? lane : 64u);
+            if (secondLane < 64u)
+            {
+                float3 wVec = float3(0.0f, 0.0f, 0.0f);
+                if (lane == firstLane || lane == secondLane)
+                {
+                    bool   evalPrev = (lane == firstLane) && usePrev;
+                    float3 sPos     = (lane == firstLane) ? samplePos1 : samplePos2;
+                    wVec            = eval_wind_field(ctx, sPos, evalPrev);
+                    float  wScale   = raw_f1(ctx.windStateBuf, (evalPrev ? 0x2a8u : 0x0u) + 0x118u);
+                    wVec            = lmul3(wVec, float3(wScale, wScale, wScale));
+                }
+                worldWind1 = WaveReadLaneAt(wVec, firstLane);
+                worldWind2 = WaveReadLaneAt(wVec, secondLane);
+            }
+            else
+            {
+                float3 wVec1   = eval_wind_field(ctx, samplePos1, usePrev);
+                float  wScale1 = raw_f1(ctx.windStateBuf, (usePrev ? 0x2a8u : 0x0u) + 0x118u);
+                worldWind1     = lmul3(wVec1, float3(wScale1, wScale1, wScale1));
+                float3 wVec2   = eval_wind_field(ctx, samplePos2, false);
+                float  wScale2 = raw_f1(ctx.windStateBuf, 0x118u);
+                worldWind2     = lmul3(wVec2, float3(wScale2, wScale2, wScale2));
+            }
         }
         else
         {
-            worldWind2 = wVec;
+            float3 w1 = float3(0.0f, 0.0f, 0.0f);
+            if (WaveIsFirstLane())
+            {
+                float3 wVec   = eval_wind_field(ctx, samplePos1, usePrev);
+                float  wScale = raw_f1(ctx.windStateBuf, (usePrev ? 0x2a8u : 0x0u) + 0x118u);
+                w1 = lmul3(wVec, float3(wScale, wScale, wScale));
+            }
+            worldWind1 = WaveReadLaneFirst(w1);
+        }
+    }
+    else if (trunkOnly)
+    {
+        float3 wVec   = eval_wind_field(ctx, samplePos2, false);
+        float  wScale = raw_f1(ctx.windStateBuf, 0x118u);
+        worldWind2 = lmul3(wVec, float3(wScale, wScale, wScale));
+    }
+    else
+#endif
+    {
+        uint numWindEvals = (fade < 1.0f) ? 2u : 1u;
+        [loop]
+        for (uint wi = 0u; wi < numWindEvals; ++wi)
+        {
+            bool evalPrev = (wi == 0u) && usePrev;
+            float3 sPos   = (wi == 0u) ? samplePos1 : samplePos2;
+            float3 wVec   = eval_wind_field(ctx, sPos, evalPrev);
+            float  wScale = raw_f1(ctx.windStateBuf, (evalPrev ? 0x2a8u : 0x0u) + 0x118u);
+            wVec = lmul3(wVec, float3(wScale, wScale, wScale));
+            if (wi == 0u)
+            {
+                worldWind1 = wVec;
+            }
+            else
+            {
+                worldWind2 = wVec;
+            }
         }
     }
 
@@ -896,152 +994,157 @@ float3 eval_foliage_displacement(
     float invX = select(lenSqX > 0.0f, rsqrt(lenSqX), 0.0f);
     float invY = select(lenSqY > 0.0f, rsqrt(lenSqY), 0.0f);
     float invZ = select(lenSqZ > 0.0f, rsqrt(lenSqZ), 0.0f);
-    float3 localWind1 = float3(
-        select(lenSqX > 0.0f, lmul(dot3_xyz(worldWind1, instRowX), invX), 0.0f),
-        select(lenSqY > 0.0f, lmul(dot3_xyz(worldWind1, instRowY), invY), 0.0f),
-        select(lenSqZ > 0.0f, lmul(dot3_xyz(worldWind1, instRowZ), invZ), 0.0f)
-    );
-
-    float rigT = saturate(dot3_yxz(localPos - rigOrig, rigAxis));
-    uint levelCount = rigW0 & 0xffu;
-
-    float w1LenSq = dot3_xyz(localWind1, localWind1);
-    float w1Len   = sqrt(w1LenSq);
-    float invW1   = rsqrt(w1LenSq);
-    float3 w1Dir  = (w1Len > EPS_SMALL) ? lmul3(localWind1, float3(invW1, invW1, invW1)) : float3(0.0f, 0.0f, 0.0f);
-
-    float3 R0 = float3(1.0f, 0.0f, 0.0f);
-    float3 R1 = float3(0.0f, 1.0f, 0.0f);
-    float3 R2 = float3(0.0f, 0.0f, 1.0f);
     float3 disp = float3(0.0f, 0.0f, 0.0f);
-    uint curSeed = rand2Bits;
-
     float timeCycles = lmul(usePrev ? ctx.prevTime : ctx.currTime, INV_2PI);
     Texture1D<float4> tex1d = ResourceDescriptorHeap[ctx.tex1dCurve];
     Texture2D<float4> tex2dN = ResourceDescriptorHeap[ctx.tex2dNoise];
     SamplerState smp65 = SamplerDescriptorHeap[65];
     SamplerState smp67 = SamplerDescriptorHeap[67];
 
-    // 1. Hierarchical branch bending loop (0..levelCount-1)
-    if (levelCount != 0u)
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+    if (!trunkOnly)
+#endif
     {
-        float leafRigT0 = f16tof32(rigW12 & 0xffffu);
+        float3 localWind1 = float3(
+            select(lenSqX > 0.0f, lmul(dot3_xyz(worldWind1, instRowX), invX), 0.0f),
+            select(lenSqY > 0.0f, lmul(dot3_xyz(worldWind1, instRowY), invY), 0.0f),
+            select(lenSqZ > 0.0f, lmul(dot3_xyz(worldWind1, instRowZ), invZ), 0.0f)
+        );
 
-        [loop]
-        for (uint lvl = 0u; lvl < levelCount; ++lvl)
+        float rigT = saturate(dot3_yxz(localPos - rigOrig, rigAxis));
+        uint levelCount = rigW0 & 0xffu;
+
+        float w1LenSq = dot3_xyz(localWind1, localWind1);
+        float w1Len   = sqrt(w1LenSq);
+        float invW1   = rsqrt(w1LenSq);
+        float3 w1Dir  = (w1Len > EPS_SMALL) ? lmul3(localWind1, float3(invW1, invW1, invW1)) : float3(0.0f, 0.0f, 0.0f);
+
+        float3 R0 = float3(1.0f, 0.0f, 0.0f);
+        float3 R1 = float3(0.0f, 1.0f, 0.0f);
+        float3 R2 = float3(0.0f, 0.0f, 1.0f);
+        uint curSeed = rand2Bits;
+
+        // 1. Hierarchical branch bending loop (0..levelCount-1)
+        if (levelCount != 0u)
         {
-            uint bIdx = get_rig_byte(parentRigs, lvl);
-            uint bOff = bIdx * 80u;
-            uint4  bHdr0 = raw_u4(ctx.rigBuf, bOff + 0u);  // bW0, _, _, bW12
-            uint4  bHdr1 = raw_u4(ctx.rigBuf, bOff + 16u); // bW16, bW20, bW24, bW28
-            float4 bAx0  = raw_f4(ctx.rigBuf, bOff + 32u); // bAxA.xyz, bAxB.x
-            float2 bAx1  = raw_f2(ctx.rigBuf, bOff + 48u); // bAxB.yz
+            float leafRigT0 = f16tof32(rigW12 & 0xffffu);
 
-            uint   bW0  = bHdr0.x;
-            uint   bW12 = bHdr0.w;
-            uint   bW16 = bHdr1.x;
-            uint   bW20 = bHdr1.y;
-            uint   bW24 = bHdr1.z;
-            float  bW28 = asfloat(bHdr1.w);
-            float3 bAxA = bAx0.xyz;
-            float3 bAxB = float3(bAx0.w, bAx1);
-
-            float tVal = leafRigT0;
-            if (lvl + 1u < levelCount)
+            [loop]
+            for (uint lvl = 0u; lvl < levelCount; ++lvl)
             {
-                uint nextIdx = get_rig_byte(parentRigs, lvl + 1u);
-                tVal = f16tof32(raw_u1(ctx.rigBuf, nextIdx * 80u + 12u) & 0xffffu);
+                uint bIdx = get_rig_byte(parentRigs, lvl);
+                uint bOff = bIdx * 80u;
+                uint4  bHdr0 = raw_u4(ctx.rigBuf, bOff + 0u);  // bW0, _, _, bW12
+                uint4  bHdr1 = raw_u4(ctx.rigBuf, bOff + 16u); // bW16, bW20, bW24, bW28
+                float4 bAx0  = raw_f4(ctx.rigBuf, bOff + 32u); // bAxA.xyz, bAxB.x
+                float2 bAx1  = raw_f2(ctx.rigBuf, bOff + 48u); // bAxB.yz
+
+                uint   bW0  = bHdr0.x;
+                uint   bW12 = bHdr0.w;
+                uint   bW16 = bHdr1.x;
+                uint   bW20 = bHdr1.y;
+                uint   bW24 = bHdr1.z;
+                float  bW28 = asfloat(bHdr1.w);
+                float3 bAxA = bAx0.xyz;
+                float3 bAxB = float3(bAx0.w, bAx1);
+
+                float tVal = leafRigT0;
+                if (lvl + 1u < levelCount)
+                {
+                    uint nextIdx = get_rig_byte(parentRigs, lvl + 1u);
+                    tVal = f16tof32(raw_u1(ctx.rigBuf, nextIdx * 80u + 12u) & 0xffffu);
+                }
+
+                float bLen    = max(f16tof32(bW0 >> 16u), EPS_SMALL);
+                uint curveIdx = (bW0 >> 8u) & 7u;
+                float fadeAmt = mad(f16tof32(bW12 >> 16u), fade, 0.0f);
+                float lvlMask = (lvl == 0u) ? invMask : 1.0f;
+
+                float spdLo = f16tof32(bW16 & 0xffffu);
+                float spdHi = f16tof32(bW16 >> 16u);
+                float spdSpan = spdHi - spdLo;
+                float spdU = saturate(lmul(w1Len - spdLo, ieee_rcp(spdSpan)));
+                float curveR = tex1d.SampleLevel(smp65, spdU, 0.0f).x;
+                float amp = lmul(fadeAmt, curveR);
+
+                float turbLo = f16tof32(bW24 & 0xffffu);
+                float turbHi = f16tof32(bW24 >> 16u);
+                float turbAmp = mad(amp, turbHi - turbLo, turbLo);
+                float windAmp = lmul(amp, bW28);
+
+                float freq0 = lmul(mad(f16tof32(bW20 & 0xffffu), CENTI, 0.0f), timeCycles);
+                float freq1 = lmul(mad(f16tof32(bW20 >> 16u), CENTI, 0.0f), timeCycles);
+
+                float2 uvB, rDir;
+                prng_branch_uv(curSeed + bIdx, baseU, baseV, uvB, rDir, curSeed);
+                float2 n1 = tex2dN.SampleLevel(smp67, mad(freq0, rDir, uvB), 0.0f).xy;
+                float2 n0 = tex2dN.SampleLevel(smp67, mad(freq1, rDir, uvB), 0.0f).xy;
+
+                float3 A = float3(dot3_xyz(R0, bAxA), dot3_xyz(R1, bAxA), dot3_xyz(R2, bAxA));
+                float3 B = float3(dot3_xyz(R0, bAxB), dot3_xyz(R1, bAxB), dot3_xyz(R2, bAxB));
+                float3 C = cross_exact(A, B);
+
+                float swayA = mad(dot3_yxz(A, w1Dir), windAmp, lmul(mad((n0.x - n1.x) * 2.0f, amp, mad(n1.x, 2.0f, -1.0f)), turbAmp));
+                float swayB = mad(dot3_yxz(B, w1Dir), windAmp, lmul(mad((n0.y - n1.y) * 2.0f, amp, mad(n1.y, 2.0f, -1.0f)), turbAmp));
+
+                float sA, sB;
+                float3 bDisp = eval_cantilever_disp(A, B, C, tVal, bLen, curveIdx, swayA, swayB, sA, sB);
+                disp = mad(bDisp, lvlMask, disp);
+
+                float3 rawNA = mad(-sA, C, A);
+                float3 rawNB = mad(-sB, C, B);
+                float3 rawNC = mad(sB, B, mad(sA, A, C));
+                float invNA = rsqrt(dot3_yxz(rawNA, rawNA));
+                float invNB = rsqrt(dot3_yxz(rawNB, rawNB));
+                float invNC = rsqrt(dot3_yxz(rawNC, rawNC));
+                float3 nA = lmul3(rawNA, float3(invNA, invNA, invNA));
+                float3 nB = lmul3(rawNB, float3(invNB, invNB, invNB));
+                float3 nC = lmul3(rawNC, float3(invNC, invNC, invNC));
+                R0 = float3(nA.x, nB.x, nC.x);
+                R1 = float3(nA.y, nB.y, nC.y);
+                R2 = float3(nA.z, nB.z, nC.z);
             }
+        }
 
-            float bLen    = max(f16tof32(bW0 >> 16u), EPS_SMALL);
-            uint curveIdx = (bW0 >> 8u) & 7u;
-            float fadeAmt = mad(f16tof32(bW12 >> 16u), fade, 0.0f);
-            float lvlMask = (lvl == 0u) ? invMask : 1.0f;
+        // 2. Vertex's own rig level bend (accumulated frame R and rigT)
+        {
+            float leafMask = (levelCount == 0u) ? invMask : 1.0f;
+            float rLen     = max(f16tof32(rigW0 >> 16u), EPS_SMALL);
+            uint  curveIdx = (rigW0 >> 8u) & 7u;
+            float fadeAmt  = mad(f16tof32(rigW12 >> 16u), fade, 0.0f);
 
-            float spdLo = f16tof32(bW16 & 0xffffu);
-            float spdHi = f16tof32(bW16 >> 16u);
+            float spdLo = f16tof32(rigW16 & 0xffffu);
+            float spdHi = f16tof32(rigW16 >> 16u);
             float spdSpan = spdHi - spdLo;
             float spdU = saturate(lmul(w1Len - spdLo, ieee_rcp(spdSpan)));
             float curveR = tex1d.SampleLevel(smp65, spdU, 0.0f).x;
             float amp = lmul(fadeAmt, curveR);
 
-            float turbLo = f16tof32(bW24 & 0xffffu);
-            float turbHi = f16tof32(bW24 >> 16u);
+            float turbLo = f16tof32(rigW24 & 0xffffu);
+            float turbHi = f16tof32(rigW24 >> 16u);
             float turbAmp = mad(amp, turbHi - turbLo, turbLo);
-            float windAmp = lmul(amp, bW28);
+            float windAmp = lmul(amp, rigW28);
 
-            float freq0 = lmul(mad(f16tof32(bW20 & 0xffffu), CENTI, 0.0f), timeCycles);
-            float freq1 = lmul(mad(f16tof32(bW20 >> 16u), CENTI, 0.0f), timeCycles);
+            float freq0 = lmul(mad(f16tof32(rigW20 & 0xffffu), CENTI, 0.0f), timeCycles);
+            float freq1 = lmul(mad(f16tof32(rigW20 >> 16u), CENTI, 0.0f), timeCycles);
 
             float2 uvB, rDir;
-            prng_branch_uv(curSeed + bIdx, baseU, baseV, uvB, rDir, curSeed);
-            float2 n1 = tex2dN.SampleLevel(smp67, mad(freq0, rDir, uvB), 0.0f).xy;
-            float2 n0 = tex2dN.SampleLevel(smp67, mad(freq1, rDir, uvB), 0.0f).xy;
+            uint unusedSeed;
+            prng_branch_uv(curSeed + rigIdx, baseU, baseV, uvB, rDir, unusedSeed);
+            float2 n0 = tex2dN.SampleLevel(smp67, mad(freq0, rDir, uvB), 0.0f).xy;
+            float2 n1 = tex2dN.SampleLevel(smp67, mad(freq1, rDir, uvB), 0.0f).xy;
 
-            float3 A = float3(dot3_xyz(R0, bAxA), dot3_xyz(R1, bAxA), dot3_xyz(R2, bAxA));
-            float3 B = float3(dot3_xyz(R0, bAxB), dot3_xyz(R1, bAxB), dot3_xyz(R2, bAxB));
+            float3 A = float3(dot3_xyz(R0, rigAxA), dot3_xyz(R1, rigAxA), dot3_xyz(R2, rigAxA));
+            float3 B = float3(dot3_xyz(R0, rigAxB), dot3_xyz(R1, rigAxB), dot3_xyz(R2, rigAxB));
             float3 C = cross_exact(A, B);
 
-            float swayA = mad(dot3_yxz(A, w1Dir), windAmp, lmul(mad((n0.x - n1.x) * 2.0f, amp, mad(n1.x, 2.0f, -1.0f)), turbAmp));
-            float swayB = mad(dot3_yxz(B, w1Dir), windAmp, lmul(mad((n0.y - n1.y) * 2.0f, amp, mad(n1.y, 2.0f, -1.0f)), turbAmp));
+            float swayA = mad(dot3_yxz(A, w1Dir), windAmp, lmul(mad((n1.x - n0.x) * 2.0f, amp, mad(n0.x, 2.0f, -1.0f)), turbAmp));
+            float swayB = mad(dot3_yxz(B, w1Dir), windAmp, lmul(mad((n1.y - n0.y) * 2.0f, amp, mad(n0.y, 2.0f, -1.0f)), turbAmp));
 
             float sA, sB;
-            float3 bDisp = eval_cantilever_disp(A, B, C, tVal, bLen, curveIdx, swayA, swayB, sA, sB);
-            disp = mad(bDisp, lvlMask, disp);
-
-            float3 rawNA = mad(-sA, C, A);
-            float3 rawNB = mad(-sB, C, B);
-            float3 rawNC = mad(sB, B, mad(sA, A, C));
-            float invNA = rsqrt(dot3_yxz(rawNA, rawNA));
-            float invNB = rsqrt(dot3_yxz(rawNB, rawNB));
-            float invNC = rsqrt(dot3_yxz(rawNC, rawNC));
-            float3 nA = lmul3(rawNA, float3(invNA, invNA, invNA));
-            float3 nB = lmul3(rawNB, float3(invNB, invNB, invNB));
-            float3 nC = lmul3(rawNC, float3(invNC, invNC, invNC));
-            R0 = float3(nA.x, nB.x, nC.x);
-            R1 = float3(nA.y, nB.y, nC.y);
-            R2 = float3(nA.z, nB.z, nC.z);
+            float3 rDisp = eval_cantilever_disp(A, B, C, rigT, rLen, curveIdx, swayA, swayB, sA, sB);
+            disp = mad(rDisp, leafMask, disp);
         }
-    }
-
-    // 2. Vertex's own rig level bend (accumulated frame R and rigT)
-    {
-        float leafMask = (levelCount == 0u) ? invMask : 1.0f;
-        float rLen     = max(f16tof32(rigW0 >> 16u), EPS_SMALL);
-        uint  curveIdx = (rigW0 >> 8u) & 7u;
-        float fadeAmt  = mad(f16tof32(rigW12 >> 16u), fade, 0.0f);
-
-        float spdLo = f16tof32(rigW16 & 0xffffu);
-        float spdHi = f16tof32(rigW16 >> 16u);
-        float spdSpan = spdHi - spdLo;
-        float spdU = saturate(lmul(w1Len - spdLo, ieee_rcp(spdSpan)));
-        float curveR = tex1d.SampleLevel(smp65, spdU, 0.0f).x;
-        float amp = lmul(fadeAmt, curveR);
-
-        float turbLo = f16tof32(rigW24 & 0xffffu);
-        float turbHi = f16tof32(rigW24 >> 16u);
-        float turbAmp = mad(amp, turbHi - turbLo, turbLo);
-        float windAmp = lmul(amp, rigW28);
-
-        float freq0 = lmul(mad(f16tof32(rigW20 & 0xffffu), CENTI, 0.0f), timeCycles);
-        float freq1 = lmul(mad(f16tof32(rigW20 >> 16u), CENTI, 0.0f), timeCycles);
-
-        float2 uvB, rDir;
-        uint unusedSeed;
-        prng_branch_uv(curSeed + rigIdx, baseU, baseV, uvB, rDir, unusedSeed);
-        float2 n0 = tex2dN.SampleLevel(smp67, mad(freq0, rDir, uvB), 0.0f).xy;
-        float2 n1 = tex2dN.SampleLevel(smp67, mad(freq1, rDir, uvB), 0.0f).xy;
-
-        float3 A = float3(dot3_xyz(R0, rigAxA), dot3_xyz(R1, rigAxA), dot3_xyz(R2, rigAxA));
-        float3 B = float3(dot3_xyz(R0, rigAxB), dot3_xyz(R1, rigAxB), dot3_xyz(R2, rigAxB));
-        float3 C = cross_exact(A, B);
-
-        float swayA = mad(dot3_yxz(A, w1Dir), windAmp, lmul(mad((n1.x - n0.x) * 2.0f, amp, mad(n0.x, 2.0f, -1.0f)), turbAmp));
-        float swayB = mad(dot3_yxz(B, w1Dir), windAmp, lmul(mad((n1.y - n0.y) * 2.0f, amp, mad(n0.y, 2.0f, -1.0f)), turbAmp));
-
-        float sA, sB;
-        float3 rDisp = eval_cantilever_disp(A, B, C, rigT, rLen, curveIdx, swayA, swayB, sA, sB);
-        disp = mad(rDisp, leafMask, disp);
     }
 
     // 3. Distance LOD fallback: blend with single-level root trunk sway when fade < 1.0
@@ -1124,10 +1227,63 @@ float3 eval_foliage_displacement(
         float unusedSA, unusedSB;
         float3 trunkDisp = eval_cantilever_disp(rAxA, rAxB, C, rootT, rLen, curveIdx, swayA, swayB, unusedSA, unusedSB);
 
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+        outTrunkDisp = trunkDisp;
+        disp = trunkOnly ? trunkDisp : mad(disp - trunkDisp, fade, trunkDisp);
+#else
         disp = mad(disp - trunkDisp, fade, trunkDisp);
+#endif
     }
 
     // 4. Leaf micro-flutter along local TBN basis
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+    {
+        float lScale = CENTI * leafAmpF;
+        if (!farWindOn || abs(lScale) >= FLT_MIN)
+        {
+            if (trunkOnly)
+            {
+                if (!(abs(ctx.matLeaf1.x) < FLT_MIN && abs(ctx.matLeaf1.z) < FLT_MIN && abs(ctx.matLeaf2.x) < FLT_MIN))
+                {
+                    float leafTime = mad(ctx.matLeaf2.z, leafAmpF, timeCycles);
+                    float f0 = lmul(CENTI * ctx.matLeaf0.z, leafTime);
+                    float3 ln0 = tex2dN.SampleLevel(smp67, mad(f0, lDir, lUvBase), 0.0f).xyz;
+                    float3 lNoise = mad(ln0, 2.0f, -1.0f);
+                    float ampT = lmul(lmul(lScale, lNoise.x), ctx.matLeaf1.x);
+                    float ampB = lmul(lmul(lScale, lNoise.y), ctx.matLeaf1.z);
+                    float ampN = lmul(lmul(lScale, lNoise.z), ctx.matLeaf2.x);
+                    disp = mad(ampB, localB, disp);
+                    disp = mad(ampT, localT, disp);
+                    disp = mad(ampN, localN, disp);
+                }
+            }
+            else
+            {
+                float leafTime = mad(ctx.matLeaf2.z, leafAmpF, timeCycles);
+                float f0 = lmul(CENTI * ctx.matLeaf0.z, leafTime);
+                float f1 = lmul(CENTI * ctx.matLeaf0.w, leafTime);
+
+                float3 ln0 = tex2dN.SampleLevel(smp67, mad(f0, lDir, lUvBase), 0.0f).xyz;
+                float3 ln1 = tex2dN.SampleLevel(smp67, mad(f1, lDir, lUvBase), 0.0f).xyz;
+
+                float worldSpd = sqrt(dot3_yxz(worldWind1, worldWind1));
+                float lSpan = ctx.matLeaf0.y - ctx.matLeaf0.x;
+                float lSpdU = saturate(lmul(worldSpd - ctx.matLeaf0.x, ieee_rcp(lSpan)));
+                float lCurve = tex1d.SampleLevel(smp65, lSpdU, 0.0f).y;
+                float lWeight = saturate(lmul(lCurve, fade));
+
+                float3 lNoise = mad((ln1 - ln0) * 2.0f, lWeight, mad(ln0, 2.0f, -1.0f));
+                float  ampT = lmul(lmul(lScale, lNoise.x), mad(ctx.matLeaf1.y - ctx.matLeaf1.x, lWeight, ctx.matLeaf1.x));
+                float  ampB = lmul(lmul(lScale, lNoise.y), mad(ctx.matLeaf1.w - ctx.matLeaf1.z, lWeight, ctx.matLeaf1.z));
+                float  ampN = lmul(lmul(lScale, lNoise.z), mad(ctx.matLeaf2.y - ctx.matLeaf2.x, lWeight, ctx.matLeaf2.x));
+
+                disp = mad(ampB, localB, disp);
+                disp = mad(ampT, localT, disp);
+                disp = mad(ampN, localN, disp);
+            }
+        }
+    }
+#else
     {
         float leafTime = mad(ctx.matLeaf2.z, leafAmpF, timeCycles);
         float f0 = lmul(CENTI * ctx.matLeaf0.z, leafTime);
@@ -1152,6 +1308,7 @@ float3 eval_foliage_displacement(
         disp = mad(ampT, localT, disp);
         disp = mad(ampN, localN, disp);
     }
+#endif
 
     return disp;
 }
@@ -1259,7 +1416,13 @@ void main(
 {
     uint gid = gid3.x;
 #ifndef FOLIAGE_VOTE
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+    uint leafWindWord = ud[4].y;
+    bool leafFarWindOn = (leafWindWord & 1u) != 0u;
+    uint udShift = XIAOHU_HOST_ZERO(leafWindWord >> 1u);
+#else
     uint udShift = XIAOHU_HOST_ZERO(ud[4].y);
+#endif
 #else
     uint udShift = XIAOHU_VOTE_ZERO(ud[4].y);
 #endif
@@ -1733,47 +1896,72 @@ void main(
         float3 currLocalPos = localPos;
         float3 prevLocalPos = localPos;
 
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+        // Read per-instance visibility mask early: hidden instances collapse every triangle
+        // to clipPos = (0,0,0,1) (zero area, never rasterized) and stalePrimWord = visMask
+        // does not depend on clipPos, so skipping skinning and wind produces identical pixels.
+        RawView visMaskBuf = make_raw(table_entry(t1Base, T1_VIS_MASK));
+        uint visWord = raw_u1(visMaskBuf, (instIdx >> 5u) << 2u);
+        uint visMask = 1u << (instIdx & 31u);
+        uint visBit  = visWord & visMask;
+        bool visHidden = leafFarWindOn && (visBit != 0u);
+#endif
+
 #if FOLIAGE_SKINNED
-#ifndef FOLIAGE_VOTE
-        RawView skinInfoBuf  = make_raw(table_entry(t1Base, T1_SKIN_INFO));
-        RawView currBoneIdxB = make_raw(table_entry(t1Base, T1_CURR_BONES));
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+        if (!visHidden)
 #endif
-        RawView prevBoneIdxB = make_raw(table_entry(t1Base, T1_PREV_BONES));
+        {
 #ifndef FOLIAGE_VOTE
-        RawView bonePalette  = make_raw(table_entry(t0Base, 0x00a0u));
-
-        uint2 defBones = raw_u2(skinInfoBuf, 0x30u);
-        uint cBoneBase = raw_u1(currBoneIdxB, instIdx * 4u);
-        if (cBoneBase == 0xffffffffu) cBoneBase = defBones.x;
+            RawView skinInfoBuf  = make_raw(table_entry(t1Base, T1_SKIN_INFO));
+            RawView currBoneIdxB = make_raw(table_entry(t1Base, T1_CURR_BONES));
 #endif
-        uint pBoneBase = raw_u1(prevBoneIdxB, instIdx * 4u);
-        if (pBoneBase == 0xffffffffu) pBoneBase = defBones.y;
+            RawView prevBoneIdxB = make_raw(table_entry(t1Base, T1_PREV_BONES));
+#ifndef FOLIAGE_VOTE
+            RawView bonePalette  = make_raw(table_entry(t0Base, 0x00a0u));
+
+            uint2 defBones = raw_u2(skinInfoBuf, 0x30u);
+            uint cBoneBase = raw_u1(currBoneIdxB, instIdx * 4u);
+            if (cBoneBase == 0xffffffffu) cBoneBase = defBones.x;
+#endif
+            uint pBoneBase = raw_u1(prevBoneIdxB, instIdx * 4u);
+            if (pBoneBase == 0xffffffffu) pBoneBase = defBones.y;
 
 #ifndef FOLIAGE_VOTE
-        float4 sR0, sR1, sR2;
-        eval_skin_matrix(bonePalette, cBoneBase, boneIndices, boneWeights, sR0, sR1, sR2);
-        currLocalPos = float3(
-            dot3_xyz(sR0.xyz, localPos) + sR0.w,
-            dot3_xyz(sR1.xyz, localPos) + sR1.w,
-            dot3_xyz(sR2.xyz, localPos) + sR2.w
-        );
+            float4 sR0, sR1, sR2;
+            eval_skin_matrix(bonePalette, cBoneBase, boneIndices, boneWeights, sR0, sR1, sR2);
+            currLocalPos = float3(
+                dot3_xyz(sR0.xyz, localPos) + sR0.w,
+                dot3_xyz(sR1.xyz, localPos) + sR1.w,
+                dot3_xyz(sR2.xyz, localPos) + sR2.w
+            );
 #else
-        currLocalPos = currSkinPos;
+            currLocalPos = currSkinPos;
 #endif
-        float3 skinN = float3(dot3_xyz(sR0.xyz, localN), dot3_xyz(sR1.xyz, localN), dot3_xyz(sR2.xyz, localN));
-        float3 skinT = float3(dot3_xyz(sR0.xyz, localT), dot3_xyz(sR1.xyz, localT), dot3_xyz(sR2.xyz, localT));
-        float invSN = rsqrt(dot3_yxz(skinN, skinN));
-        float invST = rsqrt(dot3_yxz(skinT, skinT));
-        localN = lmul3(skinN, float3(invSN, invSN, invSN));
-        localT = lmul3(skinT, float3(invST, invST, invST));
+            float3 skinN = float3(dot3_xyz(sR0.xyz, localN), dot3_xyz(sR1.xyz, localN), dot3_xyz(sR2.xyz, localN));
+            float3 skinT = float3(dot3_xyz(sR0.xyz, localT), dot3_xyz(sR1.xyz, localT), dot3_xyz(sR2.xyz, localT));
+            float invSN = rsqrt(dot3_yxz(skinN, skinN));
+            float invST = rsqrt(dot3_yxz(skinT, skinT));
+            localN = lmul3(skinN, float3(invSN, invSN, invSN));
+            localT = lmul3(skinT, float3(invST, invST, invST));
 
-        float4 pR0, pR1, pR2;
-        eval_skin_matrix(bonePalette, pBoneBase, boneIndices, boneWeights, pR0, pR1, pR2);
-        prevLocalPos = float3(
-            dot3_xyz(pR0.xyz, localPos) + pR0.w,
-            dot3_xyz(pR1.xyz, localPos) + pR1.w,
-            dot3_xyz(pR2.xyz, localPos) + pR2.w
-        );
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+            if (leafFarWindOn && (pBoneBase == cBoneBase))
+            {
+                prevLocalPos = currLocalPos;
+            }
+            else
+#endif
+            {
+                float4 pR0, pR1, pR2;
+                eval_skin_matrix(bonePalette, pBoneBase, boneIndices, boneWeights, pR0, pR1, pR2);
+                prevLocalPos = float3(
+                    dot3_xyz(pR0.xyz, localPos) + pR0.w,
+                    dot3_xyz(pR1.xyz, localPos) + pR1.w,
+                    dot3_xyz(pR2.xyz, localPos) + pR2.w
+                );
+            }
+        }
 #endif
 
         float3 localB = lmul3(cross_exact(localT, localN), float3(bitanSign, bitanSign, bitanSign));
@@ -1813,7 +2001,11 @@ void main(
         float3 currDisp = float3(0.0f, 0.0f, 0.0f);
         float3 prevDisp = float3(0.0f, 0.0f, 0.0f);
 
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+        if (!skipWind && !visHidden)
+#else
         if (!skipWind)
+#endif
         {
             float fadeStart    = lmul(raw_f1(globalBuf, 0x07f0u), raw_f1(folMatBuf, folMatOff + 52u));
             float fadeInvRange = raw_f1(folMatBuf, folMatOff + 60u);
@@ -1934,8 +2126,28 @@ void main(
             float3 rigOrig = float3(r3.zw, r4.x);
             float3 rigAxis = r4.yzw;
 
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+            // When leafFarWindOn && currFade == 0.0f and prev/curr transforms match bit-for-bit,
+            // Pass 1 root trunk sway uses identical currTime, evalPrev=false, unskinned localPos,
+            // and transform inputs as Pass 0, so reuse cachedTrunkDisp and evaluate only Pass 1's
+            // single-tap ln0 micro-flutter (if non-zero).
+            bool reusePrevTrunk = false;
+            if (leafFarWindOn)
+            {
+                float currFadeCheck = eval_distance_fade(wctx, currRelTrans, fadeStart, fadeInvRange);
+                reusePrevTrunk = (currFadeCheck == 0.0f)
+                    && all(asuint(prevRelTrans) == asuint(currRelTrans))
+                    && all(asuint(pM0.xyz) == asuint(cM0.xyz))
+                    && all(asuint(pM1.xyz) == asuint(cM1.xyz))
+                    && all(asuint(pM2.xyz) == asuint(cM2.xyz));
+            }
+            float3 cachedTrunkDisp = float3(0.0f, 0.0f, 0.0f);
+            uint passCount = reusePrevTrunk ? 1u : 2u;
+#else
+            uint passCount = 2u;
+#endif
             [loop]
-            for (uint passIdx = 0u; passIdx < 2u; ++passIdx)
+            for (uint passIdx = 0u; passIdx < passCount; ++passIdx)
             {
                 bool isPrev = (passIdx != 0u);
                 float3 pTrans = isPrev ? prevRelTrans : currRelTrans;
@@ -1943,6 +2155,9 @@ void main(
                 float3 pRowY  = isPrev ? pM1.xyz : cM1.xyz;
                 float3 pRowZ  = isPrev ? pM2.xyz : cM2.xyz;
 
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+                float3 passTrunkDisp;
+#endif
                 float3 pDisp = eval_foliage_displacement(
                     wctx, isPrev,
                     pTrans, pRowX, pRowY, pRowZ,
@@ -1951,6 +2166,11 @@ void main(
                     rigAxA, rigAxB, rigOrig, rigAxis, parentR,
                     baseU, baseV, rand2Bits, lUvBase, lDir, folAttr.z,
                     fadeStart, fadeInvRange
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+                    , leafFarWindOn
+                    , instIdx
+                    , passTrunkDisp
+#endif
                 );
                 if (isPrev)
                 {
@@ -1959,8 +2179,42 @@ void main(
                 else
                 {
                     currDisp = pDisp;
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+                    cachedTrunkDisp = passTrunkDisp;
+#endif
                 }
             }
+#ifdef XIAOHU_LEAF_FAR_WIND_ACTIVE
+            if (reusePrevTrunk)
+            {
+                if (asuint(wctx.prevTime) == asuint(wctx.currTime))
+                {
+                    prevDisp = currDisp;
+                }
+                else
+                {
+                    prevDisp = cachedTrunkDisp;
+                    float lScale = CENTI * folAttr.z;
+                    if (abs(lScale) >= FLT_MIN
+                        && !(abs(wctx.matLeaf1.x) < FLT_MIN && abs(wctx.matLeaf1.z) < FLT_MIN && abs(wctx.matLeaf2.x) < FLT_MIN))
+                    {
+                        float prevTimeCycles = lmul(wctx.prevTime, INV_2PI);
+                        float leafTime = mad(wctx.matLeaf2.z, folAttr.z, prevTimeCycles);
+                        float f0 = lmul(CENTI * wctx.matLeaf0.z, leafTime);
+                        Texture2D<float4> tex2dN = ResourceDescriptorHeap[wctx.tex2dNoise];
+                        SamplerState smp67 = SamplerDescriptorHeap[67];
+                        float3 ln0 = tex2dN.SampleLevel(smp67, mad(f0, lDir, lUvBase), 0.0f).xyz;
+                        float3 lNoise = mad(ln0, 2.0f, -1.0f);
+                        float ampT = lmul(lmul(lScale, lNoise.x), wctx.matLeaf1.x);
+                        float ampB = lmul(lmul(lScale, lNoise.y), wctx.matLeaf1.z);
+                        float ampN = lmul(lmul(lScale, lNoise.z), wctx.matLeaf2.x);
+                        prevDisp = mad(ampB, localB, prevDisp);
+                        prevDisp = mad(ampT, localT, prevDisp);
+                        prevDisp = mad(ampN, localN, prevDisp);
+                    }
+                }
+            }
+#endif
         }
 
         precise float3 defCurrLocal = currLocalPos + currDisp;
@@ -1981,7 +2235,7 @@ void main(
 #endif
         precise float4 clipPos = mad(vp2, currWorld.z, mad(vp1, currWorld.y, lmul4(vp0, float4(currWorld.x, currWorld.x, currWorld.x, currWorld.x)))) + vp3;
 
-#ifndef FOLIAGE_VOTE
+#if !defined(FOLIAGE_VOTE) && !defined(XIAOHU_LEAF_FAR_WIND_ACTIVE)
         RawView visMaskBuf = make_raw(table_entry(t1Base, T1_VIS_MASK));
         uint visWord = raw_u1(visMaskBuf, (instIdx >> 5u) << 2u);
         uint visMask = 1u << (instIdx & 31u);

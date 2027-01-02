@@ -279,6 +279,412 @@ impl Beat {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Distance-, behind-camera-, and angular-size-aware BLAS refit culling
+// (`XIAOHU_NATIVE_PC_RAY_REFIT_CULL=1`, off by itself; `engine::parts::RAY_REFIT_CULL`).
+// ---------------------------------------------------------------------------
+
+/// Instances read per frame when [`RefitCull`] scans the longest camera-relative TLAS (~5 frames for 1,230 crowd instances).
+pub(in crate::render) const CULL_PIECE: usize = 256;
+/// Default behind-camera distance floor (metres; `XIAOHU_NATIVE_PC_RAY_REFIT_CULL_BEHIND`, 3 to 100).
+const BEHIND_FROM: f32 = 6.0;
+/// Signed distance behind the camera plane (metres) required before an instance counts as behind the camera,
+/// keeping anything straddling the camera or the player's own vehicle at full rate.
+const BEHIND_MARGIN: f32 = 2.5;
+/// Maximum stale intervals (seconds) by tier: near/mid front keeps [`LONGEST`] (0.05 s); far/tiny front and near-behind allow 0.08 s; far-behind allows 0.10 s.
+const LONGEST_FAR: f32 = 0.08;
+const LONGEST_BEHIND_NEAR: f32 = 0.08;
+const LONGEST_BEHIND: f32 = 0.10;
+/// Fallback `tan(fov / 2)` (~60 deg vertical FoV) when the camera lens is not yet available.
+const DEFAULT_TAN_HALF_FOV: f32 = 0.577_350_26;
+/// Angular height factor (`scale / (apart * tan(fov / 2))`) thresholds for small/sub-pixel dynamic BLASes.
+const SUBPIXEL_ANGULAR: f32 = 0.004;
+const TINY_ANGULAR: f32 = 0.015;
+const TINY_SCALE: f32 = 0.45;
+
+/// Why a BLAS refit was skipped on this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reason {
+    None,
+    Far,
+    Behind,
+    Tiny,
+}
+
+/// Conservative summary of all instances of one BLAS seen within a single TLAS scan round.
+///
+/// Merges conservatively so a shared BLAS with any instance near, in front, or large keeps the stricter rate:
+/// `apart` takes the minimum, `all_behind` takes logical AND, and `max_scale` takes the maximum.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Seen {
+    apart: f32,
+    all_behind: bool,
+    max_scale: f32,
+}
+
+impl Seen {
+    const NONE: Seen = Seen { apart: f32::INFINITY, all_behind: true, max_scale: 0.0 };
+
+    fn takes(&mut self, apart: f32, behind: bool, scale: f32) {
+        self.apart = self.apart.min(apart);
+        self.all_behind = self.all_behind && behind;
+        self.max_scale = self.max_scale.max(scale);
+    }
+
+    fn merge(self, other: Seen) -> Seen {
+        Seen {
+            apart: self.apart.min(other.apart),
+            all_behind: self.all_behind && other.all_behind,
+            max_scale: self.max_scale.max(other.max_scale),
+        }
+    }
+}
+
+/// Per-BLAS tracking entry for [`RefitCull`].
+#[derive(Clone, Copy, Debug)]
+struct CullMoving {
+    seen: [Seen; 2],
+    round: Option<u32>,
+    asked: u64,
+    rested: u32,
+}
+
+impl CullMoving {
+    const NEW: CullMoving = CullMoving { seen: [Seen::NONE; 2], round: None, asked: u64::MAX, rested: 0 };
+
+    fn observe(&mut self, apart: f32, behind: bool, scale: f32, round: u32) {
+        if self.round == Some(round) {
+            self.seen[0].takes(apart, behind, scale);
+            return;
+        }
+        let before = if self.round.is_some_and(|r| r.wrapping_add(1) == round) { self.seen[0] } else { Seen::NONE };
+        let mut fresh = Seen::NONE;
+        fresh.takes(apart, behind, scale);
+        (self.seen, self.round) = ([fresh, before], Some(round));
+    }
+
+    /// Most conservative observation across the latest and prior round, if seen within [`ROUNDS`].
+    fn latest(&self, round: u32) -> Option<Seen> {
+        let merged = self.round.filter(|&r| round.wrapping_sub(r) <= ROUNDS).map(|_| self.seen[0].merge(self.seen[1]))?;
+        merged.apart.is_finite().then_some(merged)
+    }
+
+    fn rests(&mut self, lane: u64, now: u64, every: u32) -> bool {
+        let on_the_way = self.asked.checked_add(1) == Some(now);
+        self.asked = now;
+        let rests = on_the_way && self.rested + 1 < every && (lane + now) % u64::from(every) != 0;
+        self.rested = if rests { self.rested + 1 } else { 0 };
+        rests
+    }
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn row_len(a: u32, b: u32, c: u32) -> f32 {
+    let [x, y, z] = [a, b, c].map(f32::from_bits);
+    (x * x + y * y + z * z).sqrt()
+}
+
+/// Maximum row length of the 3x3 upper-left transform of a D3D12 instance descriptor.
+/// Falls back to `1.0` when zero or non-finite so malformed or identity-less descriptors never trigger tiny culling.
+fn instance_scale(d: &[u32; 16]) -> f32 {
+    let rows = [row_len(d[0], d[1], d[2]), row_len(d[4], d[5], d[6]), row_len(d[8], d[9], d[10])];
+    if !rows.into_iter().all(f32::is_finite) {
+        return 1.0;
+    }
+    let s = rows[0].max(rows[1]).max(rows[2]);
+    if s > 0.0 { s } else { 1.0 }
+}
+
+/// Extracts `(blas_va, distance_m, is_behind_camera, linear_scale)` from a D3D12 instance descriptor.
+/// Instance translations are camera-relative in world axes (`xiaohu-native-ray-gather/src/place.rs`),
+/// and `back` is the unit camera-back axis in world space (`engine/gather_rest.rs`), so `dot(pos, back) > BEHIND_MARGIN`
+/// means strictly behind the camera plane.
+fn instance_metrics(d: &[u32; 16], back: Option<[f32; 3]>) -> Option<(u64, f32, bool, f32)> {
+    let at = u64::from(d[14]) | u64::from(d[15]) << 32;
+    let pos = [f32::from_bits(d[3]), f32::from_bits(d[7]), f32::from_bits(d[11])];
+    let apart = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
+    if at == 0 || !apart.is_finite() {
+        return None;
+    }
+    let behind = back.is_some_and(|b| dot3(pos, b) > BEHIND_MARGIN);
+    Some((at, apart, behind, instance_scale(d)))
+}
+
+/// Refit period (`1..=4`) and primary reason for a BLAS with conservative summary `seen`.
+fn cull_every(seen: Seen, from: f32, behind_from: f32, tan_half_fov: f32, mean: f32) -> (u32, Reason) {
+    if !seen.apart.is_finite() {
+        return (1, Reason::None);
+    }
+    let fov_tan = if tan_half_fov.is_finite() && tan_half_fov > 0.05 { tan_half_fov } else { DEFAULT_TAN_HALF_FOV };
+    let angular = if seen.apart > 0.0 && seen.max_scale.is_finite() && seen.max_scale > 0.0 {
+        seen.max_scale / (seen.apart * fov_tan)
+    } else {
+        f32::INFINITY
+    };
+    let (wanted, cap_secs, reason) = if seen.all_behind && seen.apart >= behind_from {
+        if seen.apart >= 2.0 * behind_from {
+            (4, LONGEST_BEHIND, Reason::Behind)
+        } else {
+            (3, LONGEST_BEHIND_NEAR, Reason::Behind)
+        }
+    } else if seen.apart < from {
+        (1, LONGEST, Reason::None)
+    } else if seen.apart >= 3.5 * from {
+        (4, LONGEST_FAR, Reason::Far)
+    } else if angular < SUBPIXEL_ANGULAR {
+        (4, LONGEST_FAR, Reason::Tiny)
+    } else if seen.max_scale < TINY_SCALE && angular < TINY_ANGULAR {
+        (3, LONGEST, Reason::Tiny)
+    } else if seen.apart >= 2.0 * from {
+        (3, LONGEST, Reason::Far)
+    } else {
+        (2, LONGEST, Reason::Far)
+    };
+    let most = if mean > 0.0 { (cap_secs * 1.01 / mean) as u32 } else { 1 };
+    let every = wanted.min(most.max(1));
+    (every, if every > 1 { reason } else { Reason::None })
+}
+
+fn behind_from_of(said: Option<&str>) -> f32 {
+    said.and_then(|v| v.trim().parse().ok()).filter(|m: &f32| (3.0..=100.0).contains(m)).unwrap_or(BEHIND_FROM)
+}
+
+/// Cosine of ~20 degrees: a single-frame camera turn past this clears cached `all_behind` flags immediately.
+const TURN_COS: f32 = 0.94;
+/// Squared camera jump (3 m)^2: a camera cut or teleport clears cached `all_behind` flags immediately.
+const CUT_DIST_SQ: f32 = 9.0;
+
+struct CullState {
+    of: HashMap<u64, CullMoving>,
+    round: u32,
+    next: u32,
+    tally: Tally,
+    sure: bool,
+    last: Tally,
+    looked: Option<u64>,
+    longest: [u32; 2],
+    tan_half_fov: f32,
+    ended: Option<Instant>,
+    last_back: Option<[f32; 3]>,
+    last_place: Option<[f32; 3]>,
+}
+
+impl CullState {
+    fn round_is_over(&mut self) {
+        (self.sure, self.last) = (self.tally.is_the_cameras(), self.tally);
+        self.tally = Tally::NONE;
+        self.round = self.round.wrapping_add(1);
+        self.next = 0;
+    }
+}
+
+/// Distance-, behind-camera-, and angular-size-aware BLAS refit throttler (`engine::parts::RAY_REFIT_CULL`).
+pub(super) struct RefitCull {
+    from: f32,
+    behind_from: f32,
+    state: Mutex<CullState>,
+    mean: AtomicU32,
+    asked: AtomicU64,
+    rested_far: AtomicU64,
+    rested_behind: AtomicU64,
+    rested_tiny: AtomicU64,
+}
+
+impl RefitCull {
+    pub(super) fn new() -> RefitCull {
+        let from = from_of(std::env::var("XIAOHU_NATIVE_PC_RAY_REFIT_CULL_FROM").ok().as_deref());
+        let behind_from = behind_from_of(std::env::var("XIAOHU_NATIVE_PC_RAY_REFIT_CULL_BEHIND").ok().as_deref());
+        RefitCull::beginning_at(from, behind_from)
+    }
+
+    fn beginning_at(from: f32, behind_from: f32) -> RefitCull {
+        let state = CullState {
+            of: HashMap::new(),
+            round: 0,
+            next: 0,
+            tally: Tally::NONE,
+            sure: false,
+            last: Tally::NONE,
+            looked: None,
+            longest: [0; 2],
+            tan_half_fov: DEFAULT_TAN_HALF_FOV,
+            ended: None,
+            last_back: None,
+            last_place: None,
+        };
+        RefitCull {
+            from,
+            behind_from,
+            state: Mutex::new(state),
+            mean: AtomicU32::new(0),
+            asked: AtomicU64::new(0),
+            rested_far: AtomicU64::new(0),
+            rested_behind: AtomicU64::new(0),
+            rested_tiny: AtomicU64::new(0),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, CullState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Slice of `count` TLAS instances to inspect in frame `now` (up to [`CULL_PIECE`] per frame, one list a frame).
+    pub(super) fn window(&self, now: u64, count: u32) -> Option<(u32, usize)> {
+        let s = &mut *self.state();
+        s.longest[0] = s.longest[0].max(count);
+        if count < LEAST || count < s.longest[1] - s.longest[1] / 4 || s.looked == Some(now) {
+            return None;
+        }
+        s.looked = Some(now);
+        if s.next >= count {
+            s.round_is_over();
+        }
+        Some((s.next, CULL_PIECE.min((count - s.next) as usize)))
+    }
+
+    /// Wakes all behind-camera BLAS entries immediately when the camera turns sharply or cuts to a new place.
+    fn check_camera_cut(s: &mut CullState, back: Option<[f32; 3]>, place: Option<[f32; 3]>) {
+        let turned = match (s.last_back, back) {
+            (Some(a), Some(b)) => dot3(a, b) < TURN_COS,
+            _ => false,
+        };
+        let jumped = match (s.last_place, place) {
+            (Some(a), Some(b)) => {
+                let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                dot3(d, d) > CUT_DIST_SQ
+            }
+            _ => false,
+        };
+        let lost_or_found = s.last_back.is_some() != back.is_some();
+        if turned || jumped || lost_or_found {
+            for m in s.of.values_mut() {
+                m.seen[0].all_behind = false;
+                m.seen[1].all_behind = false;
+            }
+        }
+        s.last_back = back;
+        s.last_place = place;
+    }
+
+    /// Notes the live camera stance once per frame so turns and cuts wake behind-camera BLASes even on frames without a TLAS scan.
+    pub(super) fn note_camera(&self, camera: Option<([f32; 3], [f32; 3], f32)>) {
+        let back = camera.map(|(b, _, _)| b);
+        let place = camera.map(|(_, p, _)| p);
+        let tan_half_fov = camera.map(|(_, _, fov_deg)| (0.5 * fov_deg).to_radians().tan()).filter(|t| t.is_finite() && *t > 0.05);
+        let s = &mut *self.state();
+        Self::check_camera_cut(s, back, place);
+        if let Some(t) = tan_half_fov {
+            s.tan_half_fov = t;
+        }
+    }
+
+    /// Inspects a window of D3D12 instance descriptors using the live camera stance if available.
+    pub(super) fn sees(&self, count: u32, instances: &[[u32; 16]], camera: Option<([f32; 3], [f32; 3], f32)>) {
+        self.sees_with_camera(count, instances, camera);
+    }
+
+    fn sees_with_camera(&self, count: u32, instances: &[[u32; 16]], camera: Option<([f32; 3], [f32; 3], f32)>) {
+        let back = camera.map(|(b, _, _)| b);
+        let place = camera.map(|(_, p, _)| p);
+        let tan_half_fov = camera.map(|(_, _, fov_deg)| (0.5 * fov_deg).to_radians().tan()).filter(|t| t.is_finite() && *t > 0.05);
+        let s = &mut *self.state();
+        Self::check_camera_cut(s, back, place);
+        if let Some(t) = tan_half_fov {
+            s.tan_half_fov = t;
+        }
+        for d in instances {
+            let Some((at, apart, behind, scale)) = instance_metrics(d, back) else {
+                continue;
+            };
+            s.tally.takes(apart);
+            let round = s.round;
+            if let Some(m) = s.of.get_mut(&at) {
+                m.observe(apart, behind, scale, round);
+            }
+        }
+        s.next += instances.len() as u32;
+        if s.next >= count {
+            s.round_is_over();
+        }
+    }
+
+    /// Whether the BLAS `PERFORM_UPDATE` refit at `at` in frame `now` should be skipped.
+    pub(super) fn rests(&self, at: u64, now: u64) -> bool {
+        let s = &mut *self.state();
+        let known = s.sure && s.looked.is_some_and(|l| now.saturating_sub(l) <= LATELY);
+        let (round, tan_half_fov) = (s.round, s.tan_half_fov);
+        let m = s.of.entry(at).or_insert(CullMoving::NEW);
+        let (every, reason) = match m.latest(round) {
+            Some(seen) if known => cull_every(seen, self.from, self.behind_from, tan_half_fov, f32::from_bits(self.mean.load(Relaxed))),
+            _ => (1, Reason::None),
+        };
+        let rests = m.rests(lane(at), now, every);
+        self.asked.fetch_add(1, Relaxed);
+        if rests {
+            match reason {
+                Reason::Far => {
+                    self.rested_far.fetch_add(1, Relaxed);
+                }
+                Reason::Behind => {
+                    self.rested_behind.fetch_add(1, Relaxed);
+                }
+                Reason::Tiny => {
+                    self.rested_tiny.fetch_add(1, Relaxed);
+                }
+                Reason::None => {}
+            }
+        }
+        rests
+    }
+
+    /// A BLAS is built anew at `at`: forget its previous distance/visibility history.
+    pub(super) fn anew(&self, at: u64) {
+        self.state().of.remove(&at);
+    }
+
+    /// Advances frame timing and prunes stale entries.
+    pub(super) fn frame(&self, now: u64) {
+        self.frame_at(now, Instant::now());
+    }
+
+    fn frame_at(&self, now: u64, at: Instant) {
+        let s = &mut *self.state();
+        s.longest = [0, s.longest[0]];
+        if let Some(before) = s.ended.replace(at) {
+            let (took, mean) = (at.saturating_duration_since(before).as_secs_f32().min(0.1), f32::from_bits(self.mean.load(Relaxed)));
+            let mean = if mean > 0.0 { mean + (took - mean) * 0.1 } else { took };
+            self.mean.store(mean.to_bits(), Relaxed);
+        }
+        if now % 512 == 0 {
+            s.of.retain(|_, m| m.asked.saturating_add(FORGOTTEN) > now);
+        }
+    }
+
+    /// Periodic log line for `render/hooks.rs::others_lines`; `None` while unused.
+    pub(super) fn line(&self) -> Option<String> {
+        let asked = self.asked.load(Relaxed);
+        if asked == 0 {
+            return None;
+        }
+        let (far, behind, tiny) = (self.rested_far.load(Relaxed), self.rested_behind.load(Relaxed), self.rested_tiny.load(Relaxed));
+        let rested = far + behind + tiny;
+        let s = self.state();
+        Some(format!(
+            "PC renderer: ray refit cull: {rested} of {asked} refits skipped ({far} far, {behind} behind, {tiny} tiny; from {:.1} m, behind {:.1} m; {} moving; last round {} instances, {} within {NEAR} m, nearest {:.1} m{})",
+            self.from,
+            self.behind_from,
+            s.of.len(),
+            s.last.all,
+            s.last.near,
+            s.last.nearest,
+            if s.sure { "" } else { ": not counted from the camera, so nobody waits" }
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -400,5 +806,141 @@ mod tests {
     #[test]
     fn the_metres_are_a_players_within_reason() {
         assert_eq!([None, Some("25"), Some(" 7.5 "), Some("1"), Some("x"), Some("nan")].map(from_of), [FROM, 25.0, 7.5, FROM, FROM, FROM]);
+    }
+
+    fn instance_at(at: u64, pos: [f32; 3], scale: f32) -> [u32; 16] {
+        let mut d = [0; 16];
+        (d[0], d[5], d[10]) = (scale.to_bits(), scale.to_bits(), scale.to_bits());
+        (d[3], d[7], d[11]) = (pos[0].to_bits(), pos[1].to_bits(), pos[2].to_bits());
+        (d[14], d[15]) = (at as u32, (at >> 32) as u32);
+        d
+    }
+
+    fn whole_cull(c: &RefitCull, all: &[[u32; 16]], camera: Option<([f32; 3], [f32; 3], f32)>, mut now: u64) -> u64 {
+        let round = c.state().round;
+        while c.state().round == round {
+            let (first, many) = c.window(now, all.len() as u32).expect("a look");
+            assert_eq!(c.window(now, all.len() as u32), None, "one a frame");
+            c.sees(all.len() as u32, &all[first as usize..first as usize + many], camera);
+            now += 1;
+        }
+        now
+    }
+
+    fn ready_cull(of: &[u64]) -> RefitCull {
+        let (c, t) = (RefitCull::beginning_at(FROM, BEHIND_FROM), Instant::now());
+        (0..3u8).for_each(|i| c.frame_at(1 + u64::from(i), t + Duration::from_secs_f32(A60TH * f32::from(i))));
+        of.iter().for_each(|&at| assert!(!c.rests(at, 0)));
+        c
+    }
+
+    #[test]
+    fn cull_every_handles_front_behind_tiny_and_fps_cap() {
+        let front = |apart, scale| Seen { apart, all_behind: false, max_scale: scale };
+        let behind = |apart| Seen { apart, all_behind: true, max_scale: 1.0 };
+        assert_eq!(cull_every(front(10.0, 1.0), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, A60TH), (1, Reason::None));
+        assert_eq!(cull_every(front(20.0, 1.0), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, A60TH), (2, Reason::Far));
+        assert_eq!(cull_every(front(35.0, 1.0), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, A60TH), (3, Reason::Far));
+        assert_eq!(cull_every(front(60.0, 1.0), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, A60TH), (4, Reason::Far));
+        assert_eq!(cull_every(front(20.0, 0.1), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, A60TH), (3, Reason::Tiny));
+        assert_eq!(cull_every(front(30.0, 0.05), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, A60TH), (4, Reason::Tiny));
+        assert_eq!(cull_every(behind(5.0), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, A60TH), (1, Reason::None));
+        assert_eq!(cull_every(behind(8.0), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, A60TH), (3, Reason::Behind));
+        assert_eq!(cull_every(behind(15.0), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, A60TH), (4, Reason::Behind));
+        // Unknown frame time disables all throttling; 30-45 fps stays active on far/behind tiers.
+        assert_eq!(cull_every(behind(50.0), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, 0.0), (1, Reason::None));
+        assert_eq!(cull_every(front(20.0, 1.0), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, 1.0 / 30.0), (1, Reason::None));
+        assert_eq!(cull_every(front(60.0, 1.0), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, 1.0 / 35.0), (2, Reason::Far));
+        assert_eq!(cull_every(behind(50.0), 15.0, 6.0, DEFAULT_TAN_HALF_FOV, 1.0 / 30.0), (3, Reason::Behind));
+    }
+
+    #[test]
+    fn cull_behind_margin_keeps_near_camera_plane_full_rate() {
+        let back = [0.0, 0.0, 1.0];
+        let straddling = instance_at(0x1000, [8.0, 0.0, 2.0], 1.0);
+        let clearly_behind = instance_at(0x2000, [0.0, 0.0, 8.0], 1.0);
+        let in_front = instance_at(0x3000, [0.0, 0.0, -8.0], 1.0);
+        assert_eq!(instance_metrics(&straddling, Some(back)).map(|m| m.2), Some(false));
+        assert_eq!(instance_metrics(&clearly_behind, Some(back)).map(|m| m.2), Some(true));
+        assert_eq!(instance_metrics(&in_front, Some(back)).map(|m| m.2), Some(false));
+    }
+
+    #[test]
+    fn cull_multi_instance_front_overrides_behind_and_large_overrides_tiny() {
+        let mut m = CullMoving::NEW;
+        m.observe(10.0, true, 0.1, 4);
+        m.observe(20.0, false, 1.0, 4);
+        assert_eq!(m.latest(4), Some(Seen { apart: 10.0, all_behind: false, max_scale: 1.0 }));
+        // Turning to face an object that was behind in the prior round immediately drops `all_behind`.
+        let mut turned = CullMoving::NEW;
+        turned.observe(10.0, true, 1.0, 4);
+        assert_eq!(turned.latest(4).map(|s| s.all_behind), Some(true));
+        turned.observe(10.0, false, 1.0, 5);
+        assert_eq!(turned.latest(5).map(|s| s.all_behind), Some(false));
+    }
+
+    #[test]
+    fn cull_invalid_or_zero_scale_never_triggers_tiny_cull() {
+        let zero = instance(0x1000, 25.0);
+        assert_eq!(instance_scale(&zero), 1.0);
+        let mut nan_row = instance_at(0x2000, [25.0, 0.0, 0.0], 0.05);
+        nan_row[0] = f32::NAN.to_bits();
+        assert_eq!(instance_scale(&nan_row), 1.0);
+    }
+
+    #[test]
+    fn cull_end_to_end_front_behind_tiny_and_camera_fallback() {
+        let (near_front, near_behind, far_front, tiny_front) = (0x1000, 0x2000, 0x3000, 0x4000);
+        let c = ready_cull(&[near_front, near_behind, far_front, tiny_front]);
+        let cam = Some(([0.0, 0.0, 1.0], [10.0, 20.0, 1.0], 60.0));
+        let mut all: Vec<_> = (0..500u16).map(|i| instance_at(0x10_0000 + u64::from(i) * 256, [f32::from(i), 0.0, -5.0], 1.0)).collect();
+        all[10] = instance_at(near_front, [0.0, 0.0, -8.0], 1.0);
+        all[11] = instance_at(near_behind, [0.0, 0.0, 10.0], 1.0);
+        all[12] = instance_at(far_front, [0.0, 0.0, -60.0], 1.0);
+        all[13] = instance_at(tiny_front, [0.0, 0.0, -20.0], 0.1);
+        let from = whole_cull(&c, &all, cam, 1);
+        assert_eq!(from, 3, "500 instances in two 256-instance frames");
+        let skipped = |at| (from..from + 24).filter(|&now| c.rests(at, now)).count();
+        assert_eq!(skipped(near_front), 0);
+        assert!((15..=17).contains(&skipped(near_behind)));
+        assert!((17..=19).contains(&skipped(far_front)));
+        assert!((15..=17).contains(&skipped(tiny_front)));
+        assert!(c.rested_far.load(Relaxed) > 0 && c.rested_behind.load(Relaxed) > 0 && c.rested_tiny.load(Relaxed) > 0);
+        let line = c.line().expect("log line");
+        assert!(line.contains("behind") && line.contains("far") && line.contains("tiny"), "{line}");
+        // Rebuild clears history.
+        c.anew(near_behind);
+        assert_eq!((from + 24..from + 36).filter(|&now| c.rests(near_behind, now)).count(), 0);
+
+        // Without camera stance, behind-camera object at 10 m stays at full rate.
+        let c_nocam = ready_cull(&[near_behind]);
+        let from2 = whole_cull(&c_nocam, &all, None, 1);
+        assert_eq!((from2..from2 + 24).filter(|&now| c_nocam.rests(near_behind, now)).count(), 0);
+    }
+
+    #[test]
+    fn cull_wakes_behind_camera_blases_immediately_on_turn_or_cut() {
+        let near_behind = 0x2000;
+        let c = ready_cull(&[near_behind]);
+        let cam = Some(([0.0, 0.0, 1.0], [10.0, 20.0, 1.0], 60.0));
+        let mut all: Vec<_> = (0..500u16).map(|i| instance_at(0x10_0000 + u64::from(i) * 256, [f32::from(i), 0.0, -5.0], 1.0)).collect();
+        all[11] = instance_at(near_behind, [0.0, 0.0, 10.0], 1.0);
+        let from = whole_cull(&c, &all, cam, 1);
+        assert!((from..from + 12).filter(|&now| c.rests(near_behind, now)).count() > 0, "behind camera rests while steady");
+        // 180-degree flick immediately wakes behind-camera BLASes without waiting for a 5-frame TLAS rescan.
+        c.note_camera(Some(([0.0, 0.0, -1.0], [10.0, 20.0, 1.0], 60.0)));
+        assert_eq!((from + 12..from + 20).filter(|&now| c.rests(near_behind, now)).count(), 0);
+
+        // Same for a >3 m camera cut/teleport.
+        let c2 = ready_cull(&[near_behind]);
+        let from2 = whole_cull(&c2, &all, cam, 1);
+        assert!((from2..from2 + 12).filter(|&now| c2.rests(near_behind, now)).count() > 0);
+        c2.note_camera(Some(([0.0, 0.0, 1.0], [50.0, 20.0, 1.0], 60.0)));
+        assert_eq!((from2 + 12..from2 + 20).filter(|&now| c2.rests(near_behind, now)).count(), 0);
+    }
+
+    #[test]
+    fn cull_thresholds_parse_within_bounds() {
+        assert_eq!([None, Some("10"), Some(" 4.5 "), Some("1"), Some("x"), Some("nan")].map(behind_from_of), [BEHIND_FROM, 10.0, 4.5, BEHIND_FROM, BEHIND_FROM, BEHIND_FROM]);
     }
 }

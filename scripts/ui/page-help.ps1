@@ -48,6 +48,7 @@ Add-NuEnglish @{
     'help.saves.last'   = 'Last copy: {0}.'
     'help.saves.never'  = 'No copy yet.'
     'help.saves.go'     = 'Back up now'
+    'help.saves.manage' = 'Open / Import'
     'help.saves.busy'   = 'Copying your saves...'
     'help.saves.done'   = 'Done. Your saves are copied.'
     'help.saves.none'   = 'There are no saves yet, so there is nothing to copy.'
@@ -76,6 +77,7 @@ Add-NuEnglish @{
     'help.new.tune.text' = 'Finds the settings that suit this PC by itself. You just play.'
     'help.new.all'      = 'All changes'
     'help.about'        = 'About'
+    'help.about.more'   = 'Shortcuts & folder'
     'help.about.version' = 'Version {0}.'
     'help.about.unknown' = 'The version of this copy is not known.'
     'help.about.go'     = 'Look for an update'
@@ -113,18 +115,20 @@ function Get-NuHelpXaml {
     <StackPanel Style="{StaticResource NuPageBody}">
       <StackPanel x:Name="NuHelpHome">
         <TextBlock x:Name="NuHelpTitle" Style="{StaticResource NuH1}" Text="@@help.title@@"/>
-        <TextBlock x:Name="NuHelpPick" Style="{StaticResource NuMuted}" Margin="0,2,0,16" Text="@@help.pick@@"/>
-        <UniformGrid x:Name="NuHelpTiles" Columns="3" Margin="0,0,-16,0">
-          <Border Style="{StaticResource NuCard}" Margin="0,0,16,16">
+        <TextBlock x:Name="NuHelpPick" Style="{StaticResource NuMuted}" Margin="0,2,0,16" Text="@@help.pick@@" Visibility="Collapsed"/>
+        <Grid x:Name="NuHelpTiles" Margin="0,12,-16,0">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <Border x:Name="NuHelpWrongCard" Grid.Row="0" Grid.Column="0" Style="{StaticResource NuCard}" Margin="0,0,16,16">
             <DockPanel>
               <Button x:Name="NuHelpFocus" DockPanel.Dock="Bottom" Style="{StaticResource NuBtnAccent}" HorizontalAlignment="Left" Margin="0,12,0,0" Content="@@help.wrong.go@@"/>
               <StackPanel>
                 <TextBlock Style="{StaticResource NuH2}" Text="@@help.wrong@@"/>
-                <TextBlock x:Name="NuHelpWrongText" Style="{StaticResource NuMuted}" Margin="0,6,0,0" Text="@@help.wrong.text@@"/>
+                <TextBlock x:Name="NuHelpWrongText" Style="{StaticResource NuMuted}" Margin="0,6,0,0" Text="@@help.wrong.text@@" Visibility="Collapsed"/>
               </StackPanel>
             </DockPanel>
           </Border>
-          <Border Style="{StaticResource NuCard}" Margin="0,0,16,16">
+          <Border Grid.Row="0" Grid.Column="1" Style="{StaticResource NuCard}" Margin="0,0,16,16">
             <DockPanel>
               <Button x:Name="NuHelpKeysBtn" DockPanel.Dock="Bottom" Style="{StaticResource NuBtn}" HorizontalAlignment="Left" Margin="0,12,0,0" Content="@@help.keys.go@@"/>
               <StackPanel>
@@ -138,34 +142,37 @@ function Get-NuHelpXaml {
               </StackPanel>
             </DockPanel>
           </Border>
-          <Border Style="{StaticResource NuCard}" Margin="0,0,16,16">
+          <Border x:Name="NuHelpSavesCard" Grid.Row="0" Grid.Column="2" Style="{StaticResource NuCard}" Margin="0,0,16,16">
             <DockPanel>
-              <Button x:Name="NuHelpSavesBtn" DockPanel.Dock="Bottom" Style="{StaticResource NuBtn}" HorizontalAlignment="Left" Margin="0,12,0,0" Content="@@help.saves.go@@"/>
+              <WrapPanel DockPanel.Dock="Bottom" Margin="0,12,0,-6">
+                <Button x:Name="NuHelpSavesBtn" Style="{StaticResource NuBtn}" Margin="0,0,8,6" Content="@@help.saves.go@@"/>
+                <Button x:Name="NuHelpSavesManageBtn" Style="{StaticResource NuBtnGhost}" Margin="0,0,0,6" Content="@@help.saves.manage@@"/>
+              </WrapPanel>
               <StackPanel>
                 <TextBlock Style="{StaticResource NuH2}" Text="@@help.saves@@"/>
-                <TextBlock x:Name="NuHelpSavesText" Style="{StaticResource NuMuted}" Margin="0,6,0,0" Text="@@help.saves.text@@"/>
+                <TextBlock x:Name="NuHelpSavesText" Style="{StaticResource NuMuted}" Margin="0,6,0,0"/>
               </StackPanel>
             </DockPanel>
           </Border>
-          <Border Style="{StaticResource NuCard}" Margin="0,0,16,16">
+          <Border x:Name="NuHelpStepsCard" Grid.Row="1" Grid.Column="0" Style="{StaticResource NuCard}" Margin="0,0,16,16">
             <DockPanel>
               <Button x:Name="NuHelpStepsBtn" DockPanel.Dock="Bottom" Style="{StaticResource NuBtn}" HorizontalAlignment="Left" Margin="0,12,0,0" Content="@@help.steps.go@@"/>
               <StackPanel>
                 <TextBlock Style="{StaticResource NuH2}" Text="@@help.steps@@"/>
-                <TextBlock x:Name="NuHelpStepsText" Style="{StaticResource NuMuted}" Margin="0,6,0,0" Text="@@help.steps.text@@"/>
+                <TextBlock x:Name="NuHelpStepsText" Style="{StaticResource NuMuted}" Margin="0,6,0,0" Text="@@help.steps.text@@" Visibility="Collapsed"/>
               </StackPanel>
             </DockPanel>
           </Border>
-          <Border Style="{StaticResource NuCard}" Margin="0,0,16,16">
+          <Border x:Name="NuHelpNewCard" Grid.Row="1" Grid.Column="1" Style="{StaticResource NuCard}" Margin="0,0,16,16">
             <DockPanel>
               <Button x:Name="NuHelpNewBtn" DockPanel.Dock="Bottom" Style="{StaticResource NuBtn}" HorizontalAlignment="Left" Margin="0,12,0,0" Content="@@help.new.go@@"/>
               <StackPanel>
                 <TextBlock x:Name="NuHelpNewTitle" Style="{StaticResource NuH2}" Text="@@help.new@@"/>
-                <TextBlock x:Name="NuHelpNewText" Style="{StaticResource NuMuted}" Margin="0,6,0,0" Text="@@help.new.text@@"/>
+                <TextBlock x:Name="NuHelpNewText" Style="{StaticResource NuMuted}" Margin="0,6,0,0" Text="@@help.new.text@@" Visibility="Collapsed"/>
               </StackPanel>
             </DockPanel>
           </Border>
-          <Border Style="{StaticResource NuCard}" Margin="0,0,16,16">
+          <Border Grid.Row="1" Grid.Column="2" Style="{StaticResource NuCard}" Margin="0,0,16,16">
             <DockPanel>
               <Button x:Name="NuHelpAboutBtn" DockPanel.Dock="Bottom" Style="{StaticResource NuBtn}" HorizontalAlignment="Left" Margin="0,12,0,0" Content="@@help.about.go@@"/>
               <StackPanel>
@@ -174,13 +181,13 @@ function Get-NuHelpXaml {
               </StackPanel>
             </DockPanel>
           </Border>
-        </UniformGrid>
+        </Grid>
         <WrapPanel Margin="-17,-4,0,0">
           <Button x:Name="NuHelpVideosBtn" Style="{StaticResource NuBtnGhost}" Margin="0,0,8,8" Content="@@help.videos@@"/>
           <Button x:Name="NuHelpPhotosBtn" Style="{StaticResource NuBtnGhost}" Margin="0,0,8,8" Content="@@help.photos@@"/>
           <Button x:Name="NuHelpPcBtn" Style="{StaticResource NuBtnGhost}" Margin="0,0,8,8" Content="@@help.pc@@"/>
           <Button x:Name="NuHelpTrophiesBtn" Style="{StaticResource NuBtnGhost}" Margin="0,0,8,8" Content="@@help.trophies@@"/>
-          <Button x:Name="NuHelpMoreBtn" Style="{StaticResource NuBtnGhost}" Margin="0,0,8,8" Content="@@help.about@@"/>
+          <Button x:Name="NuHelpMoreBtn" Style="{StaticResource NuBtnGhost}" Margin="0,0,8,8" Content="@@help.about.more@@"/>
           <Button x:Name="NuHelpSupportBtn" Style="{StaticResource NuBtnGhost}" Margin="0,0,8,8" Visibility="Collapsed"/>
         </WrapPanel>
       </StackPanel>
@@ -200,8 +207,8 @@ function Get-NuHelpXaml {
               </WrapPanel>
             </StackPanel>
           </Border>
-          <TextBlock Style="{StaticResource NuH2}" Text="@@help.fix@@"/>
-          <TextBlock Style="{StaticResource NuMuted}" Margin="0,2,0,10" Text="@@help.fix.text@@"/>
+          <TextBlock x:Name="NuHelpFixHead" Style="{StaticResource NuH2}" Margin="0,0,0,10" Text="@@help.fix@@"/>
+          <TextBlock x:Name="NuHelpFixText" Style="{StaticResource NuMuted}" Margin="0,2,0,10" Text="@@help.fix.text@@" Visibility="Collapsed"/>
           <WrapPanel>
             <Button x:Name="NuHelpFixLook" Style="{StaticResource NuBtn}" Margin="0,0,10,10" Content="@@help.fix.look@@"/>
             <Button x:Name="NuHelpFixReady" Style="{StaticResource NuBtnAccent}" Margin="0,0,10,10" Visibility="Collapsed" Content="@@help.fix.ready@@"/>
@@ -516,7 +523,7 @@ function Invoke-NuHelpDo([string]$What) {
         'copy' { [void](Invoke-OldClick 'RepCopy') }
         'look' { if (Get-Command Start-Readings -ErrorAction SilentlyContinue) { Start-Readings } }
         'ready' { [void](Invoke-OldClick 'ReadyStartBtn') }
-        'prepare' { [void](Invoke-OldClick 'PreloadBtn') }
+        'prepare' { if ("$($script:Engine)" -eq 'native' -and (Get-Command Start-NativeGame -ErrorAction SilentlyContinue)) { Start-NativeGame -First 'shaders' } else { [void](Invoke-OldClick 'PreloadBtn') } }
         'check' { [void](Invoke-OldClick 'CheckBtn') }
         'logs' { if (Get-Command Open-Logs -ErrorAction SilentlyContinue) { Open-Logs } }
         'guide' { if (Get-Command Open-Guide -ErrorAction SilentlyContinue) { Open-Guide } }
@@ -551,7 +558,7 @@ function Connect-NuHelp {
     $H.Stamp = ''; $H.Dirty = $true
     # Which button does what. One handler serves them all: the button's Tag says it.
     $does = @{
-        NuHelpFocus = 'report'; NuHelpKeysBtn = 'view-Keys'; NuHelpSavesBtn = 'backup'; NuHelpStepsBtn = 'guide'; NuHelpNewBtn = 'view-New'; NuHelpAboutBtn = 'update'
+        NuHelpFocus = 'report'; NuHelpKeysBtn = 'view-Keys'; NuHelpSavesBtn = 'backup'; NuHelpSavesManageBtn = 'view-Saves'; NuHelpStepsBtn = 'guide'; NuHelpNewBtn = 'view-New'; NuHelpAboutBtn = 'update'
         NuHelpPcBtn = 'view-Pc'; NuHelpTrophiesBtn = 'trophies'; NuHelpMoreBtn = 'view-About'; NuHelpBack = 'back'; NuHelpVideosBtn = 'videos'; NuHelpPhotosBtn = 'photos'; NuHelpSupportBtn = 'view-Support'; NuHelpSupportGo = 'support'
         NuHelpWrongCopy = 'copy'; NuHelpWrongAgain = 'report'; NuHelpFixLook = 'look'; NuHelpFixReady = 'ready'; NuHelpFixPrepare = 'prepare'; NuHelpFixLogs = 'logs'
         NuHelpFixCheck = 'check'; NuHelpFixPc = 'view-Pc'; NuHelpKeysGuide = 'kbm'
@@ -566,6 +573,15 @@ function Connect-NuHelp {
         $b.Tag = [string]$does[$name]
         $b.Add_Click({ param($pressed, $e) Invoke-NuHelpDo ([string]$pressed.Tag) })
     }
+    Set-NuHelpTip $nu.NuHelpTitle (Get-NuText 'help.pick')
+    foreach ($pair in @(@('NuHelpWrongCard', 'NuHelpFocus', 'help.wrong.text'), @('NuHelpSavesCard', 'NuHelpSavesBtn', 'help.saves.text'), @('NuHelpStepsCard', 'NuHelpStepsBtn', 'help.steps.text'), @('NuHelpNewCard', 'NuHelpNewBtn', 'help.new.text'))) {
+        $tip = Get-NuText $pair[2]
+        Set-NuHelpTip $nu[$pair[0]] $tip
+        Set-NuHelpTip $nu[$pair[1]] $tip
+    }
+    Set-NuHelpTip $nu.NuHelpSavesManageBtn (Get-NuText 'help.saves.text')
+    $fixTip = Get-NuText 'help.fix.text'
+    foreach ($n in 'NuHelpFixHead', 'NuHelpFixLook', 'NuHelpFixReady', 'NuHelpFixPrepare', 'NuHelpFixLogs', 'NuHelpFixCheck', 'NuHelpFixPc') { Set-NuHelpTip $nu[$n] $fixTip }
     # (The face was built again, in another language: today's list of trophies is put into the new place.)
     if ($H.View -eq 'Trophies') { $H.View = '' }
 }
@@ -611,10 +627,24 @@ function Update-NuHelp {
     Set-NuHelpSeen $nu.NuHelpView ([bool]$view)
     foreach ($v in @($H.Views)) { Set-NuHelpSeen $nu["NuHelpView$v"] ($v -eq $view) }
     $cols = if ($script:NuSmall) { 2 } else { 3 }
-    if ($nu.NuHelpTiles.Columns -ne $cols) { $nu.NuHelpTiles.Columns = $cols }
-    # (A small window: the tiles keep their names and buttons and lose their second lines.)
-    foreach ($n in 'NuHelpWrongText', 'NuHelpStepsText', 'NuHelpNewText', 'NuHelpKeysLine', 'NuHelpSavesText', 'NuHelpAboutText', 'NuHelpPick') { Set-NuHelpSeen $nu[$n] (-not $script:NuSmall) }
-    $nu.NuHelpTitle.Margin = New-Object Windows.Thickness(0, 0, 0, $(if ($script:NuSmall) { 12 } else { 0 }))
+    if ($nu.NuHelpTiles.ColumnDefinitions.Count -ne $cols) {
+        $nu.NuHelpTiles.ColumnDefinitions.Clear()
+        for ($c = 0; $c -lt $cols; $c++) {
+            $cd = New-Object Windows.Controls.ColumnDefinition
+            $cd.Width = New-Object Windows.GridLength(1, [Windows.GridUnitType]::Star)
+            [void]$nu.NuHelpTiles.ColumnDefinitions.Add($cd)
+        }
+        $idx = 0
+        foreach ($ch in $nu.NuHelpTiles.Children) {
+            [Windows.Controls.Grid]::SetRow($ch, [int][Math]::Floor($idx / $cols))
+            [Windows.Controls.Grid]::SetColumn($ch, $idx % $cols)
+            $idx++
+        }
+    }
+    # Explanations live in the shared help card; states stay visible (dropped only in a small window).
+    foreach ($n in 'NuHelpWrongText', 'NuHelpStepsText', 'NuHelpNewText', 'NuHelpPick', 'NuHelpFixText') { Set-NuHelpSeen $nu[$n] $false }
+    foreach ($n in 'NuHelpKeysLine', 'NuHelpAboutText') { Set-NuHelpSeen $nu[$n] (-not $script:NuSmall) }
+    $nu.NuHelpTitle.Margin = New-Object Windows.Thickness(0, 0, 0, 0)
 
     # The tiles.
     $ver = [string]$F.Version
@@ -622,12 +652,15 @@ function Update-NuHelp {
     $about = if ($ver) { Get-NuText 'help.about.version' @($ver) } else { Get-NuText 'help.about.unknown' }
     Set-NuHelpText $nu.NuHelpAboutText $about
     $last = if ($saves -and $saves.Last) { Get-NuText 'help.saves.last' @(([datetime]$saves.Last).ToString('g')) } elseif ($saves) { Get-NuText 'help.saves.never' } else { '' }
-    Set-NuHelpText $nu.NuHelpSavesText ((@((Get-NuText 'help.saves.text'), $last) | Where-Object { $_ }) -join ' ')
+    Set-NuHelpText $nu.NuHelpSavesText $last
+    Set-NuHelpSeen $nu.NuHelpSavesText ([bool]$last -and -not $script:NuSmall)
     $canBackup = [bool]$F.CanBackup -and -not $F.BackupBusy
     foreach ($n in 'NuHelpSavesBtn', 'NuHelpSavesAgain') { if ($nu[$n].IsEnabled -ne $canBackup) { $nu[$n].IsEnabled = $canBackup } }
-    foreach ($n in 'NuHelpAboutDesktop', 'NuHelpAboutStart', 'NuHelpSavesFolder', 'NuHelpSavesZip', 'NuHelpSavesOld', 'NuHelpFixReady', 'NuHelpFixPrepare') {
+    foreach ($n in 'NuHelpAboutDesktop', 'NuHelpAboutStart', 'NuHelpSavesFolder', 'NuHelpSavesZip', 'NuHelpSavesOld', 'NuHelpFixReady') {
         if ($nu[$n].IsEnabled -eq [bool]$F.ReadOnly) { $nu[$n].IsEnabled = -not $F.ReadOnly }
     }
+    $canPrep = -not [bool]$F.ReadOnly -and -not [bool]$script:EngineBusy
+    if ($nu.NuHelpFixPrepare.IsEnabled -ne $canPrep) { $nu.NuHelpFixPrepare.IsEnabled = $canPrep }
     Set-NuHelpSeen $nu.NuHelpTrophiesBtn ([bool]$F.Trophies)
     Set-NuHelpSeen $nu.NuHelpAboutTrophies ([bool]$F.Trophies)
     # Support: the last of the quiet buttons, there while today's launcher has the address.
@@ -735,7 +768,7 @@ function Test-NuHelp([scriptblock]$check) {
     foreach ($k in @($H.Keys)) { $was[$k] = $H[$k] }
     $press = { param($el) $el.RaiseEvent((New-Object Windows.RoutedEventArgs -ArgumentList ([Windows.Controls.Primitives.ButtonBase]::ClickEvent))) }
     try {
-        $names = 'NuHelpRoot', 'NuHelpScroll', 'NuHelpHome', 'NuHelpTiles', 'NuHelpFocus', 'NuHelpKeysBtn', 'NuHelpSavesBtn', 'NuHelpStepsBtn', 'NuHelpNewBtn', 'NuHelpAboutBtn', 'NuHelpPcBtn', 'NuHelpTrophiesBtn',
+        $names = 'NuHelpRoot', 'NuHelpScroll', 'NuHelpHome', 'NuHelpTiles', 'NuHelpFocus', 'NuHelpKeysBtn', 'NuHelpSavesBtn', 'NuHelpSavesManageBtn', 'NuHelpStepsBtn', 'NuHelpNewBtn', 'NuHelpAboutBtn', 'NuHelpPcBtn', 'NuHelpTrophiesBtn',
             'NuHelpMoreBtn', 'NuHelpView', 'NuHelpBack', 'NuHelpViewTitle', 'NuHelpWrongSaid', 'NuHelpWrongReport', 'NuHelpWrongCopy', 'NuHelpWrongAgain', 'NuHelpFixLook', 'NuHelpFixReady', 'NuHelpFixPrepare',
             'NuHelpFixLogs', 'NuHelpFixCheck', 'NuHelpFixPc', 'NuHelpKeysGuide', 'NuHelpSavesSaid', 'NuHelpSavesFacts', 'NuHelpSavesAgain', 'NuHelpSavesShow', 'NuHelpSavesOpen', 'NuHelpSavesCopies',
             'NuHelpSavesFolder', 'NuHelpSavesZip', 'NuHelpSavesOld', 'NuHelpSavesOut', 'NuHelpNewAll', 'NuHelpAboutVersion', 'NuHelpAboutUpdate', 'NuHelpAboutDesktop', 'NuHelpAboutStart', 'NuHelpAboutFolder',
@@ -749,7 +782,7 @@ function Test-NuHelp([scriptblock]$check) {
         $H.View = ''; $H.Dirty = $true; $H.Stamp = ''
         $threw = ''
         try { Update-NuHelp } catch { $threw = $_.Exception.Message }
-        & $check (-not $threw -and $nu.NuHelpHome.Visibility -eq 'Visible' -and $nu.NuHelpView.Visibility -ne 'Visible' -and $nu.NuHelpTiles.Children.Count -eq 6 -and $nu.NuHelpAboutText.Text -ceq (Get-NuText 'help.about.unknown') -and $nu.NuHelpSavesText.Text -ceq (Get-NuText 'help.saves.text') -and -not $nu.NuHelpSavesBtn.IsEnabled) "page Help: before anything is read the six tiles stand and no number is made up ($threw)"
+        & $check (-not $threw -and $nu.NuHelpHome.Visibility -eq 'Visible' -and $nu.NuHelpView.Visibility -ne 'Visible' -and $nu.NuHelpTiles.Children.Count -eq 6 -and $nu.NuHelpAboutText.Text -ceq (Get-NuText 'help.about.unknown') -and $nu.NuHelpSavesText.Visibility -eq 'Collapsed' -and [Windows.Automation.AutomationProperties]::GetHelpText($nu.NuHelpSavesBtn) -ceq (Get-NuText 'help.saves.text') -and -not $nu.NuHelpSavesBtn.IsEnabled) "page Help: before anything is read the six tiles stand and no number is made up ($threw)"
 
         # With facts: the version and the last copy on the tiles.
         $H.Facts = Get-NuHelpSample; $H.Dirty = $true
@@ -809,6 +842,22 @@ function Test-NuHelp([scriptblock]$check) {
         & $check (-not $missed.Count) "page Help: report, copy, look again, get what is missing, prepare, what the game wrote, the check, both guides, update, all changes, both shortcuts, the folder, the four of the saves, the old saves, the trophies and the copy each call today's launcher ($($missed -join ', '))"
         & $check ($told.ViewAfterReport -ceq 'Wrong' -and $told.ViewAfterTrophies -ceq 'Trophies') "page Help: the report and the trophies open their views ($($told.ViewAfterReport), $($told.ViewAfterTrophies))"
         & $check ($told.WhilePlaying -ceq 'playing' -and $told.AfterCopy -ceq 'done|the copy|Saves' -and @($told.Calls | Where-Object { $_ -like 'background:*' }).Count -eq 1) "page Help: no copy of the saves while a game runs; else one copy, off the window's thread, and the view says where it is ($($told.WhilePlaying); $($told.AfterCopy))"
+        # Open / Import opens the Saves view directly without firing a backup; Prepare shaders runs Native shader prep on Native.
+        $mends = @{ Backup = 0; NativeFirst = '' }
+        $wasEng = $script:Engine
+        try {
+            Show-NuHelpView ''
+            & {
+                function Start-NuHelpBackup { $mends.Backup++ }
+                function Start-NativeGame([string]$First = '') { $mends.NativeFirst = $First }
+                & $press $nu.NuHelpSavesManageBtn
+                $mends.SavesView = [string]$H.View
+                $script:Engine = 'native'
+                & $press $nu.NuHelpFixPrepare
+            }
+        } finally { $script:Engine = $wasEng }
+        $helpTips = ($nu.NuHelpWrongText.Visibility -eq 'Collapsed') -and ([Windows.Automation.AutomationProperties]::GetHelpText($nu.NuHelpFocus) -ceq (Get-NuText 'help.wrong.text'))
+        & $check ($mends.SavesView -ceq 'Saves' -and $mends.Backup -eq 0 -and $mends.NativeFirst -ceq 'shaders' -and $helpTips) "page Help: Open/Import opens Saves without a backup, Prepare shaders runs Native prep on Native, and tile explanations live in the shared card ($($mends.SavesView)/$($mends.Backup)/$($mends.NativeFirst)/$helpTips)"
 
         # The views, and back.
         $H.Facts = Get-NuHelpSample; $H.Backup = $null

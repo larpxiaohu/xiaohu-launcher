@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::Instant;
 
-use crate::engine::parts::GI_CHECK_REST;
+use crate::engine::parts::{GI_CACHE_SPREAD, GI_CHECK_REST};
 use super::plan::Source;
 
 /// The title's per-frame schedule budget (cells per kind of work).
@@ -62,6 +62,8 @@ const CHECK_REST_HZ: u32 = 10;
 const CHECK_REST_SETTLE_US: u64 = 2_000_000;
 /// Hold window after a `probe_rest` cache wake (`Step::Calm`/`Lamp`/`Held`) so recording threads for that frame run full checks.
 const WAKE_HOLD_US: u64 = 67_000;
+/// Default steady per-run cell budget for [`GI_CACHE_SPREAD`] (128 cells per work kind = one 256-cell renewal spread across two active runs).
+const SPREAD_CELLS_DEFAULT: u32 = 128;
 
 /// Compute program hashes (verified in `xiaohu-native-pack` and the engine's shader table).
 const CHECK_HITS: u64 = 0x5a51_983c_7d66_607b; // CS_IrradianceCache_ShadeVerify
@@ -419,6 +421,149 @@ pub(super) fn line() -> Option<String> {
     format_line(counts, check_rest_hz())
 }
 
+/// Telemetry for [`GI_CACHE_SPREAD`] schedule budget spreading: `[hits_spread, hits_full, surf_spread, surf_full, guarded]`.
+static SPREAD_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn parse_spread_cells(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().filter(|cells| (LEAST..BUDGET).contains(cells))
+}
+
+fn spread_cells_from(raw: Option<&str>) -> u32 {
+    raw.and_then(parse_spread_cells).unwrap_or(SPREAD_CELLS_DEFAULT)
+}
+
+fn spread_cells() -> u32 {
+    static CELLS: OnceLock<u32> = OnceLock::new();
+    *CELLS.get_or_init(|| {
+        let cells = spread_cells_from(std::env::var("XIAOHU_NATIVE_GI_SPREAD_CELLS").ok().as_deref());
+        tracing::info!(
+            cells,
+            "PC renderer: gi_cache_spread spreads steady GI schedule renewals to {cells} cells/run with 1-in-2 cache cap (XIAOHU_NATIVE_PC_GI_CACHE_SPREAD=1)"
+        );
+        cells
+    })
+}
+
+/// Wall-clock settle and active-run stride tracker for [`GI_CACHE_SPREAD`], staying warm across live `XIAOHU_NATIVE_PC_PARTS` turns.
+#[derive(Debug)]
+struct SpreadSettle {
+    last_frame: Option<u64>,
+    last_us: u64,
+    settle_until: u64,
+    settled: bool,
+    /// Smoothed engine frames per active cache run, in 1/8-frame units (`8` = every frame, `16` = 1 in 2).
+    stride_x8: u32,
+}
+
+impl SpreadSettle {
+    const fn new() -> Self {
+        Self { last_frame: None, last_us: 0, settle_until: 0, settled: false, stride_x8: 8 }
+    }
+
+    fn ready(&mut self, frame: u64, now_us: u64) -> bool {
+        match self.last_frame {
+            Some(last) if last == frame => return self.settled,
+            Some(last) if frame < last && last - frame <= LATE_MOST => return self.settled,
+            Some(last) if frame > last => {
+                let took_us = now_us.saturating_sub(self.last_us) / (frame - last);
+                let step_x8 = (frame - last).min(8) as u32 * 8;
+                self.last_frame = Some(frame);
+                self.last_us = now_us;
+                if took_us >= LONG_US {
+                    self.settle_until = now_us.saturating_add(CHECK_REST_SETTLE_US);
+                    self.settled = false;
+                    self.stride_x8 = 8;
+                    return false;
+                }
+                self.stride_x8 = (self.stride_x8 * 7 + step_x8) / 8;
+            }
+            _ => {
+                self.last_frame = Some(frame);
+                self.last_us = now_us;
+                self.settle_until = now_us.saturating_add(CHECK_REST_SETTLE_US);
+                self.settled = false;
+                self.stride_x8 = 8;
+                return false;
+            }
+        }
+        self.settled = now_us >= self.settle_until;
+        self.settled
+    }
+}
+
+/// Keeps effective world-GI turnover at or above [`LEAST`] (96) cells per engine frame so ~20,000 active hit cells never exceed the 255-frame forced-renewal
+/// age cap, and stands down altogether while `REST_SLOW_EVEN` already paces `probe_rest` below 39 fps.
+fn effective_spread_cells(cells: u32, stride_x8: u32, slow_even: bool) -> Option<u32> {
+    if slow_even {
+        return None;
+    }
+    let floor = (u64::from(LEAST) * u64::from(stride_x8.max(8))).div_ceil(8) as u32;
+    let eff = cells.max(floor);
+    (eff < BUDGET).then_some(eff)
+}
+
+fn spread_cells_for(cache: usize, hash: u64, frame: u64) -> Option<u32> {
+    if !super::light::rays() {
+        return None;
+    }
+    let cells = spread_cells();
+    let active = GI_CACHE_SPREAD.on();
+    let now_us = crate::engine::beats::now_us();
+    static SETTLE: Mutex<SpreadSettle> = Mutex::new(SpreadSettle::new());
+    let (settled, stride_x8) = {
+        let mut s = SETTLE.lock().unwrap_or_else(|e| e.into_inner());
+        (s.ready(frame, now_us), s.stride_x8)
+    };
+    let eff_cells = effective_spread_cells(cells, stride_x8, crate::engine::beats::slow_even_active());
+    let guarded = !settled
+        || eff_cells.is_none()
+        || crate::script_watch::cutscene_plays()
+        || crate::engine::is_looked_at_closely()
+        || woken_recently(now_us, crate::engine::beats::caches_woke_us());
+    if !active {
+        return None;
+    }
+    let base = cache * 2;
+    if guarded {
+        SPREAD_COUNTS[base + 1].fetch_add(1, Relaxed);
+        SPREAD_COUNTS[4].fetch_add(1, Relaxed);
+        return None;
+    }
+    let eff = eff_cells?;
+    SPREAD_COUNTS[base].fetch_add(1, Relaxed);
+    static SAID: [Once; 2] = [const { Once::new() }; 2];
+    SAID[cache].call_once(|| {
+        tracing::info!(
+            program = format_args!("{hash:016x}"),
+            cells = eff,
+            "PC renderer: gi_cache_spread reduced steady GI schedule budget (first time)"
+        );
+    });
+    Some(eff)
+}
+
+fn format_spread_line([hits_s, hits_f, surf_s, surf_f, guarded]: [u64; 5], [gap_rested, gap_due]: [u64; 2], cells: u32) -> Option<String> {
+    let total_h = hits_s + hits_f;
+    let total_s = surf_s + surf_f;
+    if total_h + total_s + gap_rested + gap_due == 0 {
+        return None;
+    }
+    let guard = if guarded > 0 { format!(", guarded {guarded}") } else { String::new() };
+    Some(format!(
+        "PC renderer: gi_cache_spread ({cells} cells/run, 1-in-2 steady): gap rested {gap_rested} ({gap_due} due), schedule spread hits {hits_s}/{total_h}, surfaces {surf_s}/{total_s}{guard} (XIAOHU_NATIVE_PC_GI_CACHE_SPREAD=0: not)"
+    ))
+}
+
+/// Periodic report line for [`GI_CACHE_SPREAD`] (called from `render/hooks.rs::others_lines`).
+pub(super) fn spread_line() -> Option<String> {
+    let counts = SPREAD_COUNTS.each_ref().map(|n| n.swap(0, Relaxed));
+    let gap = crate::engine::probe_rest::take_spread_gap();
+    if counts.iter().sum::<u64>() + gap[0] + gap[1] == 0 {
+        return None;
+    }
+    format_spread_line(counts, gap, spread_cells())
+}
+
 /// Whether an indirect compute dispatch for `hash` is a GI `ShadeVerify` check that is not due
 /// yet and should be left out. Always `false` when neither [`GI_CHECK_REST`] nor
 /// `XIAOHU_NATIVE_GI_CHECK_HZ` is active, or when RT is off.
@@ -452,7 +597,13 @@ pub(super) fn skip_check(hash: u64, frame: u64) -> bool {
 /// Reduced schedule cell budget for `hash` at `frame`, or `None` when `hash` is not a GI schedule,
 /// no pacing switch is active, RT is off, or the title's own `BUDGET` applies.
 pub(super) fn cells_for(hash: u64, frame: u64) -> Option<u32> {
-    let _ = schedule_cache(hash)?;
+    let cache = schedule_cache(hash)?;
+    if GI_CACHE_SPREAD.is_asked_for() {
+        let spread = spread_cells_for(cache, hash, frame);
+        if GI_CACHE_SPREAD.on() {
+            return spread;
+        }
+    }
     let hz = cache_hz();
     let limit = if hash == SCHED_SURFACES { surface_cells() } else { None };
     if hz.is_none() && limit.is_none() {
@@ -750,5 +901,33 @@ mod tests {
             format_line([70, 140, 70, 140, 12], 10).as_deref(),
             Some("PC renderer: gi_check_rest (10 Hz): hits skipped 140/210 (67%), surfaces skipped 140/210 (67%) (guarded 12)"),
         );
+    }
+
+    #[test]
+    fn gi_cache_spread_settles_parses_bounds_and_formats_log_line() {
+        assert_eq!(spread_cells_from(None), SPREAD_CELLS_DEFAULT);
+        assert_eq!(spread_cells_from(Some("160")), 160);
+        for bad in ["", "0", "95", "256", "abc"] {
+            assert_eq!(spread_cells_from(Some(bad)), SPREAD_CELLS_DEFAULT, "{bad}");
+        }
+        let mut s = SpreadSettle::new();
+        for i in 0..90u64 {
+            assert!(!s.ready(i, i * 22_222), "startup settle frame {i}");
+        }
+        assert!(s.ready(95, 95 * 22_222), "settled past 2 s");
+        assert!(s.ready(94, 95 * 22_222 + 500), "small out-of-order recording frame stays settled");
+        // Pause/load gap resets the 2 s settle window.
+        let after = 95 * 22_222 + LONG_US + 10_000;
+        assert!(!s.ready(96, after));
+        assert!(s.ready(200, after + CHECK_REST_SETTLE_US + 1_000));
+        assert_eq!(format_spread_line([0; 5], [0; 2], 128), None);
+        let text = format_spread_line([200, 20, 200, 20, 40], [55, 145], 128).unwrap();
+        assert!(text.contains("128 cells/run") && text.contains("gap rested 55 (145 due)") && text.contains("hits 200/220"), "{text}");
+        // Under REST_SLOW_EVEN (15-26 Hz caches) or >= 3-frame stride (90+ fps), spread stands down to keep turnover below the 255-frame cap.
+        assert_eq!(effective_spread_cells(128, 8, true), None);
+        assert_eq!(effective_spread_cells(128, 8, false), Some(128));
+        assert_eq!(effective_spread_cells(128, 12, false), Some(144));
+        assert_eq!(effective_spread_cells(128, 16, false), Some(192));
+        assert_eq!(effective_spread_cells(128, 24, false), None);
     }
 }

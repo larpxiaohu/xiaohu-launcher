@@ -28,6 +28,7 @@ use super::parts::MODELS_BY_PIXELS;
 use super::tree_quality::{DRAW, DRAW_ALT};
 
 const AREA_SWITCH: &str = "XIAOHU_NATIVE_MODELS_BY_PIXELS_AREA";
+const MAX_PX_SWITCH: &str = "XIAOHU_NATIVE_MODELS_BY_PIXELS_MAX_PX";
 
 /// Switches that hook the same selector or group slots and ask for farther or blended detail.
 const CONFLICTS: [&str; 7] = [
@@ -89,6 +90,8 @@ const MAX_PARTS: usize = 64;
 const AREA_DEFAULT: f32 = 1.0;
 const AREA_MIN: f32 = 0.25;
 const AREA_MAX: f32 = 4.0;
+const MAX_PX_MIN: f32 = 16.0;
+const MAX_PX_MAX: f32 = 240.0;
 const NEXT_AREA: f32 = 16.0;
 const MIN_SHARE: f32 = 0.35;
 const HALF_FOV_DEG: f32 = 25.0;
@@ -113,8 +116,10 @@ struct ModelCopy([u8; MODEL_SIZE]);
 #[derive(Clone, Copy, Debug)]
 struct View {
     lines: u32,
+    out_lines: u32,
     world_scale: f32,
     area: f32,
+    max_px: f32,
     blend: f32,
     epoch: u32,
 }
@@ -221,9 +226,12 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static SCALAR_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static DRAWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 static AREA: AtomicU32 = AtomicU32::new(AREA_DEFAULT.to_bits());
+static MAX_PX: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static CUTSCENE: AtomicBool = AtomicBool::new(false);
 static BLEND: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static LAST_LINES: AtomicU32 = AtomicU32::new(0);
+static OUT_LINES: AtomicU32 = AtomicU32::new(0);
+static LAST_EPOCH_OUT: AtomicU32 = AtomicU32::new(0);
 static LOOKED: AtomicU32 = AtomicU32::new(0);
 /// Packed `(epoch: u16, drawn_lines: u16, world_scale: f32)` so hot-path threads read all three atomically.
 static SNAPSHOT: AtomicU64 = AtomicU64::new(0);
@@ -269,16 +277,38 @@ fn clamp_world_scale(raw: f32) -> f32 {
     if raw.is_finite() && raw > 0.0 { raw.clamp(0.25, 4.0) } else { 1.0 }
 }
 
-/// Parses `XIAOHU_NATIVE_MODELS_BY_PIXELS_AREA` (`0.25..=4.0`, default `1.0`).
-fn parse_area(raw: Option<&str>) -> f32 {
-    let Some(raw) = raw else { return AREA_DEFAULT };
+/// Parses `XIAOHU_NATIVE_MODELS_BY_PIXELS_AREA` (`0.25..=4.0`, default `fallback`).
+fn parse_area_with(raw: Option<&str>, fallback: f32) -> f32 {
+    let Some(raw) = raw else { return fallback };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return AREA_DEFAULT;
+        return fallback;
     }
     match trimmed.parse::<f32>() {
         Ok(v) if v.is_finite() && v > 0.0 => v.clamp(AREA_MIN, AREA_MAX),
-        _ => AREA_DEFAULT,
+        _ => fallback,
+    }
+}
+
+#[cfg(test)]
+fn parse_area(raw: Option<&str>) -> f32 {
+    parse_area_with(raw, AREA_DEFAULT)
+}
+
+/// Parses `XIAOHU_NATIVE_MODELS_BY_PIXELS_MAX_PX` (`0`/`off`: unguarded; `16..=240` display px: never shorten while
+/// the object's projected diameter exceeds this many display pixels).
+fn parse_max_px(raw: Option<&str>, fallback: f32) -> f32 {
+    let Some(raw) = raw else { return fallback };
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return fallback;
+    }
+    if matches!(trimmed.as_str(), "0" | "off" | "none" | "false" | "no") {
+        return 0.0;
+    }
+    match trimmed.parse::<f32>() {
+        Ok(v) if v.is_finite() && v > 0.0 => v.clamp(MAX_PX_MIN, MAX_PX_MAX),
+        _ => fallback,
     }
 }
 
@@ -337,6 +367,7 @@ fn bounds_fit(center: [f32; 3], radius: f32, min: [f32; 3], max: [f32; 3]) -> bo
 
 /// Computes new unscaled end distances for levels `0..last`, or `None` when anything in the model is odd.
 /// Leaves the model alone if `last == 0`; clamps `last` to `3`.
+#[cfg(test)]
 fn compute_ends(
     radius: f32,
     ends: [f32; 4],
@@ -345,6 +376,23 @@ fn compute_ends(
     drawn_lines: u32,
     world_scale: f32,
     area: f32,
+) -> Option<[f32; 4]> {
+    compute_ends_guarded(radius, ends, triangles, last, drawn_lines, world_scale, area, 0, 0.0)
+}
+
+/// As [`compute_ends`], plus an optional display-pixel object-height guard (`max_px`): never pulls a transition closer
+/// than the distance at which the object's bounding-sphere diameter shrinks to `max_px` output pixels.
+#[allow(clippy::too_many_arguments)]
+fn compute_ends_guarded(
+    radius: f32,
+    ends: [f32; 4],
+    triangles: [u32; 4],
+    last: usize,
+    drawn_lines: u32,
+    world_scale: f32,
+    area: f32,
+    out_lines: u32,
+    max_px: f32,
 ) -> Option<[f32; 4]> {
     if last == 0 || drawn_lines == 0 || !radius.is_finite() || radius <= 0.0 || !area.is_finite() || area <= 0.0 {
         return None;
@@ -366,8 +414,15 @@ fn compute_ends(
         }
     }
     let scale = clamp_world_scale(world_scale);
-    let p = drawn_lines as f32 / (2.0 * HALF_FOV_DEG.to_radians().tan());
-    let near_floor = 3.0 * radius + 2.0;
+    let fov_denom = 2.0 * HALF_FOV_DEG.to_radians().tan();
+    let p = drawn_lines as f32 / fov_denom;
+    let size_floor = if max_px.is_finite() && max_px > 0.0 && out_lines > 0 {
+        let p_out = out_lines as f32 / fov_denom;
+        2.0 * radius * p_out / max_px
+    } else {
+        0.0
+    };
+    let near_floor = (3.0 * radius + 2.0).max(size_floor);
     let mut out = ends;
     for i in 0..last {
         let sharp = radius * p * (std::f32::consts::TAU / (triangles[i] as f32 * area)).sqrt();
@@ -639,7 +694,7 @@ unsafe fn lookup_ratios<const N: usize>(cache: &Cache<N>, counts: &Counts, mesh:
     }
     // SAFETY: by contract, non-null level pointers up to `last` are readable title levels.
     let computed = unsafe { walk_model(levels, last) }.and_then(|tris| {
-        let new_ends = compute_ends(radius, orig_ends, tris, last, view.lines, view.world_scale, view.area)?;
+        let new_ends = compute_ends_guarded(radius, orig_ends, tris, last, view.lines, view.world_scale, view.area, view.out_lines, view.max_px)?;
         let mut ratios = [RATIO_ONE; 3];
         let mut deltas = [0u16; 3];
         for i in 0..last {
@@ -797,7 +852,7 @@ unsafe extern "win64" fn selector(
     let active = MODELS_BY_PIXELS.works() && !CUTSCENE.load(Relaxed);
     let (epoch, lines, world_scale) = unpack_snapshot(SNAPSHOT.load(Relaxed));
     let blend = f32::from_bits(BLEND.load(Relaxed));
-    let view = View { lines, world_scale, area: f32::from_bits(AREA.load(Relaxed)), blend, epoch };
+    let view = View { lines, out_lines: OUT_LINES.load(Relaxed), world_scale, area: f32::from_bits(AREA.load(Relaxed)), max_px: f32::from_bits(MAX_PX.load(Relaxed)), blend, epoch };
     let base = BASE.load(Acquire);
     let frame_scale = if active && lines > 0 && blend > 0.0 && base != 0 && COUNTS.now.load(Relaxed) {
         // SAFETY: verified aligned update/render frame scale float in mapped retail image.
@@ -841,7 +896,7 @@ unsafe extern "win64" fn distances<const SLOT: usize>(obj: Ptr, out: *mut [f32; 
         return last;
     }
     let last_idx = last as usize;
-    let view = View { lines, world_scale, area: f32::from_bits(AREA.load(Relaxed)), blend, epoch };
+    let view = View { lines, out_lines: OUT_LINES.load(Relaxed), world_scale, area: f32::from_bits(AREA.load(Relaxed)), max_px: f32::from_bits(MAX_PX.load(Relaxed)), blend, epoch };
     // SAFETY: `mesh` is the drawable's live LOD group.
     let (ratios, _, _, _) = unsafe { lookup_ratios(&CACHE, &COUNTS, mesh, last_idx, view) };
     if ratios[..last_idx].iter().all(|&r| r == RATIO_ONE) {
@@ -876,19 +931,28 @@ pub(crate) fn frame() {
     BLEND.store(blend.to_bits(), Relaxed);
     let looks = LOOKED.fetch_add(1, Relaxed).is_multiple_of(LOOKS);
     COUNTS.now.store(looks, Relaxed);
-    if (looks || LAST_LINES.load(Relaxed) == 0)
-        && let Some(lines) = drawn_lines(crate::settings::output(), crate::render::upscaler::drawn_part())
-    {
-        LAST_LINES.store(lines, Relaxed);
+    if looks || LAST_LINES.load(Relaxed) == 0 {
+        let out = crate::settings::output();
+        if let Some((_, h)) = out.filter(|&(w, h)| w > 0 && h > 0) {
+            OUT_LINES.store(h, Relaxed);
+        }
+        if let Some(lines) = drawn_lines(out, crate::render::upscaler::drawn_part()) {
+            LAST_LINES.store(lines, Relaxed);
+        }
     }
     let lines = LAST_LINES.load(Relaxed).min(u32::from(u16::MAX)) as u16;
+    let out_lines = OUT_LINES.load(Relaxed);
     let base = BASE.load(Acquire);
     // SAFETY: verified aligned world draw-distance scale float in mapped retail image.
     let world_scale = if base != 0 { clamp_world_scale(unsafe { read_f32_global(base, WORLD_SCALE) }) } else { 1.0 };
     let area_bits = AREA.load(Relaxed);
     let prev = SNAPSHOT.load(Relaxed);
     let (prev_epoch, prev_lines, prev_scale) = unpack_snapshot(prev);
-    let next = next_epoch(prev_epoch as u16, (prev_lines as u16, prev_scale.to_bits(), area_bits), (lines, world_scale.to_bits(), area_bits));
+    let out_changed = LAST_EPOCH_OUT.swap(out_lines, Relaxed) != out_lines;
+    let mut next = next_epoch(prev_epoch as u16, (prev_lines as u16, prev_scale.to_bits(), area_bits), (lines, world_scale.to_bits(), area_bits));
+    if out_changed && next == prev_epoch as u16 {
+        next = next.wrapping_add(1);
+    }
     if next != prev_epoch as u16 {
         SNAPSHOT.store(pack_snapshot(next, lines, world_scale), Relaxed);
     }
@@ -978,12 +1042,19 @@ pub(super) unsafe fn install(base: usize) {
         MODELS_BY_PIXELS.is_not(&format!("+{SCALAR:#x} is not the code expected"));
         return;
     }
-    let area = parse_area(std::env::var(AREA_SWITCH).ok().as_deref());
-    let lines = drawn_lines(crate::settings::output(), crate::render::upscaler::drawn_part()).unwrap_or(0);
+    let tiny = crate::settings::optimised::tiny_plan();
+    let area = parse_area_with(std::env::var(AREA_SWITCH).ok().as_deref(), tiny.map_or(AREA_DEFAULT, |p| p.pixel_area));
+    let max_px = parse_max_px(std::env::var(MAX_PX_SWITCH).ok().as_deref(), tiny.map_or(0.0, |p| p.max_px));
+    let out = crate::settings::output();
+    let out_lines = out.map_or(0, |(_, h)| h);
+    let lines = drawn_lines(out, crate::render::upscaler::drawn_part()).unwrap_or(0);
     // SAFETY: reading aligned world draw-distance scale in mapped idle retail image.
     let world_scale = clamp_world_scale(unsafe { read_f32_global(base, WORLD_SCALE) });
     BASE.store(base, Release);
     AREA.store(area.to_bits(), Release);
+    MAX_PX.store(max_px.to_bits(), Release);
+    OUT_LINES.store(out_lines, Relaxed);
+    LAST_EPOCH_OUT.store(out_lines, Relaxed);
     LAST_LINES.store(lines, Relaxed);
     SNAPSHOT.store(pack_snapshot(1, lines.min(u32::from(u16::MAX)) as u16, world_scale), Release);
     let _ = crate::script_watch::cutscene_plays();
@@ -1003,7 +1074,13 @@ pub(super) unsafe fn install(base: usize) {
         MODELS_BY_PIXELS.is_not(&format!("+{SCALAR:#x}: {why}"));
         return;
     }
-    MODELS_BY_PIXELS.is_there(&format!("models take their next level sooner once triangles shrink below {area:.2} drawn px"));
+    if max_px > 0.0 {
+        MODELS_BY_PIXELS.is_there(&format!(
+            "models under {max_px:.0} display px take their next level sooner once triangles shrink below {area:.2} drawn px ({MAX_PX_SWITCH})"
+        ));
+    } else {
+        MODELS_BY_PIXELS.is_there(&format!("models take their next level sooner once triangles shrink below {area:.2} drawn px"));
+    }
 }
 
 #[cfg(test)]
@@ -1032,6 +1109,36 @@ mod tests {
         assert_eq!(clamp_world_scale(10.0), 4.0);
         assert_eq!(clamp_world_scale(f32::NAN), 1.0);
         assert_eq!(clamp_world_scale(0.0), 1.0);
+    }
+
+    #[test]
+    fn size_guard_keeps_near_and_middle_trees_and_buildings_at_full_distance() {
+        // 10 m tall palm/tree (radius 5 m, 35k -> 6k tris, console LOD0 ends at 75 m):
+        // without size guard at 1440p DLSS Q (960 drawn lines) and area 1.5 it would drop to ~56 m;
+        // with max_px = 48 display px its floor is ~322 m (1440p) / ~483 m (4K), so it stays at 75 m.
+        let palm_ends = [75.0, 150.0, 0.0, 0.0];
+        let palm_tris = [35_000, 6_000, 0, 0];
+        let unguarded = compute_ends_guarded(5.0, palm_ends, palm_tris, 1, 960, 1.0, 1.5, 1440, 0.0).unwrap();
+        assert!(unguarded[0] < 60.0, "expected unguarded drop, got {}", unguarded[0]);
+        assert_eq!(compute_ends_guarded(5.0, palm_ends, palm_tris, 1, 960, 1.0, 1.5, 1440, 48.0), Some(palm_ends));
+        assert_eq!(compute_ends_guarded(5.0, palm_ends, palm_tris, 1, 1440, 1.0, 1.5, 2160, 48.0), Some(palm_ends));
+
+        // 18 m building facade (radius 9 m, 80k -> 15k tris, console LOD0 ends at 90 m): untouched at 1440p and 4K.
+        let front_ends = [90.0, 180.0, 0.0, 0.0];
+        let front_tris = [80_000, 15_000, 0, 0];
+        assert_eq!(compute_ends_guarded(9.0, front_ends, front_tris, 1, 960, 1.0, 1.5, 1440, 48.0), Some(front_ends));
+        assert_eq!(compute_ends_guarded(9.0, front_ends, front_tris, 1, 1440, 1.0, 1.5, 2160, 48.0), Some(front_ends));
+
+        // 0.8 m street prop (radius 0.4 m, 3k -> 400 tris, console LOD0 ends at 70 m):
+        // simplifies smoothly once under 48 display px (~25.7 m at 1440p, ~38.6 m at 4K).
+        let prop_ends = [70.0, 140.0, 0.0, 0.0];
+        let prop_tris = [3_000, 400, 0, 0];
+        let p1440 = compute_ends_guarded(0.4, prop_ends, prop_tris, 1, 960, 1.0, 1.5, 1440, 48.0).unwrap();
+        let p4k = compute_ends_guarded(0.4, prop_ends, prop_tris, 1, 1440, 1.0, 1.5, 2160, 48.0).unwrap();
+        assert!((p1440[0] - 25.73).abs() < 0.2, "expected ~25.7 m at 1440p, got {}", p1440[0]);
+        assert!((p4k[0] - 38.60).abs() < 0.2, "expected ~38.6 m at 4K, got {}", p4k[0]);
+        assert_eq!(p1440[1], 140.0);
+        assert_eq!(p4k[1], 140.0);
     }
 
     #[test]
@@ -1395,7 +1502,7 @@ mod tests {
         let snapshot_before = model.0;
         let cache = Cache::<64>::new();
         let counts = Counts::new();
-        let view = View { lines: 832, world_scale: 1.0, area: 1.0, blend: 1.0, epoch: 1 };
+        let view = View { lines: 832, out_lines: 0, world_scale: 1.0, area: 1.0, max_px: 0.0, blend: 1.0, epoch: 1 };
         let (mut index, mut fade) = (0u32, 0i32);
 
         // Active on a dense prop at 70 m: stock chooses level 0 (< 100 m), ours chooses level 1 (> ~50 m).
@@ -1458,7 +1565,7 @@ mod tests {
         let model = make_model(1.0, [lvl0.ptr(), lvl1.ptr(), lvl2.ptr(), 0], [100.0, 200.0, 400.0, 0.0]);
         let cache = Cache::<64>::new();
         let counts = Counts::new();
-        let view = View { lines: 832, world_scale: 1.0, area: 1.0, blend: 1.0, epoch: 1 };
+        let view = View { lines: 832, out_lines: 0, world_scale: 1.0, area: 1.0, max_px: 0.0, blend: 1.0, epoch: 1 };
         let (mut index, mut fade) = (0u32, 0i32);
 
         // Fixed-LOD (`bits` in `4..=6`, including wrapped `shift == 32`) forwards without touching `mesh` or counters.
@@ -1548,6 +1655,12 @@ mod tests {
         assert_eq!(parse_area(Some(" 0.5 ")), 0.5);
         assert_eq!(parse_area(Some("0.1")), 0.25);
         assert_eq!(parse_area(Some("8")), 4.0);
+        assert_eq!(parse_max_px(None, 48.0), 48.0);
+        assert_eq!(parse_max_px(Some("0"), 48.0), 0.0);
+        assert_eq!(parse_max_px(Some("off"), 48.0), 0.0);
+        assert_eq!(parse_max_px(Some("8"), 0.0), 16.0);
+        assert_eq!(parse_max_px(Some("999"), 0.0), 240.0);
+        assert_eq!(parse_max_px(Some("64"), 0.0), 64.0);
         for bad in ["", "0", "-1", "nan", "abc"] {
             assert_eq!(parse_area(Some(bad)), 1.0, "{bad}");
         }

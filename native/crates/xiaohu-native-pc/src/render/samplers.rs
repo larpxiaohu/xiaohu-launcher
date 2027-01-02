@@ -26,12 +26,14 @@ pub(super) const CAP: u8 = 1;
 pub(super) const CALM: u8 = 2;
 pub(super) const SEEN: u8 = 4;
 pub(super) const SPEED: u8 = 8;
+pub(super) const NATIVE: u8 = 16;
+pub(super) const SPEED_FREE: u8 = 32;
 /// The engine's un-sharpened `D3D12_SAMPLER_DESC` words plus the bits of its upscaler bias word (`described[12]`).
 type Origin = [u32; 14];
 
 pub(super) struct Samplers {
     numbers: Numbers<Desc>,
-    /// Engine-own origins when live parts (`ANISO_CAP`, `CALM_MIP`, `ANISO_SEEN` or `ANISO_AT_SPEED`) are in place; `None` otherwise so default runs allocate nothing.
+    /// Engine-own origins when live parts (`ANISO_CAP`, `CALM_MIP`, `ANISO_SEEN`, `ANISO_AT_SPEED` or `NATIVE_SAMPLERS`) are in place; `None` otherwise so default runs allocate nothing.
     origins: Option<Numbers<Origin>>,
     /// Texels an anisotropic sampler takes at least, and whether those that only mix two levels become such ones.
     finer: (u32, bool),
@@ -49,6 +51,10 @@ pub(super) struct Samplers {
     seen: Option<Seen>,
     /// Live cap on anisotropic filtering while moving at driving speed (`ANISO_AT_SPEED`; `None`: part not in place).
     aniso_speed: Option<u32>,
+    /// Live native-size sampler policy (`NATIVE_SAMPLERS`; `None`: part not in place).
+    native: Option<NativeConfig>,
+    /// Standalone driving-speed sampler policy (`ANISO_SPEED_FREE`; `None`: part not in place).
+    speed_free: Option<SpeedFreeConfig>,
 }
 
 /// What the part `ANISO_SEEN` goes by.
@@ -65,15 +71,17 @@ impl Samplers {
         let calm_mip = calm_mip_wanted();
         let seen = aniso_seen_wanted();
         let aniso_speed = aniso_speed_wanted();
-        let origins = (aniso_cap.is_some() || calm_mip > 0.0 || seen.is_some() || aniso_speed.is_some()).then(|| Numbers::new(ROOM));
-        Samplers { numbers: Numbers::new(ROOM), origins, finer: finer(), bias, follows: follows(), calm, aniso_cap, calm_mip, seen, aniso_speed }
+        let native = native_wanted();
+        let speed_free = speed_free_wanted();
+        let origins = (aniso_cap.is_some() || calm_mip > 0.0 || seen.is_some() || aniso_speed.is_some() || native.is_some() || speed_free.is_some()).then(|| Numbers::new(ROOM));
+        Samplers { numbers: Numbers::new(ROOM), origins, finer: finer(), bias, follows: follows(), calm, aniso_cap, calm_mip, seen, aniso_speed, native, speed_free }
     }
 
     /// With `ANISO_SEEN` in place, for the tests of the heaps.
     #[cfg(test)]
     pub(super) fn for_a_turn() -> Samplers {
         let seen = Some(Seen { marks: true, but: Vec::new() });
-        Samplers { numbers: Numbers::new(8), origins: Some(Numbers::new(8)), finer: (16, true), bias: || None, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen, aniso_speed: None }
+        Samplers { numbers: Numbers::new(8), origins: Some(Numbers::new(8)), finer: (16, true), bias: || None, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen, aniso_speed: None, native: None, speed_free: None }
     }
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
@@ -114,6 +122,36 @@ impl Samplers {
         self.aniso_speed.is_some()
     }
 
+    /// Whether native-size sampler filtering (`NATIVE_SAMPLERS`) is in place.
+    pub(super) fn has_native(&self) -> bool {
+        self.native.is_some()
+    }
+
+    /// Whether standalone speed-adaptive anisotropy (`ANISO_SPEED_FREE`) is in place.
+    pub(super) fn has_speed_free(&self) -> bool {
+        self.speed_free.is_some()
+    }
+
+    /// How `NATIVE_SAMPLERS` classifies `r` at live `part`: `(reverted_non_surface, capped_surface, calmed_mip)`.
+    pub(super) fn native_effect(&self, r: &Record, part: Option<f32>) -> (bool, bool, bool) {
+        let Some(cfg) = self.native else {
+            return (false, false, false);
+        };
+        let Some((raw, second)) = (r[0] == TAG).then(|| self.origin(r)).flatten() else {
+            return (false, false, false);
+        };
+        let base = sharpened(raw, self.finer);
+        let reverted = !is_surface(&raw, second, cfg.marks) && (base.Filter != raw.Filter || base.MaxAnisotropy != raw.MaxAnisotropy);
+        let capped_surf = !reverted && {
+            let d = capped(raw, cfg.aniso, self.finer);
+            d.Filter != base.Filter || d.MaxAnisotropy < base.MaxAnisotropy
+        };
+        let eff_second = if self.follows && second.is_finite() && second != 0.0 { part.map_or(second, second_at) } else { second };
+        let native_scale = part.or(cfg.start_part).is_some_and(|p| p >= NATIVE_SCALE_MIN);
+        let calmed = (self.bias)().is_none() && cfg.calm > 0.0 && native_scale && calmer(eff_second, cfg.calm) > eff_second;
+        (reverted, capped_surf, calmed)
+    }
+
     /// Whether samplers need to be tracked by slot for live updates (either size changes or live parts).
     pub(super) fn has_live(&self) -> bool {
         self.follows || self.has_parts()
@@ -147,30 +185,40 @@ impl Samplers {
         ))
     }
 
-    /// What a record's sampler is in place `slot` for live `part` (if size changed) while the parts of `on` work ([`CAP`], [`CALM`], [`SEEN`], [`SPEED`]).
+    /// What a record's sampler is in place `slot` for live `part` (if size changed) while the parts of `on` work ([`CAP`], [`CALM`], [`SEEN`], [`SPEED`], [`NATIVE`]).
     /// `None`: this record has no live rewrite for the given state.
     pub(super) fn live(&self, slot: u32, r: &Record, part: Option<f32>, on: u8) -> Option<Desc> {
         if r[0] != TAG {
             return None;
         }
         if let Some((raw, second)) = self.origin(r) {
-            let back = on & SEEN != 0 && self.seen.as_ref().is_some_and(|seen| !seen.keeps(slot, &raw, second));
+            let native = self.native.filter(|_| on & NATIVE != 0);
+            let speed_free = self.speed_free.filter(|_| on & SPEED_FREE != 0);
+            let back = (on & SEEN != 0 && self.seen.as_ref().is_some_and(|seen| !seen.keeps(slot, &raw, second)))
+                || native.is_some_and(|cfg| !is_surface(&raw, second, cfg.marks))
+                || speed_free.is_some_and(|cfg| !is_surface(&raw, second, cfg.marks));
             let finer = if back { (0, false) } else { self.finer };
-            let cap = match (
+            let cap = [
                 self.aniso_cap.filter(|_| on & CAP != 0),
                 self.aniso_speed.filter(|_| on & SPEED != 0),
-            ) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
-            };
+                native.map(|cfg| cfg.aniso),
+                speed_free.map(|cfg| cfg.cap),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let d = match cap {
                 Some(cap) => capped(raw, cap, finer),
                 None => sharpened(raw, finer),
             };
             let eff_second = if self.follows && second.is_finite() && second != 0.0 { part.map_or(second, second_at) } else { second };
             let base_calm = (self.calm)();
-            let eff_calm = if on & CALM != 0 && self.calm_mip > 0.0 { base_calm.max(self.calm_mip) } else { base_calm };
+            let native_calm = native
+                .filter(|cfg| cfg.calm > 0.0 && part.or(cfg.start_part).is_some_and(|p| p >= NATIVE_SCALE_MIN))
+                .map_or(0.0, |cfg| cfg.calm);
+            let eff_calm = base_calm
+                .max(if on & CALM != 0 && self.calm_mip > 0.0 { self.calm_mip } else { 0.0 })
+                .max(native_calm);
             let out = match (self.bias)() {
                 Some(bias) => moved(d, bias),
                 None => for_its_upscaler(d, calmer(eff_second, eff_calm)),
@@ -521,7 +569,9 @@ pub(super) fn tracks_speed() -> bool {
             || crate::engine::parts::POST_AT_SPEED.wanted()
             || crate::engine::parts::MIRROR_DRY_AT_SPEED.wanted()
             || crate::engine::parts::MIRROR_TURN.wanted()
+            || crate::engine::parts::MIRROR_WIDE.wanted()
             || crate::engine::parts::GATHER_PACE.wanted()
+            || crate::engine::parts::ANISO_SPEED_FREE.wanted()
     });
     SPEED_CFG.get().is_some()
         || crate::engine::parts::MOTION_REST.is_in_place()
@@ -603,13 +653,19 @@ pub(super) fn speed_line() -> Option<String> {
     ))
 }
 
+/// Whether the engine marks material samplers via `described[12]`: only while upscaling (`part < 0.999`), so native-scale `1.0`
+/// (DLAA / FSR Native AA, where `second_at(1.0) == 0.0`) never drops unmarked clamped decals or truck writing to 1x trilinear.
+fn aniso_seen_marks(part: Option<f32>) -> bool {
+    part.is_some_and(|p| p < 0.999)
+}
+
 /// `XIAOHU_NATIVE_ANISO_SEEN=1` (part `aniso_seen`, off by default): only samplers that read surfaces get the samples of `XIAOHU_NATIVE_ANISO`
 /// ([`Seen::keeps`]), all others are what the title asks for. `XIAOHU_NATIVE_ANISO_SEEN_BUT=<number>[,...]`, for measuring: so are those in these places.
 fn aniso_seen_wanted() -> Option<Seen> {
     if !crate::engine::parts::ANISO_SEEN.wanted() {
         return None;
     }
-    let marks = super::upscaler::part().is_some_and(|p| p < 0.999);
+    let marks = aniso_seen_marks(super::upscaler::part());
     let but = places_of(&std::env::var("XIAOHU_NATIVE_ANISO_SEEN_BUT").unwrap_or_default());
     crate::engine::parts::ANISO_SEEN.is_there(&format!(
         "only samplers of surfaces take many samples; the engine {} those of its materials in this run; as the title asks in places {but:?} too (XIAOHU_NATIVE_ANISO_SEEN_BUT)",
@@ -622,26 +678,214 @@ fn places_of(said: &str) -> Vec<u32> {
     said.split(',').filter_map(|n| n.trim().parse().ok()).collect()
 }
 
+/// Whether sampler `d` (with engine upscaler bias `second`) reads a surface seen at a slant (`marks`: whether the engine marks material samplers).
+fn is_surface(d: &D3D12_SAMPLER_DESC, second: f32, marks: bool) -> bool {
+    let edges = [d.AddressU, d.AddressV];
+    // The title wants several samples itself, or marks it as one of its materials' (decals and writing past whose edges there is nothing are among those).
+    if d.Filter.0 & 0x40 != 0 || second.is_finite() && second != 0.0 {
+        return true;
+    }
+    // A colour past the edges is a map's, and with less than a level to go through there is nothing a slant could blur.
+    if edges.contains(&D3D12_TEXTURE_ADDRESS_MODE_BORDER) || d.MaxLOD - d.MinLOD < 1.0 {
+        return false;
+    }
+    // Tables and atlases end at their edges; what repeats in one direction at least is a surface. (Without marks nothing tells a decal from a table.)
+    !marks || edges.iter().any(|e| [D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR].contains(e))
+}
+
 impl Seen {
     /// Whether the sampler in place `slot` reads what a player sees at a slant, as far as it says so itself. (Who uses it cannot be told where it is written: the
     /// title's programs name its samplers by number, the same ones in draws and in what lights the hits of rays. All else in compute names the level it
     /// reads, and that takes one sample whatever the sampler says.) In doubt it does: nobody is to see the difference.
     fn keeps(&self, slot: u32, d: &D3D12_SAMPLER_DESC, second: f32) -> bool {
-        let edges = [d.AddressU, d.AddressV];
-        if self.but.contains(&slot) {
-            return false;
-        }
-        // The title wants several samples itself, or marks it as one of its materials' (decals and writing past whose edges there is nothing are among those).
-        if d.Filter.0 & 0x40 != 0 || second.is_finite() && second != 0.0 {
-            return true;
-        }
-        // A colour past the edges is a map's, and with less than a level to go through there is nothing a slant could blur.
-        if edges.contains(&D3D12_TEXTURE_ADDRESS_MODE_BORDER) || d.MaxLOD - d.MinLOD < 1.0 {
-            return false;
-        }
-        // Tables and atlases end at their edges; what repeats in one direction at least is a surface. (Without marks nothing tells a decal from a table.)
-        !self.marks || edges.iter().any(|e| [D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR].contains(e))
+        !self.but.contains(&slot) && is_surface(d, second, self.marks)
     }
+}
+
+/// Default surface anisotropy cap for `NATIVE_SAMPLERS` (8x instead of forced 16x).
+const NATIVE_ANISO_DEFAULT: u32 = 8;
+/// Default mip bias softening for `NATIVE_SAMPLERS` at native/near-native scale (`>= 95%`, DLAA).
+const NATIVE_CALM_DEFAULT: f32 = 0.5;
+/// Render scale threshold at or above which `NATIVE_SAMPLERS` softens the engine's `-1.0` upscaler mip bias.
+const NATIVE_SCALE_MIN: f32 = 0.95;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NativeConfig {
+    aniso: u32,
+    calm: f32,
+    marks: bool,
+    start_part: Option<f32>,
+}
+
+impl NativeConfig {
+    fn parse(aniso: Option<&str>, calm: Option<&str>, start_part: Option<f32>) -> NativeConfig {
+        let aniso = aniso.and_then(|s| s.trim().parse::<u32>().ok()).map_or(NATIVE_ANISO_DEFAULT, |n| n.min(16));
+        let calm = calm
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|n| n.is_finite())
+            .map_or(NATIVE_CALM_DEFAULT, |n| n.clamp(0.0, 1.0));
+        NativeConfig { aniso, calm, marks: start_part.is_some(), start_part }
+    }
+}
+
+static NATIVE_CFG: OnceLock<NativeConfig> = OnceLock::new();
+static NATIVE_FRAMES_ON: AtomicU64 = AtomicU64::new(0);
+static NATIVE_FRAMES_ON_TOTAL: AtomicU64 = AtomicU64::new(0);
+static NATIVE_FRAMES: AtomicU64 = AtomicU64::new(0);
+static NATIVE_FRAMES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static NATIVE_SWAPS: AtomicU64 = AtomicU64::new(0);
+/// `[total_slots, capped_surface, reverted_non_surface, calmed_mip]`.
+static NATIVE_SLOTS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// `XIAOHU_NATIVE_SAMPLERS=1` (part `native_samplers`, off by default): keeps non-surface dynamic samplers at the title's own filtering
+/// (including at DLAA `1.0` scale, where the engine still marks material samplers with `-1.0`), caps surface anisotropy at
+/// `XIAOHU_NATIVE_SAMPLERS_ANISO` (default 8), and at native scale (`>= 95%`, DLAA) softens the engine's `-1.0` upscaler mip bias by
+/// `XIAOHU_NATIVE_SAMPLERS_CALM` (default 0.5, leaving `-0.5` so ray-traced glass stays clear). Takes turns live without stalls or a new pack.
+fn native_wanted() -> Option<NativeConfig> {
+    if !crate::engine::parts::NATIVE_SAMPLERS.wanted() {
+        return None;
+    }
+    let var = |name| std::env::var(name).ok();
+    let cfg = NativeConfig::parse(
+        var("XIAOHU_NATIVE_SAMPLERS_ANISO").as_deref(),
+        var("XIAOHU_NATIVE_SAMPLERS_CALM").as_deref(),
+        super::upscaler::part(),
+    );
+    let _ = NATIVE_CFG.set(cfg);
+    crate::engine::parts::NATIVE_SAMPLERS.is_there(&format!(
+        "native samplers: surface cap {}x, non-surface engine-own (marks={}), calm +{:.2} at scale >= {:.2} (start {:?}; XIAOHU_NATIVE_SAMPLERS_ANISO, _CALM)",
+        cfg.aniso, cfg.marks, cfg.calm, NATIVE_SCALE_MIN, cfg.start_part
+    ));
+    Some(cfg)
+}
+
+/// Counts one frame while `NATIVE_SAMPLERS` is in place (`active`: not held off by turns or Photo Mode).
+pub(super) fn native_frame(active: bool) {
+    NATIVE_FRAMES.fetch_add(1, Relaxed);
+    if active {
+        NATIVE_FRAMES_ON.fetch_add(1, Relaxed);
+    }
+}
+
+/// Records the current slot classification counts for `NATIVE_SAMPLERS` (and whether a live heap swap just occurred).
+pub(super) fn native_note_slots(total: u32, capped: u32, reverted: u32, calmed: u32, swapped: bool) {
+    for (dst, val) in NATIVE_SLOTS.iter().zip([total, capped, reverted, calmed]) {
+        dst.store(val, Relaxed);
+    }
+    if swapped {
+        NATIVE_SWAPS.fetch_add(1, Relaxed);
+    }
+}
+
+fn format_native_line(cfg: NativeConfig, active: bool, slots: [u32; 4], on_now: u64, frames_now: u64, on_total: u64, frames_total: u64, swaps: u64) -> String {
+    let state = if active { "active" } else { "held" };
+    format!(
+        "PC renderer: native samplers: {state} (cap {}x, calm +{:.2} at scale >= {:.2}); {} surface capped, {} non-surface reverted, {} mip calmed of {} slots; {on_now}/{frames_now} frames active ({on_total}/{frames_total} in all, {swaps} heap swaps; XIAOHU_NATIVE_SAMPLERS)",
+        cfg.aniso, cfg.calm, NATIVE_SCALE_MIN, slots[1], slots[2], slots[3], slots[0]
+    )
+}
+
+/// For the periodic log: whether `NATIVE_SAMPLERS` is active, how many sampler slots it touches, and how many frames it worked.
+pub(super) fn native_line() -> Option<String> {
+    let &cfg = NATIVE_CFG.get()?;
+    let on_now = NATIVE_FRAMES_ON.swap(0, Relaxed);
+    let on_total = NATIVE_FRAMES_ON_TOTAL.fetch_add(on_now, Relaxed) + on_now;
+    let frames_now = NATIVE_FRAMES.swap(0, Relaxed);
+    let frames_total = NATIVE_FRAMES_TOTAL.fetch_add(frames_now, Relaxed) + frames_now;
+    let swaps = NATIVE_SWAPS.load(Relaxed);
+    let slots = [
+        NATIVE_SLOTS[0].load(Relaxed),
+        NATIVE_SLOTS[1].load(Relaxed),
+        NATIVE_SLOTS[2].load(Relaxed),
+        NATIVE_SLOTS[3].load(Relaxed),
+    ];
+    Some(format_native_line(cfg, crate::engine::parts::NATIVE_SAMPLERS.works(), slots, on_now, frames_now, on_total, frames_total, swaps))
+}
+
+/// Default driving-speed surface anisotropy cap for `ANISO_SPEED_FREE` (8x instead of 4x so roads stay sharp at Balanced/Quality).
+const SPEED_FREE_CAP_DEFAULT: u32 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpeedFreeConfig {
+    cap: u32,
+    marks: bool,
+}
+
+impl SpeedFreeConfig {
+    fn parse(cap: Option<&str>, start_part: Option<f32>) -> SpeedFreeConfig {
+        let cap = cap.and_then(|s| s.trim().parse::<u32>().ok()).map_or(SPEED_FREE_CAP_DEFAULT, |n| n.min(16));
+        SpeedFreeConfig { cap, marks: start_part.is_some() }
+    }
+}
+
+/// Whether `ANISO_SPEED_FREE` may activate: explicit switch or `PC_PARTS` turns always work; otherwise yields if the player explicitly set `XIAOHU_NATIVE_ANISO`.
+fn speed_free_allowed(explicit: bool, turns: bool, player_aniso: bool) -> bool {
+    explicit || turns || !player_aniso
+}
+
+static SPEED_FREE_CFG: OnceLock<SpeedFreeConfig> = OnceLock::new();
+static SPEED_FREE_ON: AtomicU64 = AtomicU64::new(0);
+static SPEED_FREE_ON_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SPEED_FREE_FRAMES: AtomicU64 = AtomicU64::new(0);
+static SPEED_FREE_FRAMES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// `XIAOHU_NATIVE_ANISO_SPEED_FREE=1` (part `aniso_speed_free`, off by default): independent of `ANISO_CAP`, keeps full 16x standing/walking and at driving
+/// speed (`>= 13 m/s`, back `<= 8 m/s`) caps dynamic surface samplers at `XIAOHU_NATIVE_ANISO_SPEED_FREE_MAX` (default 8) while reverting non-surface samplers
+/// to engine-own filtering.
+fn speed_free_wanted() -> Option<SpeedFreeConfig> {
+    use crate::engine::parts::ANISO_SPEED_FREE;
+    if !ANISO_SPEED_FREE.wanted() {
+        return None;
+    }
+    if !speed_free_allowed(
+        std::env::var_os("XIAOHU_NATIVE_ANISO_SPEED_FREE").is_some(),
+        ANISO_SPEED_FREE.turns(),
+        std::env::var_os("XIAOHU_NATIVE_ANISO").is_some(),
+    ) {
+        return None;
+    }
+    let cfg = SpeedFreeConfig::parse(std::env::var("XIAOHU_NATIVE_ANISO_SPEED_FREE_MAX").ok().as_deref(), super::upscaler::part());
+    let _ = SPEED_FREE_CFG.set(cfg);
+    ANISO_SPEED_FREE.is_there(&format!(
+        "anisotropy at speed (free): {}x surface cap + engine-own non-surface (marks={}) at >= {:.1} m/s (XIAOHU_NATIVE_ANISO_SPEED_FREE_MAX)",
+        cfg.cap, cfg.marks, SPEED_ON_DEFAULT
+    ));
+    Some(cfg)
+}
+
+/// Counts one frame while `ANISO_SPEED_FREE` is in place (`active`: part works and camera is in the fast band).
+pub(super) fn speed_free_frame(active: bool) {
+    SPEED_FREE_FRAMES.fetch_add(1, Relaxed);
+    if active {
+        SPEED_FREE_ON.fetch_add(1, Relaxed);
+    }
+}
+
+fn format_speed_free_line(cfg: SpeedFreeConfig, fast: bool, works: bool, speed: f32, on_now: u64, frames_now: u64, on_total: u64, frames_total: u64) -> String {
+    let state = if !works { "held" } else if fast { "capping" } else { "idle" };
+    format!(
+        "PC renderer: anisotropy at speed (free): {state} at {}x + non-surface own ({speed:.1} m/s); {on_now}/{frames_now} frames capped ({on_total}/{frames_total} in all; XIAOHU_NATIVE_ANISO_SPEED_FREE)",
+        cfg.cap
+    )
+}
+
+/// For the periodic log: whether standalone speed-adaptive anisotropy is active and how many frames it capped.
+pub(super) fn speed_free_line() -> Option<String> {
+    let &cfg = SPEED_FREE_CFG.get()?;
+    let on_now = SPEED_FREE_ON.swap(0, Relaxed);
+    let on_total = SPEED_FREE_ON_TOTAL.fetch_add(on_now, Relaxed) + on_now;
+    let frames_now = SPEED_FREE_FRAMES.swap(0, Relaxed);
+    let frames_total = SPEED_FREE_FRAMES_TOTAL.fetch_add(frames_now, Relaxed) + frames_now;
+    Some(format_speed_free_line(
+        cfg,
+        is_fast(),
+        crate::engine::parts::ANISO_SPEED_FREE.works(),
+        camera_speed_mps(),
+        on_now,
+        frames_now,
+        on_total,
+        frames_total,
+    ))
 }
 
 /// `XIAOHU_NATIVE_CALM_MIP=1` (part `calm_mip`, off by default): softens the engine's upscaler mip bias by `XIAOHU_NATIVE_CALM_MIP_BY` (default 0.5,
@@ -760,7 +1004,7 @@ mod tests {
     #[test]
     fn what_the_engine_adds_for_its_upscaler_is_kept_unless_the_player_chose() {
         let level = |second: f32, bias: fn() -> Option<f32>| {
-            let all = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None };
+            let all = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None, native: None, speed_free: None };
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
             let d: D3D12_SAMPLER_DESC = as_desc(all.read(&all.record(&w).unwrap()).unwrap());
@@ -776,7 +1020,7 @@ mod tests {
     #[test]
     fn samplers_go_with_the_size_that_is_drawn() {
         let near = |a: f32, b: f32| assert!((a - b).abs() < 2e-3, "{a} {b}");
-        let all = |follows, bias: fn() -> Option<f32>| Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None };
+        let all = |follows, bias: fn() -> Option<f32>| Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None, native: None, speed_free: None };
         let of = |second: f32| {
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
@@ -800,7 +1044,7 @@ mod tests {
         let r = off.record(&of(-1.585)).unwrap();
         assert_eq!((r, off.again(&r, 0.5)), ([TAG, 0, 0, 0], None));
         // No room for the second description: it stays as it was made.
-        let full = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias: || None, follows: true, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None };
+        let full = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias: || None, follows: true, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None, native: None, speed_free: None };
         assert_eq!(full.record(&of(-1.585)).map(|r| r[2]), Some(0));
         assert!(on.again(&[0, 0, 1, 0], 0.5).is_none(), "none of ours");
     }
@@ -816,7 +1060,7 @@ mod tests {
         assert_eq!([calmer(0.0, 1.0), calmer(0.5, 1.0), calmer(-0.25, 1.0), calmer(f32::NEG_INFINITY, 1.0)], [0.0, 0.5, 0.0, f32::NEG_INFINITY]);
         assert!(calmer(f32::NAN, 1.0).is_nan());
         let level = |second: f32, bias: fn() -> Option<f32>| {
-            let all = Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows: true, calm: || 0.5, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None };
+            let all = Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows: true, calm: || 0.5, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None, native: None, speed_free: None };
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
             let r = all.record(&w).unwrap();
@@ -830,7 +1074,7 @@ mod tests {
 
     #[test]
     fn a_record_says_which_sampler_it_is() {
-        let all = Samplers { numbers: Numbers::new(2), origins: None, finer: (16, false), bias: || None, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None };
+        let all = Samplers { numbers: Numbers::new(2), origins: None, finer: (16, false), bias: || None, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None, native: None, speed_free: None };
         let (a, b) = (described([1, 1, 2], 0, 0), described([0, 0, 1], 0, 0));
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);
@@ -857,6 +1101,8 @@ mod tests {
             calm_mip,
             seen: None,
             aniso_speed: None,
+            native: None,
+            speed_free: None,
         };
         let mut tri = described([1, 1, 2], 0, 0);
         tri[12] = (-1.585f32).to_bits();
@@ -940,6 +1186,8 @@ mod tests {
             calm_mip: 0.0,
             seen: Some(Seen { marks, but: but.to_vec() }),
             aniso_speed: None,
+            native: None,
+            speed_free: None,
         };
         // (1 repeats, 2 mirrors, 3 clamps, 4 has a colour past the edges.)
         let sampler = |filters, edges: [u32; 2], second: f32, last: f32| {
@@ -986,6 +1234,7 @@ mod tests {
             let w = described([1, 1, 2], makes, compares);
             assert_eq!(samples(&s, &w, SEEN), samples(&s, &w, 0));
         }
+        assert_eq!([Some(0.667), Some(1.0), None].map(aniso_seen_marks), [true, false, false]);
     }
 
     #[test]
@@ -1095,6 +1344,8 @@ mod tests {
             calm_mip: 0.0,
             seen: None,
             aniso_speed: speed,
+            native: None,
+            speed_free: None,
         };
         let tri = described([1, 1, 2], 0, 0);
         let cmp = described([1, 1, 2], 0, 4);
@@ -1134,5 +1385,175 @@ mod tests {
         assert_eq!(guarded_stance(wide, true), None);
         assert_eq!(guarded_stance(narrow, false), narrow);
         assert_eq!(guarded_stance(None, false), None);
+    }
+
+    #[test]
+    fn native_samplers_config_parsing_and_dlss_dlaa_marks() {
+        assert_eq!(
+            NativeConfig::parse(None, None, Some(1.0)),
+            NativeConfig { aniso: 8, calm: 0.5, marks: true, start_part: Some(1.0) },
+            "DLAA 1.0 sets marks=true"
+        );
+        assert_eq!(
+            NativeConfig::parse(Some("6"), Some("0.75"), Some(2.0 / 3.0)),
+            NativeConfig { aniso: 6, calm: 0.75, marks: true, start_part: Some(2.0 / 3.0) }
+        );
+        assert_eq!(
+            NativeConfig::parse(Some("99"), Some("2.5"), None),
+            NativeConfig { aniso: 16, calm: 1.0, marks: false, start_part: None }
+        );
+        assert_eq!(
+            NativeConfig::parse(Some("bad"), Some("nan"), Some(1.0)),
+            NativeConfig { aniso: 8, calm: 0.5, marks: true, start_part: Some(1.0) }
+        );
+        assert_eq!(
+            NativeConfig::parse(Some("0"), Some("-1"), Some(1.0)),
+            NativeConfig { aniso: 0, calm: 0.0, marks: true, start_part: Some(1.0) }
+        );
+    }
+
+    #[test]
+    fn native_samplers_caps_surfaces_reverts_non_surfaces_and_calms_native_mip_only() {
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 2e-3, "{a} vs {b}");
+        let make = |finer, cap, speed, calm_mip, native: NativeConfig, bias: fn() -> Option<f32>| Samplers {
+            numbers: Numbers::new(32),
+            origins: Some(Numbers::new(32)),
+            finer,
+            bias,
+            follows: false,
+            calm: || 0.0,
+            aniso_cap: cap,
+            calm_mip,
+            seen: None,
+            aniso_speed: speed,
+            native: Some(native),
+            speed_free: None,
+        };
+        let sampler = |filters, edges: [u32; 2], second: f32, last: f32| {
+            let mut w = described(filters, 0, 0);
+            w[6..8].copy_from_slice(&edges);
+            (w[10], w[12]) = (last.to_bits(), second.to_bits());
+            w
+        };
+        let of = |s: &Samplers, r: &Record, part, on| -> D3D12_SAMPLER_DESC { as_desc(&s.live(0, r, part, on).unwrap()) };
+
+        // At native 1.0 (DLAA): title marks 32 material samplers with second=-1.0; non-surface clamped samplers have second=0.0.
+        let dlaa = make((16, true), None, None, 0.0, NativeConfig::parse(None, None, Some(1.0)), || None);
+        let r_wrap = dlaa.record(&sampler([1, 1, 2], [1, 1], -1.0, 13.0)).unwrap();
+        let r_decal = dlaa.record(&sampler([1, 1, 2], [3, 3], -1.0, 13.0)).unwrap();
+        let r_table = dlaa.record(&sampler([1, 1, 2], [3, 3], 0.0, 13.0)).unwrap();
+        let r_border = dlaa.record(&sampler([1, 1, 2], [4, 4], 0.0, 13.0)).unwrap();
+        let r_one_mip = dlaa.record(&sampler([1, 1, 2], [1, 1], 0.0, 0.5)).unwrap();
+        let r_cmp = dlaa.record(&described([1, 1, 2], 0, 4)).unwrap();
+
+        // Off: exact 16x + -1.5 bias (-0.5 + -1.0).
+        let base_wrap = of(&dlaa, &r_wrap, None, 0);
+        assert_eq!((base_wrap.Filter, base_wrap.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, 16));
+        near(base_wrap.MipLODBias, -1.5);
+        assert_eq!(of(&dlaa, &r_table, None, 0).MaxAnisotropy, 16);
+
+        // On at DLAA 1.0: surfaces capped at 8x and mip calmed +0.5 (-1.5 -> -1.0, keeping -0.5 upscaler bias for RT glass).
+        let on_wrap = of(&dlaa, &r_wrap, None, NATIVE);
+        assert_eq!((on_wrap.Filter, on_wrap.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, 8));
+        near(on_wrap.MipLODBias, -1.0);
+        let on_decal = of(&dlaa, &r_decal, None, NATIVE);
+        assert_eq!((on_decal.Filter, on_decal.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, 8));
+        near(on_decal.MipLODBias, -1.0);
+        // Non-surface clamped/bordered/single-mip samplers revert to engine-own 1x trilinear.
+        for r in [&r_table, &r_border, &r_one_mip] {
+            let d = of(&dlaa, r, None, NATIVE);
+            assert_eq!((d.Filter, d.MaxAnisotropy), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1));
+            near(d.MipLODBias, -0.5);
+        }
+        // Comparison sampler untouched.
+        assert_eq!(of(&dlaa, &r_cmp, None, NATIVE).Filter, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR);
+
+        // Slot accounting matches.
+        assert_eq!(dlaa.native_effect(&r_wrap, None), (false, true, true));
+        assert_eq!(dlaa.native_effect(&r_decal, None), (false, true, true));
+        assert_eq!(dlaa.native_effect(&r_table, None), (true, false, false));
+        assert_eq!(dlaa.native_effect(&r_border, None), (true, false, false));
+        assert_eq!(dlaa.native_effect(&r_cmp, None), (false, false, false));
+
+        // At DLSS Quality (0.667 < 0.95): surfaces cap at 8x, non-surfaces revert to 1x, but mip bias stays UNTOUCHED (-0.5 + -1.585 = -2.085).
+        let qual = make((16, true), None, None, 0.0, NativeConfig::parse(None, None, Some(2.0 / 3.0)), || None);
+        let rq_wrap = qual.record(&sampler([1, 1, 2], [1, 1], -1.585, 13.0)).unwrap();
+        let rq_table = qual.record(&sampler([1, 1, 2], [3, 3], 0.0, 13.0)).unwrap();
+        let dq_wrap = of(&qual, &rq_wrap, None, NATIVE);
+        assert_eq!((dq_wrap.Filter, dq_wrap.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, 8));
+        near(dq_wrap.MipLODBias, -2.085);
+        assert_eq!(of(&qual, &rq_table, None, NATIVE).Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+        assert_eq!(qual.native_effect(&rq_wrap, None), (false, true, false));
+
+        // Monotonicity with ANISO_CAP=4, ANISO_AT_SPEED=4, finer=(4, true), and explicit player MIP_BIAS.
+        let combo = make((16, true), Some(4), Some(4), 0.75, NativeConfig::parse(None, None, Some(1.0)), || None);
+        let rc = combo.record(&sampler([1, 1, 2], [1, 1], -1.0, 13.0)).unwrap();
+        assert_eq!(of(&combo, &rc, None, NATIVE | CAP).MaxAnisotropy, 4);
+        assert_eq!(of(&combo, &rc, None, NATIVE | SPEED).MaxAnisotropy, 4);
+        near(of(&combo, &rc, None, NATIVE | CALM).MipLODBias, -0.75);
+
+        let low_finer = make((4, true), None, None, 0.0, NativeConfig::parse(None, None, Some(1.0)), || None);
+        let rl = low_finer.record(&sampler([1, 1, 2], [1, 1], -1.0, 13.0)).unwrap();
+        assert_eq!(of(&low_finer, &rl, None, NATIVE).MaxAnisotropy, 4);
+
+        let player_bias = make((16, true), None, None, 0.0, NativeConfig::parse(None, None, Some(1.0)), || Some(-1.0));
+        let rb = player_bias.record(&sampler([1, 1, 2], [1, 1], -1.0, 13.0)).unwrap();
+        near(of(&player_bias, &rb, None, NATIVE).MipLODBias, -1.5);
+        assert_eq!(player_bias.native_effect(&rb, None), (false, true, false));
+    }
+
+    #[test]
+    fn native_samplers_log_line_formats_active_and_held() {
+        let cfg = NativeConfig::parse(None, None, Some(1.0));
+        let active = format_native_line(cfg, true, [54, 32, 18, 32], 300, 300, 900, 900, 4);
+        assert!(active.contains("native samplers: active (cap 8x, calm +0.50 at scale >= 0.95); 32 surface capped, 18 non-surface reverted, 32 mip calmed of 54 slots; 300/300 frames active (900/900 in all, 4 heap swaps; XIAOHU_NATIVE_SAMPLERS)"), "{active}");
+        let held = format_native_line(cfg, false, [54, 32, 18, 32], 0, 60, 900, 960, 5);
+        assert!(held.contains("native samplers: held (cap 8x"), "{held}");
+    }
+
+    #[test]
+    fn aniso_speed_free_caps_surfaces_reverts_non_surfaces_and_respects_player_aniso() {
+        assert_eq!(SpeedFreeConfig::parse(None, Some(0.58)), SpeedFreeConfig { cap: 8, marks: true });
+        assert_eq!(SpeedFreeConfig::parse(Some("4"), Some(1.0)), SpeedFreeConfig { cap: 4, marks: true });
+        assert_eq!(SpeedFreeConfig::parse(Some("99"), None), SpeedFreeConfig { cap: 16, marks: false });
+        assert!(!speed_free_allowed(false, false, true), "yields to explicit player aniso");
+        assert!(speed_free_allowed(false, false, false) && speed_free_allowed(true, false, true) && speed_free_allowed(false, true, true));
+
+        let s = Samplers {
+            numbers: Numbers::new(16),
+            origins: Some(Numbers::new(16)),
+            finer: (16, true),
+            bias: || None,
+            follows: false,
+            calm: || 0.0,
+            aniso_cap: None,
+            calm_mip: 0.0,
+            seen: None,
+            aniso_speed: None,
+            native: None,
+            speed_free: Some(SpeedFreeConfig::parse(None, Some(0.58))),
+        };
+        let sampler = |edges: [u32; 2], second: f32| {
+            let mut w = described([1, 1, 2], 0, 0);
+            w[6..8].copy_from_slice(&edges);
+            (w[10], w[12]) = (13.0f32.to_bits(), second.to_bits());
+            w
+        };
+        let of = |r: &Record, on| -> D3D12_SAMPLER_DESC { as_desc(&s.live(0, r, None, on).unwrap()) };
+        let r_surf = s.record(&sampler([1, 1], -1.786)).unwrap();
+        let r_table = s.record(&sampler([3, 3], 0.0)).unwrap();
+
+        // Standing/walking (mask=0): untouched 16x.
+        assert_eq!(of(&r_surf, 0).MaxAnisotropy, 16);
+        assert_eq!(of(&r_table, 0).MaxAnisotropy, 16);
+        // At speed (SPEED_FREE): surface capped at 8x, non-surface reverted to 1x trilinear, mip bias untouched.
+        let d_surf = of(&r_surf, SPEED_FREE);
+        assert_eq!((d_surf.Filter, d_surf.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, 8));
+        assert!((d_surf.MipLODBias - (-2.286)).abs() < 2e-3);
+        let d_table = of(&r_table, SPEED_FREE);
+        assert_eq!((d_table.Filter, d_table.MaxAnisotropy), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1));
+
+        let line = format_speed_free_line(SpeedFreeConfig::parse(None, Some(0.58)), true, true, 16.4, 240, 300, 720, 900);
+        assert!(line.contains("capping at 8x + non-surface own (16.4 m/s); 240/300 frames capped (720/900 in all; XIAOHU_NATIVE_ANISO_SPEED_FREE)"), "{line}");
     }
 }

@@ -107,6 +107,16 @@ pub struct Section {
     pub binds: Vec<(u16, Vec<Target>)>,
 }
 
+/// Which keys pitch and roll helicopters and planes (`fly_keys`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlyKeys {
+    /// Numpad only (`Num8` / `Num5` / `Num4` / `Num6`), as the file has it.
+    #[default]
+    Numpad,
+    /// Numpad and arrow keys (`Up` / `Down` / `Left` / `Right` overlaid on `[heli]` and `[plane]`).
+    Arrows,
+}
+
 /// What happens to the pad input the host gives the game (`host_pad`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostPad {
@@ -312,6 +322,8 @@ pub struct Config {
     pub keybind: Vec<(String, u16)>,
     /// Xiaohu Native: `letters = place`: the file's letters are places on a US keyboard, not what the layout prints.
     pub by_place: bool,
+    /// Which keys pitch and roll helicopters and planes (`fly_keys = numpad | arrows`).
+    pub fly_keys: FlyKeys,
     /// Vehicle kind byte -> section name.
     pub kinds: Vec<(u8, String)>,
     pub mouse: Mouse,
@@ -319,7 +331,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, hold_ms: 220, wheel_ms: 120, wheel_gap_ms: 130, host_pad: HostPad::Auto, log: false, log_reads: false, save_menu: false, save_menu_screens: SAVE_SCREENS.to_vec(), pressure_key: Some(0xA4), pressure_counts: 500.0, pressure_note: true, vodka: false, pressure_actions: Vec::new(), map_pan_speed: 600.0, map_cursor_speed: 1.0, map_click_slop: 30, write_watch: false, map_drag_invert: false, map_wheel_invert: false, write_actions: alloc::vec!["VEH_MOVE_UD".into()], snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), by_place: false, kinds: Vec::new(), mouse: Mouse::default() }
+        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, hold_ms: 220, wheel_ms: 120, wheel_gap_ms: 130, host_pad: HostPad::Auto, log: false, log_reads: false, save_menu: false, save_menu_screens: SAVE_SCREENS.to_vec(), pressure_key: Some(0xA4), pressure_counts: 500.0, pressure_note: true, vodka: false, pressure_actions: Vec::new(), map_pan_speed: 600.0, map_cursor_speed: 1.0, map_click_slop: 30, write_watch: false, map_drag_invert: false, map_wheel_invert: false, write_actions: alloc::vec!["VEH_MOVE_UD".into()], snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), by_place: false, fly_keys: FlyKeys::Numpad, kinds: Vec::new(), mouse: Mouse::default() }
     }
 }
 
@@ -709,6 +721,7 @@ impl Config {
                 }
             }
         }
+        cfg.apply_fly_keys(&groups);
         if cfg.by_place {
             cfg.turn_letters(truekeys_host::xiaohu_native::letter_here);
         }
@@ -724,6 +737,48 @@ impl Config {
         const KEYPAD_BY_BINDING: [(u32, u16); 4] = [(0x201F6, 0x57), (0x2010E, 0x53), (0x2014A, 0x41), (0x20269, 0x44)];
         let (_, key) = KEYPAD_BY_BINDING.into_iter().find(|&(b, _)| b == binding)?;
         Some(if self.by_place { here(key) } else { key })
+    }
+
+    /// `fly_keys = arrows`: lays Up / Down / Left / Right onto `[heli]` and `[plane]` for pitch
+    /// and roll (numpad keys keep working; a player's own arrow line in either section wins).
+    /// Prepended so on-screen prompts pick the arrow keys while flying.
+    fn apply_fly_keys(&mut self, groups: &[(String, Vec<Target>)]) {
+        if self.fly_keys != FlyKeys::Arrows {
+            return;
+        }
+        const OVERLAY: [(u16, &str, &str); 4] = [
+            (0x26, "PITCH_DOWN", "VEH_FLY_PITCH_UD*-1 VEH_FLY_PITCH_DOWN_ONLY VEH_PLANE_PITCH_UD*-1 VEH_PLANE_PITCH_DOWN_ONLY VEH_MOVE_UD*-1 MOVE_UD*-1"),
+            (0x28, "PITCH_UP", "VEH_FLY_PITCH_UD VEH_FLY_PITCH_UP_ONLY VEH_PLANE_PITCH_UD VEH_PLANE_PITCH_UP_ONLY VEH_MOVE_UD MOVE_UD"),
+            (0x25, "ROLL_LEFT", "VEH_FLY_ROLL_LR*-1 VEH_FLY_ROLL_LEFT_ONLY VEH_PLANE_ROLL_LR*-1 VEH_PLANE_ROLL_LEFT_ONLY VEH_MOVE_LR*-1 MOVE_LR*-1"),
+            (0x27, "ROLL_RIGHT", "VEH_FLY_ROLL_LR VEH_FLY_ROLL_RIGHT_ONLY VEH_PLANE_ROLL_LR VEH_PLANE_ROLL_RIGHT_ONLY VEH_MOVE_LR MOVE_LR"),
+        ];
+        let mut resolved: Vec<(u16, Vec<Target>)> = Vec::with_capacity(4);
+        for &(code, group, fallback) in &OVERLAY {
+            let targets = if let Some((_, list)) = groups.iter().find(|(n, _)| n.eq_ignore_ascii_case(group)) {
+                list.clone()
+            } else {
+                let mut list = Vec::new();
+                for w in words(fallback) {
+                    let _ = parse_target(w, groups, &mut list);
+                }
+                list
+            };
+            resolved.push((code, targets));
+        }
+        for section in &mut self.sections {
+            if !matches!(section.name.as_str(), "heli" | "plane") {
+                continue;
+            }
+            let mut extra = Vec::new();
+            for (code, targets) in &resolved {
+                if !section.binds.iter().any(|(c, _)| c == code) {
+                    extra.push((*code, targets.clone()));
+                }
+            }
+            if !extra.is_empty() {
+                section.binds.splice(0..0, extra);
+            }
+        }
     }
 
     /// Xiaohu Native: every key of the file's, with `here` saying which one this keyboard has at the place of a letter.
@@ -749,6 +804,13 @@ impl Config {
                     "place" => true,
                     "written" => false,
                     _ => return Err(alloc::format!("letters: expected place or written, not {value}")),
+                }
+            }
+            _ if key.eq_ignore_ascii_case("fly_keys") => {
+                self.fly_keys = match value.to_ascii_lowercase().as_str() {
+                    "numpad" | "off" => FlyKeys::Numpad,
+                    "arrows" | "both" => FlyKeys::Arrows,
+                    _ => return Err(alloc::format!("fly_keys: expected numpad or arrows, not {value}")),
                 }
             }
             "aim_key" if value.is_empty() => self.aim_key = None,
@@ -1786,6 +1848,68 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         let keypad = |c: &Config| [0x201F6, 0x2010E, 0x2014A, 0x20269, 0x2005A].map(|binding| c.keypad_key(binding, azerty));
         assert_eq!(keypad(&c), [Some(0x5A), Some(0x53), Some(0x51), Some(0x44), None]);
         assert_eq!(keypad(&Config::parse("").0), [Some(0x57), Some(0x53), Some(0x41), Some(0x44), None]);
+    }
+
+    #[test]
+    fn fly_keys_defaults_to_numpad_overlays_arrows_and_respects_own_lines() {
+        let stock = include_str!("../../../config/truekeys.ini").replace("\r\n", "\n");
+        let has_action = |c: &Config, state: &str, key: &str, action: &str| {
+            c.lookup(&c.chain(state, false), key_code(key).unwrap())
+                .is_some_and(|ts| ts.iter().any(|t| matches!(&t.what, What::Action(n, _, _) if n.as_str() == action)))
+        };
+        // Default (and a file without fly_keys): numpad only, arrows untouched.
+        for text in [stock.clone(), stock.replace("fly_keys = numpad\n", "")] {
+            let (c, notes) = Config::parse(&text);
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(c.fly_keys, FlyKeys::Numpad);
+            for state in ["heli", "plane"] {
+                assert!(has_action(&c, state, "Num8", "VEH_FLY_PITCH_DOWN_ONLY"));
+                for arrow in ["Up", "Down", "Left", "Right"] {
+                    assert!(c.lookup(&c.chain(state, false), key_code(arrow).unwrap()).is_none(), "{state} {arrow}");
+                }
+            }
+        }
+        // fly_keys = arrows: lays arrows over [heli] and [plane], keeps numpad, leaves other states alone.
+        let arrows_ini = stock.replace("fly_keys = numpad", "fly_keys = arrows");
+        let (c, notes) = Config::parse(&arrows_ini);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(c.fly_keys, FlyKeys::Arrows);
+        for state in ["heli", "plane"] {
+            for (key, action) in [
+                ("Up", "VEH_FLY_PITCH_DOWN_ONLY"),
+                ("Down", "VEH_FLY_PITCH_UP_ONLY"),
+                ("Left", "VEH_FLY_ROLL_LEFT_ONLY"),
+                ("Right", "VEH_FLY_ROLL_RIGHT_ONLY"),
+                ("Num8", "VEH_FLY_PITCH_DOWN_ONLY"),
+                ("Num5", "VEH_FLY_PITCH_UP_ONLY"),
+                ("Num4", "VEH_FLY_ROLL_LEFT_ONLY"),
+                ("Num6", "VEH_FLY_ROLL_RIGHT_ONLY"),
+            ] {
+                assert!(has_action(&c, state, key, action), "{state} {key} -> {action}");
+            }
+        }
+        for untouched in ["passenger", "menu", "foot", "car"] {
+            for arrow in ["Up", "Down", "Left", "Right"] {
+                assert!(!has_action(&c, untouched, arrow, "VEH_FLY_PITCH_DOWN_ONLY"), "{untouched} {arrow}");
+                assert!(!has_action(&c, untouched, arrow, "VEH_FLY_ROLL_LEFT_ONLY"), "{untouched} {arrow}");
+            }
+        }
+        // Player's own arrow lines in [plane] / [heli] win over the overlay (both a custom target and empty).
+        let custom = arrows_ini
+            .replace("[plane : vehicle]\n", "[plane : vehicle]\nUp = VEH_HEADLIGHT\nLeft =\n")
+            .replace("[heli : vehicle]\n", "[heli : vehicle]\nDown = VEH_HORN\n");
+        let (c, notes) = Config::parse(&custom);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(has_action(&c, "plane", "Up", "VEH_HEADLIGHT") && !has_action(&c, "plane", "Up", "VEH_FLY_PITCH_DOWN_ONLY"));
+        assert_eq!(c.lookup(&c.chain("plane", false), key_code("Left").unwrap()).map(|ts| ts.len()), Some(0));
+        assert!(has_action(&c, "plane", "Down", "VEH_FLY_PITCH_UP_ONLY") && has_action(&c, "plane", "Right", "VEH_FLY_ROLL_RIGHT_ONLY"));
+        assert!(has_action(&c, "heli", "Down", "VEH_HORN") && has_action(&c, "heli", "Up", "VEH_FLY_PITCH_DOWN_ONLY"));
+        // Switching back while the game runs restores numpad-only bindings without touching player lines.
+        let back = custom.replace("fly_keys = arrows", "fly_keys = numpad");
+        let (c, notes) = Config::parse(&back);
+        assert!(notes.is_empty() && c.fly_keys == FlyKeys::Numpad, "{notes:?}");
+        assert!(has_action(&c, "plane", "Up", "VEH_HEADLIGHT") && c.lookup(&c.chain("plane", false), key_code("Down").unwrap()).is_none());
+        assert_eq!(Config::parse("[options]\nfly_keys = sideways\n").1.len(), 1);
     }
 
     #[test]

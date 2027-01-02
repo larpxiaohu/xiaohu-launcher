@@ -65,6 +65,9 @@ const STRUCTURES: (&str, &str) = ("bvh_quality", "ultra");
 /// At high by themselves on Series X. They go back to that if they were lowered, and are not named as raised: after a lost card the next start would put the
 /// blame on them (`render::crash`).
 const SHADOWS: [&str; 3] = ["directional_shadow_quality", "local_shadow_quality", "shadow_soft_shadows"];
+/// Live texture streaming at screen resolution while upscaling and without the high-speed holdback (`engine::finer`): turned on from 10 GB on by `Max`,
+/// [`PRO`] and [`PHOTO`], and taken back on leaving them.
+const SHARPER_TEXTURES: (&str, &str) = ("sharper_textures", "on");
 
 /// The rows of light for [`PRO`], behind all that takes rays away. `most`: as for [`like_a_pro`].
 fn finer_than_series_x(sets: &mut Vec<Set>, most: f64) {
@@ -78,6 +81,23 @@ fn finer_than_series_x(sets: &mut Vec<Set>, most: f64) {
     }
 }
 
+fn card_memory() -> u64 {
+    let memory = crate::render::card_memory();
+    if memory > 0 { memory } else { crate::render::card_memory_to_be() }
+}
+
+fn at_least_memory(memory: u64, cut: u64) -> bool {
+    memory == 0 || memory >= cut
+}
+
+/// What `Max` and [`PRO`] add on top of their picture from 10 GB on (`memory` 0: not known, which counts as the largest): `sharper_textures = on`.
+/// Cards under 10 GB stay without it so VRAM stays safe; sharpening, sharpener, LOD bias and 16x filtering stay with the player (or [`PHOTO`]).
+fn sharper_by_memory(sets: &mut Vec<Set>, memory: u64) {
+    if at_least_memory(memory, CARD_10_GB) {
+        sets.push(Set::Opt(SHARPER_TEXTURES.0, SHARPER_TEXTURES.1));
+    }
+}
+
 /// What [`PHOTO`] adds on top of `Max`, by the card's memory (`memory` 0: not known, which counts as the largest):
 /// - under 10 GB: nothing beyond `Max`;
 /// - from 10 GB: 16x filtering, sharper textures and "Crisp shadows";
@@ -85,18 +105,17 @@ fn finer_than_series_x(sets: &mut Vec<Set>, most: f64) {
 ///   and the structures at ultra (`STRUCTURES`) from 20 GB on.
 /// Untested engine rows not set by another preset, beta rows, sharpening, LOD bias and ray-traced local/sun shadows stay as the player has them.
 fn photo_by_memory(sets: &mut Vec<Set>, memory: u64) {
-    let at_least = |cut: u64| memory == 0 || memory >= cut;
-    if !at_least(CARD_10_GB) {
+    if !at_least_memory(memory, CARD_10_GB) {
         return;
     }
     sets.extend([
         Set::Start("XIAOHU_NATIVE_ANISO", "16"),
-        Set::Opt("sharper_textures", "on"),
+        Set::Opt(SHARPER_TEXTURES.0, SHARPER_TEXTURES.1),
         Set::Start("XIAOHU_NATIVE_CRISP_SHADOWS", "1"),
     ]);
     if sets.contains(&Set::Start("XIAOHU_NATIVE_MENU_RT", "hardware")) {
         sets.extend(FINER.map(|(key, text)| Set::Opt(key, text)));
-        if at_least(CARD_20_GB) {
+        if at_least_memory(memory, CARD_20_GB) {
             sets.push(Set::Opt(STRUCTURES.0, STRUCTURES.1));
         }
     }
@@ -220,8 +239,7 @@ impl Preset {
     /// `name`: its own one in [`PRESETS`].
     fn sets(&self, name: &str) -> Vec<Set> {
         let (screen, small_card) = crate::settings::screen_and_small();
-        let memory = crate::render::card_memory();
-        let memory = if memory > 0 { memory } else { crate::render::card_memory_to_be() };
+        let memory = card_memory();
         let mut sets = self.sets_for(screen, small_card, below_16gb(memory));
         let most = (name == PRO).then(|| rig::pixels_like_a_pro(&crate::render::card_name().unwrap_or_default(), memory));
         if let Some(most) = most {
@@ -241,6 +259,9 @@ impl Preset {
         }
         if let Some(most) = most {
             finer_than_series_x(&mut sets, most);
+        }
+        if matches!(name, "max" | PRO) {
+            sharper_by_memory(&mut sets, memory);
         }
         if name == PHOTO {
             photo_by_memory(&mut sets, memory);
@@ -452,7 +473,7 @@ fn clear_start(s: &mut State, var: &'static str, value: &'static str) {
 
 /// Takes back what only [`PHOTO`] raises or turns on, leaving any row the player has changed since.
 fn undo_photo(s: &mut State) {
-    for (key, text) in [("sharper_textures", "on")].into_iter().chain(FINER).chain([STRUCTURES]) {
+    for (key, text) in [SHARPER_TEXTURES].into_iter().chain(FINER).chain([STRUCTURES]) {
         if holds(s, &Set::Opt(key, text)) == Some(true) {
             apply(s, &Set::Opt(key, "default"));
         }
@@ -462,7 +483,7 @@ fn undo_photo(s: &mut State) {
     }
 }
 
-/// Enter on PRESETS: the preset shown is applied (CUSTOM takes back extras of Pro and Photo).
+/// Enter on PRESETS: the preset shown is applied (CUSTOM takes back extras of Max, Pro and Photo).
 pub(super) fn apply_preset(s: &mut State, i: usize, at: usize) {
     set_pending(None);
     let Some(&(name, _)) = STARTS[i].values.get(at) else { return };
@@ -475,6 +496,13 @@ pub(super) fn apply_preset(s: &mut State, i: usize, at: usize) {
                 apply(s, &Set::Opt(key, "default"));
             }
         }
+    }
+    if matches!(was, "max" | PRO)
+        && !matches!(name, "max" | PRO | PHOTO)
+        && at_least_memory(card_memory(), CARD_10_GB)
+        && holds(s, &Set::Opt(SHARPER_TEXTURES.0, SHARPER_TEXTURES.1)) == Some(true)
+    {
+        apply(s, &Set::Opt(SHARPER_TEXTURES.0, "default"));
     }
     if was == PHOTO && name != PHOTO {
         undo_photo(s);
@@ -829,6 +857,9 @@ mod tests {
         if radeon || too_small_for_rays(memory) {
             sets.retain(leaves_rays_alone);
         }
+        if matches!(name, "max" | PRO) {
+            sharper_by_memory(&mut sets, memory);
+        }
         if name == PHOTO {
             photo_by_memory(&mut sets, memory);
         }
@@ -907,5 +938,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn max_and_like_a_ps5_pro_enable_sharper_textures_from_10_gb_on_and_leave_sharpening_bias_and_aniso_alone() {
+        use super::super::base::settings::Page;
+        let opt = |sets: &[Set], key: &str| sets.iter().find_map(|set| match *set { Set::Opt(k, text) if k == key => Some(text), _ => None });
+        let start = |sets: &[Set], var: &str| sets.iter().find_map(|set| match *set { Set::Start(v, value) if v == var => Some(value), _ => None });
+        for name in ["max", PRO] {
+            for (mib, radeon) in [(6_144, false), (8_188, false), (8_176, true)] {
+                let sets = preset_sets(name, mib, radeon);
+                assert_eq!(opt(&sets, SHARPER_TEXTURES.0), None, "{name} {mib} radeon={radeon}");
+            }
+            for (mib, radeon) in [(10_053, false), (12_282, false), (16_303, false), (24_564, false), (0, false), (16_304, true)] {
+                let sets = preset_sets(name, mib, radeon);
+                assert_eq!(sets.iter().filter(|set| **set == Set::Opt(SHARPER_TEXTURES.0, SHARPER_TEXTURES.1)).count(), 1, "{name} {mib}");
+                assert_eq!(opt(&sets, "upscaler_sharpening"), None, "{name} {mib}: upscaler_sharpening");
+                for var in ["XIAOHU_NATIVE_MIP_BIAS", "XIAOHU_NATIVE_SHARPENER", "XIAOHU_NATIVE_ANISO"] {
+                    assert_eq!(start(&sets, var), None, "{name} {mib}: {var}");
+                }
+            }
+        }
+        // Lower presets never touch sharper_textures even on large cards.
+        for (name, _) in PRESETS.iter().filter(|(n, _)| !matches!(*n, "max" | PRO | PHOTO)) {
+            for mib in [24_564, 0] {
+                assert_eq!(opt(&preset_sets(name, mib, false), SHARPER_TEXTURES.0), None, "{name} {mib}");
+            }
+        }
+        let def = super::super::base::settings::SETTINGS.iter().find(|row| row.key == SHARPER_TEXTURES.0).expect("sharper_textures row");
+        assert_eq!(def.page, Page::Picture);
+        assert!(super::super::parse(def, SHARPER_TEXTURES.1).is_some());
     }
 }

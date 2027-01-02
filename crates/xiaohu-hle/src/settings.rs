@@ -325,7 +325,7 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.dlss_rr_shadows.label",
         label_fallback: "DLSS RR shadows",
         about_key: "setting.dlss_rr_shadows.about",
-        about_fallback: "Opt-in NVIDIA DLSS Ray Reconstruction for ray-traced shadows only (leaves reflections and glass untouched) when DLSS and hardware ray tracing are active on an NVIDIA RTX GPU. Requires nvngx_dlssd.dll (run Get-NVIDIA-DLSS.cmd). Off by default; takes effect at next start.",
+        about_fallback: "Clearer reflections and light with ray tracing, but it takes a lot of the graphics card: about 4 ms a frame on an RTX 4070 at 1440p (51 instead of 64 fps there; with DLSS on Balanced it was 58). If the game runs slowly, turn this off first. NVIDIA RTX cards with DLSS and ray tracing on (run Get-NVIDIA-DLSS.cmd). Off by default; takes effect at next start.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: 0,
         live: false,
@@ -364,7 +364,7 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.reflection_rays.label",
         label_fallback: "Ray-traced reflections",
         about_key: "setting.reflection_rays.about",
-        about_fallback: "Reflections on glass, car paint, wet streets and water. Better: more rays, sharp and calm while you stand or turn slowly; up to 1 ms a frame, 2 in rain. Best: also a ray for every pixel of glass and water; up to 3 ms more; cards from 10 GB. Ray Reconstruction: Best, cleaned by NVIDIA's DLSS, sharp while you move too; costs clearly more fps and card memory; RTX cards from 12 GB with DLSS; run Get-NVIDIA-DLSS.cmd once. Takes effect after a restart. Needs ray tracing.",
+        about_fallback: "Reflections on glass, car paint, wet streets and water. Better: more rays, sharp and calm while you stand or turn slowly; up to 1 ms a frame, 2 in rain. Best: also a ray for every pixel of glass and water; up to 3 ms more; cards from 10 GB. Ray Reconstruction: clearer reflections and light with ray tracing, but it takes a lot of the graphics card - about 4 ms a frame on an RTX 4070 at 1440p (51 instead of 64 fps there; with DLSS on Balanced it was 58); if the game runs slowly, turn this off first. RTX cards from 12 GB with DLSS; run Get-NVIDIA-DLSS.cmd once. Takes effect after a restart. Needs ray tracing.",
         choices: &[
             ("normal", "0", "normal"),
             ("better", "1", "better"),

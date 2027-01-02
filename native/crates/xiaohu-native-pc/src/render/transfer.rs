@@ -289,7 +289,9 @@ impl Recorder {
                 return;
             }
             self.put(at::WORKED, 1u8);
-            self.barriers();
+            if !self.barriers_and_join() {
+                return;
+            }
             let (r, list) = (self.shared(), self.list());
             if let Err(why) = self.bind_targets(&list) {
                 r.why(&format!("a clear: {why}"));
@@ -317,6 +319,12 @@ impl Recorder {
                 });
                 match found {
                     Ok((at, to, seen)) => {
+                        if r.textures.has_widen_copies() || r.textures.has_widen_rebinds() {
+                            self.flush_widened(&list);
+                            self.targets_of = None;
+                            let _ = self.bind_targets(&list);
+                            self.tracker.emit(&list);
+                        }
                         if let Some(seen) = seen {
                             self.mark(seen.kind, || seen.name());
                         }
@@ -373,10 +381,9 @@ impl Recorder {
     pub(crate) unsafe fn copy(&mut self, to: usize, from: usize) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if !self.begin() {
+            if !self.begin() || !self.barriers_and_join() {
                 return;
             }
-            self.barriers();
             let r = self.shared();
             let of_processor = get::<i32>(from) == 1;
             if clock::in_parts() {
@@ -482,7 +489,9 @@ impl Recorder {
             return;
         }
         // SAFETY: as above.
-        unsafe { self.barriers() };
+        if !unsafe { self.barriers_and_join() } {
+            return;
+        }
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ROWS, || "rows for the title's processor".into());
         let list = self.list();
@@ -500,13 +509,19 @@ impl Recorder {
     /// # Safety
     /// See [`Self::begin`].
     pub(crate) unsafe fn move_pictures(&mut self, full: Option<u32>) {
+        if (self.r.textures.has_widen_copies() || self.r.textures.has_widen_rebinds()) && unsafe { self.begin() } {
+            let list = self.list();
+            self.flush_widened(&list);
+        }
         let these = self.r.textures.moves(full);
         // SAFETY: the caller's.
         if these.is_empty() || !unsafe { self.begin() } {
             return;
         }
         // SAFETY: as above.
-        unsafe { self.barriers() };
+        if !unsafe { self.barriers_and_join() } {
+            return;
+        }
         self.mark(clock::COPIES, || "pictures that lie elsewhere from now on".into());
         let r = self.shared();
         let mut moved = HashMap::new();
@@ -600,10 +615,9 @@ impl Recorder {
         // SAFETY: the caller's; the engine's own function for the address of its object.
         unsafe {
             let to = get::<u64>(item + 0x50);
-            if to == 0 || !self.begin() {
+            if to == 0 || !self.begin() || !self.barriers_and_join() {
                 return;
             }
-            self.barriers();
             self.mark(clock::COPIES, || "copies".into());
             let object = get::<usize>(item + 0x30);
             let api = get::<usize>(object + 0x20);
@@ -636,10 +650,9 @@ impl Recorder {
     pub(crate) unsafe fn bytes_back(&mut self, object: usize, address: u64, len: u64) {
         // SAFETY: the caller's; the place is ours until the list is through, and the bytes lie in one live buffer or the copy is left out.
         unsafe {
-            if !self.begin() {
+            if !self.begin() || !self.barriers_and_join() {
                 return;
             }
-            self.barriers();
             let r = self.shared();
             let whole = r.space.run(address, len) >= len;
             let Some((from, at)) = r.space.place_of_any(address).filter(|_| whole) else { return r.why("a ring's buffer in pieces") };
@@ -940,6 +953,10 @@ impl Recorder {
 
     /// Brings the parts of our textures home for a copy; the list to record it in.
     fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> ID3D12GraphicsCommandList7 {
+        if self.r.textures.has_widen_copies() || self.r.textures.has_widen_rebinds() {
+            let list = self.list();
+            self.flush_widened(&list);
+        }
         for (side, part) in sides {
             if let Side::Ours(t) = side {
                 self.tracker.visit(t, range(*part));
@@ -1079,9 +1096,8 @@ impl Recorder {
         // SAFETY: the caller's; the engine's own function that notes who was asked.
         unsafe {
             let to = get::<u64>(q + ANSWERS) + 8 * u64::from(i);
-            if self.begin() {
+            if self.begin() && self.barriers_and_join() {
                 let r = self.shared();
-                self.barriers();
                 let list = self.list();
                 self.writes_bytes_alone();
                 self.tracker.emit(&list);
@@ -1151,7 +1167,9 @@ impl Recorder {
             let Some(What::Buffer { address, .. }) = resources::what(get(q + 0x60)) else {
                 return r.why("answers to queries without a buffer");
             };
-            self.barriers();
+            if !self.barriers_and_join() {
+                return;
+            }
             let list = self.list();
             self.writes_bytes_alone();
             self.tracker.emit(&list);

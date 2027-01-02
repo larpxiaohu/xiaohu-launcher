@@ -35,30 +35,104 @@ const FEW: usize = 12;
 /// Whether the game has few fast processors, by the PC or by what it is held to. (Beside slow cores the frame's threads are as short of the fast ones. How many
 /// threads there are goes by all of them.)
 pub(crate) fn few() -> bool {
-    static FEWER: OnceLock<bool> = OnceLock::new();
-    *FEWER.get_or_init(|| {
+    few_state().0
+}
+
+/// Whether this PC qualified for the second queue solely through the six-core rule ([`SIX_CORES`]), and would otherwise have been treated as few
+/// (i.e. NOT `fast > 12` and NOT `by_cores` with `>= 8` fast cores beside slow ones). Binds [`super::threads_async`]'s default CPU-limit guard so
+/// PCs that already had the second queue before are completely untouched.
+pub(crate) fn by_six_cores() -> bool {
+    few_state().1
+}
+
+fn few_state() -> (bool, bool) {
+    static STATE: OnceLock<(bool, bool)> = OnceLock::new();
+    *STATE.get_or_init(|| {
         use xiaohu_native_core::processors::{fast, fast_cores, usable};
-        are_few(fast(), fast_cores(), usable(), xiaohu_native_core::switch::on(BY_CORES))
+        let (fast, cores, usable) = (fast(), fast_cores(), usable());
+        let by_cores = xiaohu_native_core::switch::default_on(BY_CORES);
+        let six = SixCores::parse(std::env::var(SIX_CORES).ok().as_deref());
+        let few = are_few_with(fast, cores, usable, by_cores, six);
+        let only_by_six = admitted_by_six_cores(fast, cores, usable, by_cores, six);
+        if fast <= FEW && cores >= MANY_CORES && usable > FEW {
+            tracing::info!(
+                "processors: {usable} usable, {fast} fast on {cores} cores: {} for the second queue ({BY_CORES}=0: treat as few)",
+                if few { "treated as few" } else { "not few" }
+            );
+        } else if fast <= FEW && cores >= SIX_FAST_CORES && usable >= FEW {
+            tracing::info!(
+                "processors: {usable} usable, {fast} fast on {cores} cores: {} for the second queue ({SIX_CORES}=0: treat as few; =hybrid: with slow cores only)",
+                if few { "treated as few" } else { "not few" }
+            );
+        }
+        (few, only_by_six)
     })
 }
 
-/// `XIAOHU_NATIVE_SECOND_QUEUE_BY_CORES=1`: whether fast processors are few goes by their cores as well. Eight fast cores with one thread each beside slow ones
-/// (Intel's Core Ultra 7 and 9 of the 200 series) count as eight processors, as many as four cores with two threads, and so they go without the second queue.
+/// `XIAOHU_NATIVE_SECOND_QUEUE_BY_CORES=0`: whether fast processors are few goes by logical fast threads alone, not by fast cores beside slow ones.
+/// On by itself: eight fast cores with one thread each beside slow ones (Intel Core Ultra 7 and 9 of the 200 series: 265K, 270K Plus, 285K, 255HX, 275HX, 285HX)
+/// count as eight fast logical processors, as many as four cores with two threads, and would otherwise go without the second queue.
 /// A player's log of such a PC (8 fast, 12 slow) had a frame's recording done after 7.5 ms, with a card that took 23 to 25: the card is
-/// the limit there, as on the PC the queue was measured on. Off by itself: the queue has not run on such a processor. Only the second queue asks [`few`].
+/// the limit there, as on the PC the queue was measured on. Only the second queue asks [`few`].
 const BY_CORES: &str = "XIAOHU_NATIVE_SECOND_QUEUE_BY_CORES";
+
+/// `XIAOHU_NATIVE_SECOND_QUEUE_SIX_CORES` (`0`: off, `hybrid`: 6+ fast cores with slow cores beside alone, unset/`1`/`all`: any 6+ fast cores with 12+ usable threads).
+/// On by itself, paired with [`super::threads_async`]'s live CPU-limit guard (`XIAOHU_NATIVE_SECOND_QUEUE_CPU_GUARD`, bound strictly to this rule)
+/// which steps compute back to graphics whenever recording is late.
+const SIX_CORES: &str = "XIAOHU_NATIVE_SECOND_QUEUE_SIX_CORES";
 
 /// As many fast cores as the PC has that the second queue was measured on.
 const MANY_CORES: usize = 8;
+/// Minimum fast physical cores for [`SIX_CORES`].
+const SIX_FAST_CORES: usize = 6;
 
-/// Whether `fast` processors on `cores` cores, of `usable` in all, are few. `by_cores`: not where there are cores enough and slow ones to take the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SixCores {
+    Off,
+    /// Six or more fast cores with slow cores beside (`usable > 12`).
+    Hybrid,
+    /// Six or more fast cores with at least twelve usable threads (`usable >= 12`).
+    All,
+}
+
+impl SixCores {
+    fn parse(said: Option<&str>) -> SixCores {
+        match said.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "off" | "false" | "no") => SixCores::Off,
+            Some("hybrid") => SixCores::Hybrid,
+            _ => SixCores::All,
+        }
+    }
+}
+
+/// Whether `fast` processors on `cores` cores, of `usable` in all, are few for the second queue.
+fn are_few_with(fast: usize, cores: usize, usable: usize, by_cores: bool, six: SixCores) -> bool {
+    if fast > FEW {
+        return false;
+    }
+    if by_cores && cores >= MANY_CORES && usable > FEW {
+        return false;
+    }
+    match six {
+        SixCores::Off => true,
+        SixCores::Hybrid => !(cores >= SIX_FAST_CORES && usable > FEW),
+        SixCores::All => !(cores >= SIX_FAST_CORES && usable >= FEW),
+    }
+}
+
+/// True iff this PC was `few` under the prior rule (`SixCores::Off`) and admitted only by `six`.
+fn admitted_by_six_cores(fast: usize, cores: usize, usable: usize, by_cores: bool, six: SixCores) -> bool {
+    are_few(fast, cores, usable, by_cores) && !are_few_with(fast, cores, usable, by_cores, six)
+}
+
+/// Whether `fast` processors on `cores` cores, of `usable` in all, are few under `by_cores` alone (`SixCores::Off`).
 fn are_few(fast: usize, cores: usize, usable: usize, by_cores: bool) -> bool {
-    fast <= FEW && !(by_cores && cores >= MANY_CORES && usable > FEW)
+    are_few_with(fast, cores, usable, by_cores, SixCores::Off)
 }
 
 pub(crate) struct Part {
     word: &'static str,
-    switch: &'static str,
+    pub(crate) switch: &'static str,
     when: When,
     there: AtomicBool,
     held: AtomicBool,
@@ -88,6 +162,7 @@ impl Part {
                 || rayless_lean(self.switch)
                 || savings(self.switch)
                 || after_picture(self.switch)
+                || tiny_sooner(self.switch)
                 || history_rest_by_itself(self.switch)
                 || estimate_quick_by_itself(self.switch)
                 || xiaohu_native_core::switch::less_work(self.switch)
@@ -296,6 +371,8 @@ pub(crate) static RAY_LENGTHS_KEPT: Part = Part::new("ray_lengths_kept", "XIAOHU
 /// The ray structures of people and cars 15 m away or more are brought up to date in every second or third frame (`render/rays_beat.rs`). Not by itself
 /// until a run in a crowd has shown what it saves, and somebody has looked at mirrors.
 pub(crate) static RAY_FAR_BEAT: Part = Part::new("ray_far_beat", "XIAOHU_NATIVE_PC_RAY_FAR_BEAT", When::Never);
+/// Extends dynamic BLAS refit throttling with behind-camera awareness (`camera_place::stance_now`), small angular-size tiers, and 256-instance TLAS scans (`render/rays_beat.rs`, `RefitCull`). Keeps everything within 15 m in front of the camera at full rate, throttles behind-camera BLASes from 6 m on (every 3rd/4th frame), stays active at 33-45 fps, and pauses in Photo Mode. Off by itself until measured.
+pub(crate) static RAY_REFIT_CULL: Part = Part::new("ray_refit_cull", "XIAOHU_NATIVE_PC_RAY_REFIT_CULL", When::Never);
 /// Long-lived static ray structures are built for fast tracing without `MINIMIZE_MEMORY`: file BLASes drop `MINIMIZE_MEMORY` while the card has room (`ROOMY`),
 /// and static compactable engine BLASes (`ALLOW_COMPACTION | FAST_BUILD`, no `ALLOW_UPDATE`) are promoted to `FAST_TRACE` (`render/rays.rs`, `render/structures.rs`).
 /// Same ray-triangle intersections; off by itself until measured.
@@ -338,10 +415,23 @@ pub(crate) static TWIN_PLANES: Part = Part::new("twin_planes", "XIAOHU_NATIVE_PC
 /// [`TWIN_PLANES`], which it brings with it; and where the engine says that what was in both planes is not needed any more, neither goes there ([`DISCARDS`]
 /// copies depth with a stencil there all the same). Not by itself until a run has shown the same pictures: it takes the engine at its word.
 pub(crate) static TWIN_ANEW: Part = Part::new("twin_anew", "XIAOHU_NATIVE_PC_TWIN_ANEW", When::Never);
+/// Both planes of the material-masks depth+stencil texture are not copied to their twins before `CS_GenerateMaterialMasks`, which unconditionally writes
+/// every pixel of both planes (`render/layouts.rs`, `Tracker::made_whole_planes`; `render/recorder.rs`). Off by itself until measured.
+pub(crate) static MASKS_WHOLE: Part = Part::new("masks_whole", "XIAOHU_NATIVE_PC_MASKS_WHOLE", When::Never);
+/// Single-mip, single-slice two-plane depth textures stay at home until a command actually writes a plane through a UAV, moving only the plane(s) that
+/// command writes (`render/layouts.rs`, `Tracker::writes_planes_late`). Off by itself until measured.
+pub(crate) static TWIN_PLANES_LATE: Part = Part::new("twin_planes_late", "XIAOHU_NATIVE_PC_TWIN_PLANES_LATE", When::Never);
 /// Rows go back to the title's memory only for textures whose address it has (`render/asked.rs`). On by itself (`=0` turns it off).
 pub(crate) static ROWS_ASKED: Part = Part::new("rows_asked", "XIAOHU_NATIVE_PC_ROWS_ASKED", When::Always);
 /// The title's own compute runs beside its draws ([`super::threads_async`]).
 pub(crate) static SECOND_QUEUE: Part = Part::new("second_queue", "XIAOHU_NATIVE_SECOND_QUEUE", When::Never);
+/// The sun's tiled shadow rasterization (`CS_ShadowRenderTiled*`) runs on a sixth compute queue beside GI/probes (`render/sun_tiled_queue.rs`).
+/// RTX 30/40/50 (>= 10 GB) with rays on alone; on by itself via `SAVINGS`.
+pub(crate) static SUN_TILED_QUEUE: Part = Part::new("sun_tiled_queue", "XIAOHU_NATIVE_PC_SUN_TILED_QUEUE", When::Never);
+/// Under `SECOND_QUEUE` with `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=3` (default, holding signals), keep graphics lists open across
+/// CPU-only 32-bit progress notes (`label_word` / `Order::Note`, which never flush or signal a GPU fence) just as single-queue runs already do.
+/// Bit-exact; off by itself until measured in turns (`render/hooks.rs`, `ends_there_with`).
+pub(crate) static LISTS_OVER_NOTES: Part = Part::new("lists_over_notes", "XIAOHU_NATIVE_PC_LISTS_OVER_NOTES", When::Never);
 /// A queue is not told to wait for a word whose value it is behind already (`render/submit.rs`, `Signals::is_behind`): each spared wait avoids a
 /// `Wait` call and keeps neighbouring command lists in one `ExecuteCommandLists` call. Off by itself until measured alone.
 pub(crate) static WAITS_SPARED: Part = Part::new("waits_spared", "XIAOHU_NATIVE_PC_WAITS_SPARED", When::Never);
@@ -407,6 +497,8 @@ pub(crate) static FACES_AT_SPEED: Part = Part::new("faces_at_speed", "XIAOHU_NAT
 pub(crate) static TREES_AT_SPEED: Part = Part::new("trees_at_speed", "XIAOHU_NATIVE_TREES_AT_SPEED", When::Never);
 /// The networks that fold faces and cloth run for who is in the picture and near enough for a fold to be seen, not for people behind the camera or far away (engine/face_reach.rs); always for the player, in staged scenes and in Photo Mode. Off by itself.
 pub(crate) static FACE_REACH: Part = Part::new("face_reach", "XIAOHU_NATIVE_PC_FACE_REACH", When::Never);
+/// Off-screen people alone (`(vis & 0x0B) == 0`) skip face and cloth GPU networks while every on-screen person and planar mirror stays full (`engine/face_reach.rs`). Off by itself.
+pub(crate) static FACES_OFFSCREEN: Part = Part::new("faces_offscreen", "XIAOHU_NATIVE_PC_FACES_OFFSCREEN", When::Never);
 /// While no water is in the picture the title works it out 30 times a second, not in every frame ([`super::water_rest`]). Not by itself until a run has shown
 /// what it is worth, and that nothing floats otherwise.
 pub(crate) static WATER_REST: Part = Part::new("water_rest", "XIAOHU_NATIVE_PC_WATER_REST", When::Never);
@@ -426,6 +518,8 @@ pub(crate) static PUDDLE_AT_SPEED: Part = Part::new("puddle_at_speed", "XIAOHU_N
 pub(crate) static BEATS_APART: Part = Part::new("beats_apart", "XIAOHU_NATIVE_PC_BEATS_APART", When::Never);
 /// What rests has a place of its own in the common period: the caches, our own light, the probes and the reflections one after the other, so that no frame bears two of them and the frames are even. The same work, spread. Off by itself.
 pub(crate) static BEATS_EVEN: Part = Part::new("beats_even", "XIAOHU_NATIVE_PC_BEATS_EVEN", When::Never);
+/// With [`BEATS_EVEN`]: balances the 4 resting passes by GPU weight (`Caches=0`, `Gather=1/3`, `Mirrors=2/3`, `Fog=1/3` at 30 Hz) and gates deferral on heavy passes (`Caches`, `Gather`) by frame time so `Fog` never pushes `Mirrors` into `Caches` and 3-way spikes drop out (`engine/beats.rs`). Same work, evener frames and 1 % lows; off by itself until measured.
+pub(crate) static BEATS_BALANCE: Part = Part::new("beats_balance", "XIAOHU_NATIVE_PC_BEATS_BALANCE", When::Never);
 /// What rests goes on resting along houses: the title's number of how far indoors the camera is slides there, outdoors, and counted as another room ([`super::probe_rest`],
 /// `Rooms`). For the light caches and for the fog. Not by itself until a run has shown what it is worth, and films that the light is there at a tunnel's mouth.
 pub(crate) static REST_BY_ROOMS: Part = Part::new("rest_by_rooms", "XIAOHU_NATIVE_PC_REST_BY_ROOMS", When::Never);
@@ -434,9 +528,9 @@ pub(crate) static SHADOW_SHARPNESS: Part = Part::new("shadow_sharpness", "XIAOHU
 /// Sun maps wider than High's 2048 points keep High's depth bias, against rings of shadow in low sun ([`super::sun_bias`]). It is seen, so never by itself.
 /// (Not among those that take turns: the title works the bias out when settings are applied, not in every frame.)
 pub(crate) static SUN_BIAS_HIGH: Part = Part::new("sun_bias_high", "XIAOHU_NATIVE_SUN_BIAS_HIGH", When::Never);
-/// Strands of hair are one drawn pixel wide with DLSS, and not blurred close by (`render/hair.rs`; NVIDIA alone). Not by itself until somebody has compared
-/// the pictures.
-pub(crate) static FINE_HAIR: Part = Part::new("fine_hair", "XIAOHU_NATIVE_FINE_HAIR", When::Never);
+/// Strands of hair are one drawn pixel wide with DLSS, and not blurred close by (`render/hair.rs`; NVIDIA alone). On by itself (`XIAOHU_NATIVE_FINE_HAIR=0`
+/// off).
+pub(crate) static FINE_HAIR: Part = Part::new("fine_hair", "XIAOHU_NATIVE_FINE_HAIR", When::Always);
 /// With ray tracing, what floors, paint and windows mirror goes into a longer history of ours, so that it does not crawl and sparkle (`render/smooth/mirrored.rs`).
 /// Not by itself until somebody has compared the pictures.
 pub(crate) static CALM_REFLECTIONS: Part = Part::new("calm_reflections", "XIAOHU_NATIVE_CALM_REFLECTIONS", When::Never);
@@ -450,9 +544,17 @@ pub(crate) static PROBE_REST: Part = Part::new("probe_rest", "XIAOHU_NATIVE_PC_P
 /// to 10 Hz in anti-phase even alongside [`PROBE_REST`] (`render/gi_pace.rs`); scheduled cell renewals (`BUDGET = 256`) continue unchanged, and every
 /// cache wake (lamps, cuts, loads, indoors changes, cutscenes, close views, Photo Mode) runs full checks immediately. Off by itself.
 pub(crate) static GI_CHECK_REST: Part = Part::new("gi_check_rest", "XIAOHU_NATIVE_PC_GI_CHECK_REST", When::Never);
+/// With ray tracing on, caps steady world-space light-cache runs to at most 1-in-2 frames (preventing back-to-back runs and cache+gather collisions below 60 fps) and spreads each 256-cell scheduled renewal across two active runs (`128` cells/run via `XIAOHU_NATIVE_GI_SPREAD_CELLS`; `engine/probe_rest.rs`, `render/gi_pace.rs`). All wakes run at full 256 on frame 0; off by itself.
+pub(crate) static GI_CACHE_SPREAD: Part = Part::new("gi_cache_spread", "XIAOHU_NATIVE_PC_GI_CACHE_SPREAD", When::Never);
+/// With ray tracing on at high internal widths (`> 1704 px`, e.g. 2560x1440 DLAA), scales driving `near` by `width/1704` while keeping the strict `31/width` fill bound on edge turns, and leaves out unread `CS_ScreenProbes_PrefilterRadianceMips` (`17e736204a05a105`) on rested RT frames (`engine/gather_rest.rs`, `render/gather_rest.rs`). Off by itself.
+pub(crate) static GATHER_1440_REST: Part = Part::new("gather_1440_rest", "XIAOHU_NATIVE_PC_GATHER_1440_REST", When::Never);
 /// With ray tracing the rays of the light around are traced 30 times a second, not in every frame, while the view does not turn ([`super::gather_rest`]). Not by
 /// itself until a run has shown what it is worth, and films that nothing trails.
 pub(crate) static GATHER_REST: Part = Part::new("gather_rest", "XIAOHU_NATIVE_PC_GATHER_REST", When::Never);
+/// With [`GATHER_REST`] and ray tracing on alone: allows screen-probe gathering (whose title `CS_ScreenProbes_TemporalResolve` stays on under Ray Reconstruction)
+/// to rest at 30 Hz (and 1-in-3 via `rest_slow_even` below 39 fps) under `STRICT` turn guards while Ray Reconstruction is active, standing down whenever raw reflections
+/// (`rr::raw`) are enabled (`render/gather_rest.rs`, `engine/gather_rest.rs`). Reflections (`mirror_rest`) and all RR guides stay fresh every frame. Off by itself.
+pub(crate) static GATHER_REST_RR: Part = Part::new("gather_rest_rr", "XIAOHU_NATIVE_PC_GATHER_REST_RR", When::Never);
 /// With [`GATHER_REST`], without ray tracing: the same passes rest there too, where they find nothing but the sky and `raise` of ours writes over their
 /// light in every frame ([`super::gather_rest`], `may_rest_without_rays`). A trial: nobody has seen a frame of it.
 pub(crate) static GATHER_REST_RAYLESS: Part = Part::new("gather_rest_rayless", "XIAOHU_NATIVE_PC_GATHER_REST_RAYLESS", When::Never);
@@ -468,6 +570,8 @@ pub(crate) static GATHER_PACE: Part = Part::new("gather_pace", "XIAOHU_NATIVE_PC
 pub(crate) static ALPHA_GI_REST: Part = Part::new("alpha_gi_rest", "XIAOHU_NATIVE_PC_ALPHA_GI_REST", When::Never);
 /// With ray tracing the bounced light volume for smoke, glass and particles rests in phase with `probe_rest` (30 Hz, or `gather_rest` if `probe_rest` is off) instead of tracing rays every frame (`render/alpha_gi_rest.rs`); also avoids zero-constant sky-poisoned alpha traces on `probe_rest` rested frames. Off by itself.
 pub(crate) static ALPHA_GI_RAYS: Part = Part::new("alpha_gi_rays", "XIAOHU_NATIVE_PC_ALPHA_GI_RAYS", When::Never);
+/// With ray tracing on, leaves out dead hit-shading (`CS_RaytracingResolve`, `CS_DummyResolve`) and shader-bin sorting dispatches for rested screen probes, rested Alpha GI, and rested opaque reflections (`render/rested_hit_bins.rs`). Bit-exact; off by itself.
+pub(crate) static RESTED_HIT_BINS: Part = Part::new("rested_hit_bins", "XIAOHU_NATIVE_PC_RESTED_HIT_BINS", When::Never);
 /// With ray tracing, trims the live reflection running globals (`0x6b4_df70`/`0x6b4_df80` roughness fadeout to `[0.35, 0.70]` on Medium / `[0.45, 0.75]` on High so matte surfaces already covered by Screen Probes stop tracing rays, and `0x6b4_dff8` per-layer ray budget shares to `[0.70, 0.55, 0.60]` so full-screen layers halve dense cells while small mirrors keep 100%; `engine/refl_rays.rs`). Restores exact baseline values live when off, in cutscenes, on close look, or in Photo Mode. Off by itself.
 pub(crate) static REFL_RAYS: Part = Part::new("refl_rays", "XIAOHU_NATIVE_PC_REFL_RAYS", When::Never);
 /// With both of those and without ray tracing: our own light around rests in the same frames (`render/estimate.rs`, `our_light_rests`), 30 times a second it is
@@ -489,6 +593,19 @@ pub(crate) static MIRROR_DRIVE: Part = Part::new("mirror_drive", "XIAOHU_NATIVE_
 /// `71883e40620a567a.rested.compute.hlsl` — `1.0 %` cumulative (`5 m` near, jolt guard, 4-frame settle) standing/walking and `1.4 %` cumulative
 /// (`15 m` near, 3-frame settle) driving (`>= 6 m/s`), waking on room/doorway crossings. Off by itself until measured.
 pub(crate) static MIRROR_TURN: Part = Part::new("mirror_turn", "XIAOHU_NATIVE_PC_MIRROR_TURN", When::Never);
+/// With [`MIRROR_REST`] and ray tracing on alone: binds the 6-ring wave32 zero-LDS rested reflection shader (`71883e40620a567a.rested.wide`, 64 px
+/// border fill with whole-wave early exit on non-reflective pixels) and widens high-resolution edge limits inside 63 px (`1.4 %` standing/walking,
+/// `1.9 %` driving at `15 m` near) so native 2560x1440 driving does not lock out on the 32-pixel 5-ring clamp. Off by itself until measured.
+pub(crate) static MIRROR_WIDE: Part = Part::new("mirror_wide", "XIAOHU_NATIVE_PC_MIRROR_WIDE", When::Never);
+/// Bit-exact faster traced opaque reflection resolve (`71883e40620a567a.fast`, `render/mirror_rest.rs`): hardware SM 6.6 `float16_t` RNE, 128-bit LDS cells,
+/// 2 barriers (0 LDS atomics), and deduplicated/cached reprojection candidates. Runs on every traced frame including with `mirror_rest` off or Ray Reconstruction on.
+/// Same picture to the bit; off by itself until compiled and measured.
+pub(crate) static MIRROR_RESOLVE_FAST: Part = Part::new("mirror_resolve_fast", "XIAOHU_NATIVE_PC_MIRROR_RESOLVE_FAST", When::Never);
+/// With [`MIRROR_REST`] and ray tracing on: skips the dead opaque reflection pre-resolve chain (`CS_Tiling_Generate_Opaque`, `CS_RayPrePass_Opaque*`,
+/// same-list ray-budget/binning passes behind `CS_ClearRayBins`, `CS_RaytraceVBuffer*`, `CS_GenerateShaderBins_Tiled`, `CS_ResolveScreenSpace`, opaque `CS_RayMiss`,
+/// and rested `REFL_BINS` shader-bin offsets) whose outputs `71883e40.rested` never reads, and records `mirror_rest`'s `hits` texture copies inline without
+/// splitting the graphics command list (`render/mirror_rest.rs`, `render/rested_hit_bins.rs`). Bit-exact; on by itself in `SAVINGS`.
+pub(crate) static MIRROR_REST_DEAD: Part = Part::new("mirror_rest_dead", "XIAOHU_NATIVE_PC_MIRROR_REST_DEAD", When::Never);
 /// With [`GATHER_REST`]: the rays of the light around (not those of the reflections) go on resting while the view turns a little, up to some 45 degrees a
 /// second ([`super::gather_rest`], `TURN`). Not by itself until a run has shown what it is worth and a film that nobody sees it.
 pub(crate) static REST_TURN: Part = Part::new("rest_turn", "XIAOHU_NATIVE_PC_REST_TURN", When::Never);
@@ -498,6 +615,11 @@ pub(crate) static REST_TURN: Part = Part::new("rest_turn", "XIAOHU_NATIVE_PC_RES
 pub(crate) static REST_SLOW: Part = Part::new("rest_slow", "XIAOHU_NATIVE_PC_REST_SLOW", When::Never);
 /// The way between that and nothing: each rests in every third to sixth frame, never two of them in the same, and its light is made 25 times a second or more.
 pub(crate) static REST_SLOW_LESS: Part = Part::new("rest_slow_less", "XIAOHU_NATIVE_PC_REST_SLOW_LESS", When::Never);
+/// Unified slow-frame resting across 24 to 45 frames a second (`engine/beats.rs`, `EvenSlow`): light caches, gathering, reflections, fog and sky keep
+/// resting below 39 fps so no two of the four main passes rest in the same frame, none rests twice on end, each refreshes at least 15 to 18 times a second
+/// (20 to 31 Hz at 27 to 33 ms with all four active; 2-slot caches/fog under Ray Reconstruction), and cuts, lamps, rooms, flashes and turns wake at once.
+/// Off by itself until measured (`SAVINGS` one-line flip: `Cards::Rtx`, `States::Always`).
+pub(crate) static REST_SLOW_EVEN: Part = Part::new("rest_slow_even", "XIAOHU_NATIVE_PC_REST_SLOW_EVEN", When::Never);
 /// In the frames in which the two caches rest ([`PROBE_REST`]) the rays of the bounced light on glass, smoke and particles have their constants too, which the
 /// caches' passes else leave bound for them (`render/smoke_light.rs`). Without them those rays are of no length and find nothing. A mend, which costs a
 /// little; by itself once a run has shown the pictures and the cost.
@@ -509,6 +631,23 @@ pub(crate) static REST_WALK: Part = Part::new("rest_walk", "XIAOHU_NATIVE_PC_RES
 /// With [`GATHER_REST`] (with ray tracing or without): frames at rest run the lean form of `34fb51b8` (`render/gather_rest.rs`, `AGAIN_LEAN`) with the same
 /// bindings and outputs. Not by itself until runs and films have shown it.
 pub(crate) static REST_LEAN: Part = Part::new("rest_lean", "XIAOHU_NATIVE_PC_REST_LEAN", When::Never);
+/// At `>= 2048` drawn width with ray tracing on: `CS_FinalGather_0/1` shade `(even, even)` quarter-rate (921,600 px/f at 2560x1440) and `34fb51b8`
+/// reconstructs 8x8 with depth+normal bilateral wave shuffles and 6-ring (`+-64 px`) rested edge fill (`render/gather_quarter.rs`; NVIDIA alone). Standalone; off by itself.
+pub(crate) static GATHER_QUARTER: Part = Part::new("gather_quarter", "XIAOHU_NATIVE_PC_GATHER_QUARTER", When::Never);
+/// With [`GATHER_REST`] and ray tracing on: rested frames also leave out `CS_ScreenProbes_PrefilterRadianceMips` (`17e73620`) and
+/// `CS_ScreenSpaceBentCones_DisocclusionDilate` (`3811b073`), which have zero rested readers (`render/gather_rest.rs`; bit-exact). Off by itself.
+pub(crate) static GATHER_REST_DEAD: Part = Part::new("gather_rest_dead", "XIAOHU_NATIVE_PC_GATHER_REST_DEAD", When::Never);
+/// With [`GATHER_REST`] and ray tracing on: runs the 8x8 2-wave rested resolve (`34fb51b8.quarter.rested`) at all drawn widths, keeping stock
+/// 5-ring (`<= 32 px`) `AlikeNote` inside and strict same-surface outer rings (`+-48 px`, `+-64 px`: depth <=10%, normal dot >=0.94, same class,
+/// unobstructed 3D-planar midpoint `1/z` within 6%). Widens cumulative border headroom to 57.9 px (clamped <=63 px at 2560w/4K) ONLY while
+/// moving >=9 m/s (`gather_pace`) or turning smoothly fast (>=0.009/f); stays strictly 31 px everywhere else and snaps back on stop
+/// (`render/gather_quarter.rs`, `engine/gather_rest.rs`). Off by itself until verified in blind pairs.
+pub(crate) static GATHER_WIDE_REST: Part = Part::new("gather_wide_rest", "XIAOHU_NATIVE_PC_GATHER_WIDE_REST", When::Never);
+/// At all drawn widths with ray tracing on: replaces the lean NVIDIA pack's translated `CS_FinalGather_0/1` (`2dc364df`, `940c2635`) and active
+/// `CS_ScreenProbes_TemporalResolve` (`34fb51b8`) with stock-resolution `[WaveSize(32)]` stand-ins (early idle-group exit for
+/// `XIAOHU_NATIVE_GI_HALF_GATHER`, 8x8 `groupshared` LDS neighbor sharing, `WaveReadLaneFirst`, rsqrt-free normals, interior bilinear fast path;
+/// `render/gather_fast.rs`; NVIDIA alone). Bit-exact / stock resolution; yields to `GATHER_QUARTER` when active at `>= 2048w`.
+pub(crate) static GATHER_ACTIVE_FAST: Part = Part::new("gather_active_fast", "XIAOHU_NATIVE_PC_GATHER_ACTIVE_FAST", When::Never);
 /// Without ray tracing, while our own light writes over what the probes say of the light around, they work out only their shine, which is read (render/probes_shine.rs). The same picture. Off by itself.
 pub(crate) static PROBES_SHINE: Part = Part::new("probes_shine", "XIAOHU_NATIVE_PC_PROBES_SHINE", When::Never);
 /// F1 says how full the card's memory is, and what a choice takes of it before it is made (`panels/f1/card_line.rs`). It does nothing while the menu is closed.
@@ -528,6 +667,28 @@ pub(crate) static FOG_REST_RAYLESS: Part = Part::new("fog_rest_rayless", "XIAOHU
 /// widening view-shift limits (`(20 m, 0.035)`), tolerating outdoor doorway slides, and skipping ordinary daytime outdoor moving headlights while keeping
 /// night, rain, heavy fog, tunnels and long-reach searchlights awake ([`super::fog_rest`], [`super::fog_trails`]). Off by itself until measured.
 pub(crate) static FOG_DRIVE: Part = Part::new("fog_drive", "XIAOHU_NATIVE_PC_FOG_DRIVE", When::Never);
+/// With [`FOG_DRIVE`] and ray tracing on: uses the title's `INDOORS` share (`< 0.25`) and forced-weather precedence (`OVERRIDE > FORCE > OVER`) for
+/// daytime outdoor moving-headlight suppression at driving speed (`>= 12 m/s`), so non-zero exterior `ROOM` values and stale rainy cycle slots behind
+/// forced clear weather do not lock `fog_drive` at 0 % while keeping walking, standing, night, rain, tunnels and `>= 80 m` searchlights untouched
+/// (`engine/fog_rest.rs`, `engine/fog_trails.rs`). Off by itself until measured.
+pub(crate) static FOG_DRIVE_OUTDOORS: Part = Part::new("fog_drive_outdoors", "XIAOHU_NATIVE_PC_FOG_DRIVE_OUTDOORS", When::Never);
+/// With ray tracing on alone: rests volumetric fog at 20 Hz (`50 ms`) down to 28 fps (`36 ms`), tolerates outdoor doorway slides, and skips ordinary
+/// daytime outdoor moving headlights at walking, fighting and driving speeds using the title's `INDOORS` share and forced-weather precedence while keeping
+/// night, rain, heavy fog, tunnels, long-reach searchlights, new lamps/shots, fast turns, aiming and close views awake ([`super::fog_rest`],
+/// [`super::fog_trails`]). Off by itself until measured.
+pub(crate) static FOG_DAY_REST: Part = Part::new("fog_day_rest", "XIAOHU_NATIVE_PC_FOG_DAY_REST", When::Never);
+/// Bit-identical faster carry/keep shaders and batched compute-only barriers for volumetric fog rest (`shaders/fog_rest_fast.hlsl`,
+/// `render/fog_rest.rs`): interleaved `uint4`/`uint2` kept buffers, single-pass non-glass fusion, `groupshared` uniform setup, and `RINGS`-aware
+/// disocclusion search. Off by itself until compiled and measured.
+pub(crate) static FOG_CARRY_FAST: Part = Part::new("fog_carry_fast", "XIAOHU_NATIVE_PC_FOG_CARRY_FAST", When::Never);
+/// Above DLSS Quality 1440p drawn pixel count (`> 1,800,000`, e.g. native `2560x1440` or 4K), holds `volumetrics_raymarch_quality` (`+0x5e4`,
+/// `When::Reset`) at `medium` instead of `high` where unchosen (`settings/fog_cap.rs`), keeping the title's matched bilateral fog reconstruction
+/// without beam or smoke edges. Off by itself until measured.
+pub(crate) static FOG_NATIVE_CAP: Part = Part::new("fog_native_cap", "XIAOHU_NATIVE_PC_FOG_NATIVE_CAP", When::Never);
+/// With fog resting active (`engine/fog_rest.rs`): puts aside the fog made on a lamp-wake (`Step::Lamp`) or single-frame slow-dip (`Step::Calm` outside
+/// a cut/load settle window) frame so the very next calm frame can rest at once instead of marching a second full fog frame ("none was put aside").
+/// Off by itself until measured.
+pub(crate) static FOG_KEEP_WAKE: Part = Part::new("fog_keep_wake", "XIAOHU_NATIVE_PC_FOG_KEEP_WAKE", When::Never);
 /// The two far maps of the sun's shadows are drawn in turns ([`super::cascade_rest`]), the nearer of them only while the camera is slow. In no choice and
 /// nowhere by itself: cars that drive away from the sun blink (filmed on 1 January 2027).
 pub(crate) static CASCADE_REST: Part = Part::new("cascade_rest", "XIAOHU_NATIVE_PC_CASCADE_REST", When::Never);
@@ -547,6 +708,33 @@ pub(crate) static PROBES_16: Part = Part::new("probes_16", "XIAOHU_NATIVE_GI_PRO
 /// The sun's shadow in tiles for every other pixel runs with programs by hand in the place of the translations (`render/sun_chequered.rs`). Not by itself until a
 /// run has shown what it is worth, and that they say what the title's own say.
 pub(crate) static SUN_CHEQUERED: Part = Part::new("sun_chequered", "XIAOHU_NATIVE_FAST_SUN_CHEQUERED", When::Never);
+/// The grid of brightness for the picture's local exposure by a program of ours with the same result (`render/bilateral_grid.rs`). On by itself on NVIDIA via `SAVINGS`.
+pub(crate) static BILATERAL_GRID_FAST: Part = Part::new("bilateral_grid_fast", "XIAOHU_NATIVE_FAST_BILATERAL_GRID", When::Never);
+/// The sun's shadow is filtered for every other pixel once [`SUN_CHEQUERED`]'s hand-written programs are ready (`engine/sun_every_other.rs`). Keeps full shadow
+/// map resolution and skips cutscenes, close-ups, and Photo Mode. Off by itself until turns and blind pairs decide.
+pub(crate) static SUN_EVERY_OTHER: Part = Part::new("sun_every_other", "XIAOHU_NATIVE_PC_SUN_EVERY_OTHER", When::Never);
+/// `CS_GenerateShaderBinOffsets` (`8dd8d739047fe557`) by a wave-size-agnostic native stand-in using `TypedBuffer<4xF32>` views, unconditional empty-bin clears, and `AHEAD` prewarming (`render/shader_bins.rs`). Bit-exact; on by itself on NVIDIA via `SAVINGS`.
+pub(crate) static SHADER_BINS_FAST: Part = Part::new("shader_bins_fast", "XIAOHU_NATIVE_FAST_SHADER_BINS", When::Never);
+/// Clean native compute stand-in for `CS_ScreenProbes_RadianceSpatialFilter` (`8cb27ccf2d50c606`, `render/spatial_filter.rs`): groupshared 8x8 probe radiance cache (0 global loads in Loop 3), thread-`(0,0)`-only mean accumulators offloaded to groupshared, hoisted raw loads, and Wave32 reduction. Bit-exact; off by itself until compiled and measured.
+pub(crate) static SPATIAL_FILTER_FAST: Part = Part::new("spatial_filter_fast", "XIAOHU_NATIVE_FAST_SPATIAL_FILTER", When::Never);
+/// Clean native compute stand-in for `CS_ScreenSpaceBentConesCheckerboard` (`117143a278e9a631`, `render/bent_cones.rs`): native `sincos()`, fast `rcp()`, Wave32 `WaveActiveSum` replacing 64-way LDS atomics, and skipping the unread `u1` disocclusion pass on rested RT frames when `GATHER_REST_DEAD` is on while keeping `u0` bit-exact for tiled lighting. Off by itself until compiled and measured.
+pub(crate) static BENT_CONES_FAST: Part = Part::new("bent_cones_fast", "XIAOHU_NATIVE_FAST_BENT_CONES", When::Never);
+/// Clean native compute stand-in for `CS_ScreenProbes_EvaluateRayRequests_RayBinning` (`cb6adcc6da2613ff`, `render/eval_rays.rs`): Wave32 `WaveActiveSum` / `WaveMatch` atomic coalescing on `u1` and `u0`, wave-uniform probe loads, native `sincos()`, and fast `rcp()`. Bit-exact; off by itself until compiled and measured.
+pub(crate) static EVAL_RAYS_FAST: Part = Part::new("eval_rays_fast", "XIAOHU_NATIVE_FAST_EVAL_RAYS", When::Never);
+/// Scopes barriers inside `gi/probes` to compute waits and defers `Said::Memory` across 8 audited 1-hop pairwise-disjoint GI dispatch pairs (led by `TraceRays` -> `BentCones` and `FinalGather_1` -> `DisocclusionDilate`), flushing unconditionally before any dependent command or inline `aside` (`render/gi_barriers.rs`). Bit-exact; on by itself in `SAVINGS` on RTX.
+pub(crate) static GI_BARRIERS: Part = Part::new("gi_barriers", "XIAOHU_NATIVE_PC_GI_BARRIERS", When::Never);
+/// Bit-exact leaner form of [`SUN_CHEQUERED`] (`shaders/programs/sun_chequered.hlsli`, `SUN_LEAN 1`): early sky skip, deferred backface/zero-material G-buffer loads,
+/// early `apart` + dead `second_look` skip, contact-shadow `acc==0` early-out, and group-uniform `work==1` skip on flat tiles (`render/sun_chequered.rs`). Off by itself.
+pub(crate) static SUN_CHEQUERED_LEAN: Part = Part::new("sun_chequered_lean", "XIAOHU_NATIVE_PC_SUN_CHEQUERED_LEAN", When::Never);
+/// Bit-exact leaner form of `CS_GenerateMaterialMasks` (`f0c91b4d2578f5bf.compute.hlsl`, `XIAOHU_MATERIAL_MASKS_LEAN`): gates `altDepth`, `gbExt`, `gbAux`, `gbSpec`,
+/// `Nwet` oct decode, and duplicate `encode_oct24(diffN)` (`render/material_masks.rs`). Off by itself.
+pub(crate) static MATERIAL_MASKS_LEAN: Part = Part::new("material_masks_lean", "XIAOHU_NATIVE_PC_MATERIAL_MASKS_LEAN", When::Never);
+/// Bit-exact fast form of `CS_ProjDecalClassify` (`0e90505eff274aa4.fast.compute.hlsl`, `render/proj_decal.rs`): skips `objects` UAV reads
+/// when a pixel has no decal list, deduplicates `instances`/`list_of` per wave, and replaces the init barrier and LDS atomics with wave
+/// min/max (0 barriers on Wave64, 1 barrier and 0 atomics on Wave32/16). Off by itself.
+pub(crate) static PROJ_DECAL_FAST: Part = Part::new("proj_decal_fast", "XIAOHU_NATIVE_PC_PROJ_DECAL_FAST", When::Never);
+/// Phase-14 alpha transmission prefilter mip (`2da4beb386509b77`) and separable Gaussian blur X/Y (`3d002bca51069e01`, `f753697c1c03772b`) run native compute stand-ins with exact Karis/depth math and fewer barriers (`render/alpha_blur.rs`). Same picture to the bit; works with rays on/off and Ray Reconstruction on. Off by itself until measured.
+pub(crate) static ALPHA_BLUR_FAST: Part = Part::new("alpha_blur_fast", "XIAOHU_NATIVE_FAST_ALPHA_BLUR", When::Never);
 /// The closer culling of mesh groups asks for its reads of the depth pyramid in sixteens and not place by place (`shaders/nvidia/hidden_groups.hlsli`,
 /// `render/renewed.rs`; NVIDIA alone). The same answer; not by itself until a run has shown what it is worth.
 pub(crate) static CULL_READS: Part = Part::new("cull_reads", "XIAOHU_NATIVE_CULL_READS", When::Never);
@@ -571,6 +759,13 @@ pub(crate) static MIRROR_DRY_AT_SPEED: Part = Part::new("mirror_dry_at_speed", "
 /// The title's two programs for the lamps' shadow masks start no more groups than reach the last square with work (`render/lamp_squares.rs`). The same picture;
 /// not by itself until a run has shown what it is worth.
 pub(crate) static LAMP_SQUARES: Part = Part::new("lamp_squares", "XIAOHU_NATIVE_PC_LAMP_SQUARES", When::Never);
+/// Bit-exact 0-lamp form of `PS_PBR_MATERIAL_STANDARD` (`1cd9bc634417a981`) chosen on the GPU when `tex295` slice 0 has no local lamps
+/// (`render/tiled_nolamp.rs`; NVIDIA only). On by itself via `SAVINGS`.
+pub(crate) static TILED_NOLAMP: Part = Part::new("tiled_nolamp", "XIAOHU_NATIVE_PC_TILED_NOLAMP", When::Never);
+/// Single-pass 16x16 fused lamp shadow-mask reach scan (`shaders/lamp_squares_fast.hlsl`, `render/lamp_squares.rs`): one dispatch and one narrow buffer barrier
+/// compute both `HairOnly` and `NoHair` indirect bounds and cache the sibling reach across the back-to-back pair without a second scan, global barrier or state rebuild.
+/// Same picture to the bit; off by itself until compiled and measured.
+pub(crate) static LAMP_SQUARES_FAST: Part = Part::new("lamp_squares_fast", "XIAOHU_NATIVE_PC_LAMP_SQUARES_FAST", When::Never);
 /// At night fewer lamps draw their shadow maps anew in a frame than the title's 16, down to the 12 of its own Low, as long as every lamp near by, every one that
 /// moves and every one without a kept map has its own ([`super::lamp_budget`]). Not by itself until a run has shown what it is worth, and pictures that no
 /// shadow is missing.
@@ -647,6 +842,12 @@ pub(crate) static EMPTY_MESH: Part = Part::new("empty_mesh", "XIAOHU_NATIVE_PC_E
 /// what it is worth.
 pub(crate) static EMPTY_DISPATCH: Part = Part::new("empty_dispatch", "XIAOHU_NATIVE_PC_EMPTY_DISPATCH", When::Never);
 
+/// An indirect draw (`DrawInstanced` or `DrawIndexedInstanced`) whose arguments the card reads (when 4-byte aligned) takes its own
+/// `InstanceCount` at byte `+4` (or `VertexCountPerInstance` at `+0` for `VS_Decal`, `5d81780e36bf1a03`) as `ExecuteIndirect`'s command count
+/// (`render/empty_draw.rs`, `render/recorder.rs`). Skips ~55 of 64 empty `TiledWeathering` draws, ~145 of 192 empty `TiledLighting` draws, and
+/// empty `Octa` imposter draws in the command processor with the same picture to the bit. Off by itself until measured.
+pub(crate) static EMPTY_DRAW: Part = Part::new("empty_draw", "XIAOHU_NATIVE_PC_EMPTY_DRAW", When::Never);
+
 /// In a fight cars keep their full detail less far ([`super::car_detail`]). Not by itself: one can see it.
 pub(crate) static FIGHT_CARS: Part = Part::new("fight_cars", "XIAOHU_NATIVE_FIGHT_CARS", When::Never);
 
@@ -687,6 +888,30 @@ pub(crate) static GRASS_NEAR: Part = Part::new("grass_near", "XIAOHU_NATIVE_GRAS
 /// itself.
 pub(crate) static FAR_LEAVES: Part = Part::new("far_leaves", "XIAOHU_NATIVE_FAR_LEAVES", When::Never);
 
+/// Rigid (`64ea0f3428db6a24`) and skinned (`6539386abadf88c7`) foliage G-buffer pixel shaders move exact IGN alpha-dither before `pair_halves`,
+/// normal/material 16x-AF fetches, TBN, and SpecAA with pre-voxel wave early-out and SM 6.6 2x2-quad early-out (`render/renewed.rs`, `render/recorder.rs`;
+/// NVIDIA alone, bit-exact, live-toggleable via `ud[4].y` bit 0). Off by itself until measured.
+pub(crate) static LEAF_PIXELS_FAST: Part = Part::new("leaf_pixels_fast", "XIAOHU_NATIVE_PC_LEAF_PIXELS_FAST", When::Never);
+
+/// Rigid (`47ec43235084505f`) and skinned (`b0e293b1b8fa5a77`) trunk G-buffer pixel shaders skip wetness-map and rain-shadow texture fetches on draws
+/// where uniform dry parameters guarantee `wet == 0.0f` bit-for-bit (`render/renewed.rs`, `render/recorder.rs`; NVIDIA alone, live-toggleable via
+/// `ud[4].y` bit 0). Off by itself until measured.
+pub(crate) static TRUNK_DRY_FAST: Part = Part::new("trunk_dry_fast", "XIAOHU_NATIVE_PC_TRUNK_DRY_FAST", When::Never);
+
+/// Rigid (`903776ba469c8bac`) and skinned (`fe660f2d6d57de76`) trunk G-buffer mesh shaders skip
+/// branch-hierarchy wind work when `fade == 0.0`, reuse Pass 0 root-trunk sway on static far
+/// instances, and broadcast wave-uniform wind-field evaluations (`render/renewed.rs`, `render/recorder.rs`;
+/// NVIDIA alone, bit-exact for finite wind, live-toggleable via `ud[4].y` bit 0). Off by itself until built and measured.
+pub(crate) static TRUNK_FAR_WIND_FAST: Part = Part::new("trunk_far_wind_fast", "XIAOHU_NATIVE_PC_TRUNK_FAR_WIND_FAST", When::Never);
+
+/// Skinned foliage G-buffer mesh shader (`89a622617919c92a`, 128-thread `OWN`/`OWN_PAIR`) skips skinning
+/// and wind for hidden instances (`visBit != 0`), reuses Pass 0 skin matrices when `pBoneBase == cBoneBase`,
+/// skips branch-hierarchy wind when `fade == 0.0`, reuses Pass 0 root-trunk sway on static far instances,
+/// skips zero-amplitude leaf micro-flutter, and broadcasts wave-uniform wind-field evaluations
+/// (`render/renewed.rs`, `render/recorder.rs`; NVIDIA alone, bit-exact for finite wind, live-toggleable
+/// via `ud[4].y` bit 0). Off by itself until built and measured.
+pub(crate) static LEAF_FAR_WIND_FAST: Part = Part::new("leaf_far_wind_fast", "XIAOHU_NATIVE_PC_LEAF_FAR_WIND_FAST", When::Never);
+
 /// Leaves, fences and nets throw no sun shadow far away (`render/purpose.rs`, `is_far_cutout`; every card). It is seen, so never by itself.
 pub(crate) static CUTOUT_SHADOWS_NEAR: Part = Part::new("cutout_shadows_near", "XIAOHU_NATIVE_CUTOUT_SHADOWS_NEAR", When::Never);
 
@@ -725,6 +950,16 @@ pub(crate) static ANISO_SEEN: Part = Part::new("aniso_seen", "XIAOHU_NATIVE_ANIS
 /// Dynamic samplers keep full anisotropy while standing or moving slowly and drop to `XIAOHU_NATIVE_ANISO_SPEED_MAX` (default 4) at driving speed (`render/samplers.rs`). Off until measured; takes turns live without stalls or a new pack.
 pub(crate) static ANISO_AT_SPEED: Part = Part::new("aniso_at_speed", "XIAOHU_NATIVE_ANISO_AT_SPEED", When::Never);
 
+/// Standalone speed-adaptive anisotropy (`render/samplers.rs`): keeps full 16x while standing or walking, and at driving speed (`>= 13 m/s`, back `<= 8 m/s`,
+/// guarded in Photo Mode/cutscenes/aiming) caps dynamic surface samplers at `XIAOHU_NATIVE_ANISO_SPEED_FREE_MAX` (default 8) and reverts non-surface samplers
+/// to engine-own filtering even when `ANISO_CAP` is off (unless the player set `XIAOHU_NATIVE_ANISO`). On by itself via `SAVINGS` on RTX cards like `ANISO_AT_SPEED`; takes turns live without a new pack.
+pub(crate) static ANISO_SPEED_FREE: Part = Part::new("aniso_speed_free", "XIAOHU_NATIVE_ANISO_SPEED_FREE", When::Never);
+
+/// At high or native drawn size (`render/samplers.rs`), keeps non-surface dynamic samplers at the title's own filtering, caps surface anisotropy
+/// (`XIAOHU_NATIVE_SAMPLERS_ANISO`, default 8), and at native scale (`>= 95%`, DLAA) softens the engine's `-1.0` upscaler mip bias
+/// (`XIAOHU_NATIVE_SAMPLERS_CALM`, default 0.5, keeping `-0.5` so ray-traced glass stays clear). Off by itself; takes turns live without a new pack.
+pub(crate) static NATIVE_SAMPLERS: Part = Part::new("native_samplers", "XIAOHU_NATIVE_SAMPLERS", When::Never);
+
 /// While moving fast without ray tracing (camera speed > 12 m/s, off < 8 m/s via V04's speed measure; never in Photo Mode, cutscenes, aiming or standing):
 /// runs light caches at 1/3 of frames with `REST_BY_ROOMS`, relaxes rayless probe gathering, volumetric fog and sky prepass (`engine/motion_rest.rs`). Off by default.
 pub(crate) static MOTION_REST: Part = Part::new("motion_rest", "XIAOHU_NATIVE_PC_MOTION_REST", When::Never);
@@ -746,10 +981,16 @@ pub(crate) static CONSOLE_ONLY: Part = Part::new("console_only", "XIAOHU_NATIVE_
 pub(crate) static POST_REST: Part = Part::new("post_rest", "XIAOHU_NATIVE_PC_POST_REST", When::Never);
 /// How bright the picture is, as a whole and place by place, is measured in two frames of four while the view is steady; what is shown goes on following it in every frame. It wakes at cuts, jumps, fast turns and below 40 frames a second. Off by itself.
 pub(crate) static EXPOSURE_REST: Part = Part::new("exposure_rest", "XIAOHU_NATIVE_PC_EXPOSURE_REST", When::Never);
+/// Exposure's luminance downsample reads the full-resolution scene directly, skipping the pre-optical-mask `CS_BloomDownsampleKaris` pass that bloom overwrites (`render/exposure_direct.rs`). Off by itself.
+pub(crate) static EXPOSURE_DIRECT: Part = Part::new("exposure_direct", "XIAOHU_NATIVE_PC_EXPOSURE_DIRECT", When::Never);
 
 /// In phases 36 (`sky and environment prepass`) and 18 (`reflection map`), the steady programs of the sky rest in two of three frames ([`super::sky_rest`]).
 /// Off by itself until jumps of the clock and the weather have shown no fault, and a run what it saves.
 pub(crate) static SKY_REST: Part = Part::new("sky_rest", "XIAOHU_NATIVE_PC_SKY_REST", When::Never);
+/// With [`SKY_REST`]: lets the steady programs of the sky keep resting on slow frames between 25.5 ms and 40 ms (down to 25 fps) instead of running all
+/// twelve passes right on slow or 1%-low frames, keeping every camera, weather, clock, cut and cutscene guard intact ([`super::sky_rest`]). Off by itself
+/// until measured.
+pub(crate) static SKY_SLOW: Part = Part::new("sky_slow", "XIAOHU_NATIVE_PC_SKY_SLOW", When::Never);
 
 /// The depth is not made as large as the output (`CS_DepthUpscale`, one dispatch over every point of the output; `render/light.rs`, `ENLARGED`): the half of
 /// [`POST_REST`] that nobody can see, alone. No program read that depth in 23 whole frames that were written down, with depth of field and blur on. Off by
@@ -802,6 +1043,21 @@ pub(crate) static BESIDE_YIELDS: Part = Part::new("beside_yields", "XIAOHU_NATIV
 pub(crate) static CALM_PIPELINES: Part = Part::new("calm_pipelines", "XIAOHU_NATIVE_PC_CALM_PIPELINES", When::Never);
 /// Keeps what was drawn lately among the programs made ready at the start, notes what is drawn every half minute, and makes ready more of what stands beside a program that was missing, while one thread alone does so in play. Off by itself.
 pub(crate) static DRAWN_WARM: Part = Part::new("drawn_warm", "XIAOHU_NATIVE_PC_DRAWN_WARM", When::Never);
+/// On PCs with 20 GiB or more of memory where NVIDIA's default 512 MiB shader heap caps live pipelines to 4,096, raises the live cap to 5,632 while
+/// bounding startup preload to +512 (under 1 s extra), keeps mid-play neighbour prefetch narrow (`CALM_REACH`), and pauses background pipeline workers
+/// for 1.5 s after any foreground miss so clustered draws do not contend on Windows' shader cache lock (`render/pipelines.rs`, `render/programs.rs`). Off by itself.
+pub(crate) static PIPELINES_ROOM: Part = Part::new("pipelines_room", "XIAOHU_NATIVE_PC_PIPELINES_ROOM", When::Never);
+/// Caps `lead_depth`'s tick lead to `1.85` frame periods and its lean floor to `4.0 ms` so transient CPU or driver bursts cannot ratchet ticks past two
+/// frames in flight into the period-3 `Word::wait` (`asleep until the card was so far`) sawtooth (`render/lead_depth.rs`). Off by itself.
+pub(crate) static LEAD_EVEN: Part = Part::new("lead_even", "XIAOHU_NATIVE_PC_LEAD_EVEN", When::Never);
+/// Tightens `lead_depth` when the card is the limit: phase-smoothes the cadence anchor against alternating GPU frames, trims the pre-arrival cushion
+/// (`1.5 -> 0.6 ms`), scales the lean stand target mildly with frame period (up to `0.30 ms`), caps `floor` at `2.5 ms` and `lead` at
+/// `min(1.80 * period, period + first_way + 3.5 ms)`, and shrinks the high-res waitable-timer spin tail (`500 -> 150 us`) (`render/lead_depth.rs`).
+/// Same picture. Off by itself.
+pub(crate) static LEAD_SHORT: Part = Part::new("lead_short", "XIAOHU_NATIVE_PC_LEAD_SHORT", When::Never);
+/// Above twelve processors, switches job workers from `30 us` busy-looking to sleeping at once while the card holds ticks back (`>= 4.5 ms` pre-tick wait,
+/// resuming immediately below `2.0 ms`), cutting GPU-bound CPU use and heat without losing fps (`engine/jobs.rs`). Same picture. Off by itself.
+pub(crate) static GPU_BOUND_REST: Part = Part::new("gpu_bound_rest", "XIAOHU_NATIVE_PC_GPU_BOUND_REST", When::Never);
 
 /// Uses AVX-512F (with AVX2 fallback) for shadow-buffer comparison in `render/changed.rs`. Off by itself until measured.
 pub(crate) static CHANGED_AVX512: Part = Part::new("changed_avx512", "XIAOHU_NATIVE_PC_AVX512", When::Never);
@@ -821,6 +1077,11 @@ pub(crate) static RING_SEEN_ONLY: Part = Part::new("ring_seen_only", "XIAOHU_NAT
 /// Coalesces back-to-back `ExecuteCommandLists` submissions on each queue until a wait, write, signal, present, idle drain, or batch cap
 /// (`render/submit.rs`, `render/objects.rs`). Off by itself until measured.
 pub(crate) static SUBMIT_BATCH: Part = Part::new("submit_batch", "XIAOHU_NATIVE_PC_SUBMIT_BATCH", When::Never);
+
+/// Records [`crate::render::recorder::Recorder::aside`] passes (DLSS/FSR/XeSS and our own compute passes) inside the already-open
+/// graphics command list instead of closing before and after, eliminating 2 list boundaries per aside call (`render/recorder.rs`,
+/// `render/layouts.rs`). Same picture. Off by itself until measured.
+pub(crate) static ASIDE_INLINE: Part = Part::new("aside_inline", "XIAOHU_NATIVE_PC_ASIDE_INLINE", When::Never);
 
 /// Keeps what the archives give most often unpacked in memory (`system/hot_rpf.rs`), and lets what is asked for seldom go first. Held off, nothing is given
 /// out of it, but it is filled all the same. Off by itself until measured.
@@ -876,6 +1137,16 @@ pub(crate) static PROCESS_PRIORITY: Part = Part::new("process_priority", "XIAOHU
 /// while it does. The picture is softer where things move, so it is the player's to choose and never there by itself.
 pub(crate) static DLSS_LIGHTER: Part = Part::new("dlss_lighter", "XIAOHU_NATIVE_DLSS_LIGHTER", When::Never);
 
+/// With it, where the player chose no Ray Reconstruction preset, tries the lighter model (`Preset A`, falling back to `Preset D` then the library's own
+/// choice if refused; `render/rr.rs`, `render/dlss.rs`), as with `lighter` in F1 > Ray Reconstruction preset. Both features are kept while taking turns.
+/// Off by itself until timed and visually checked.
+pub(crate) static RR_LIGHTER: Part = Part::new("rr_lighter", "XIAOHU_NATIVE_RR_LIGHTER", When::Never);
+
+/// Bit-exact leaner scheduling of our own Ray Reconstruction pre-passes (`render/rr.rs`, `render/rr/objects.rs`, `render/rr/light.rs`, `render/rr/energy.rs`):
+/// replaces six full-GPU `SYNC_ALL + RT_AS` global barriers with targeted compute buffer UAV barriers, batches texture transitions, skips dead object-pairing
+/// dispatches when there is no prior frame or hit buffer, and overlaps independent passes in waves. Bit-identical inputs to NGX; off by itself until timed.
+pub(crate) static RR_OWN_LEAN: Part = Part::new("rr_own_lean", "XIAOHU_NATIVE_RR_OWN_LEAN", When::Never);
+
 /// With ray tracing the light around is evened out with that round it in its first six frames, not in the first alone: where a car has just been there is dark
 /// grain on the road else (`render/young_light.rs`). It is seen, and costs the card something in turns. Not by itself until films and a run have shown it.
 pub(crate) static YOUNG_LIGHT: Part = Part::new("young_light", "XIAOHU_NATIVE_YOUNG_LIGHT", When::Never);
@@ -883,6 +1154,31 @@ pub(crate) static YOUNG_LIGHT: Part = Part::new("young_light", "XIAOHU_NATIVE_YO
 /// While the 112-job serial graph between two frames runs (`engine/gap.rs`, `engine/jobs.rs`), all recording threads stand idle, so the engine's workers
 /// stay awake longer (`250 us`) to avoid kernel wake-ups between interdependent jobs. Off by itself until measured.
 pub(crate) static GAP_AWAKE: Part = Part::new("gap_awake", "XIAOHU_NATIVE_PC_GAP_AWAKE", When::Never);
+
+/// Per-queue deduplication of `Mapper::waits_for_mappings` (`render/mapper.rs`, `render/submit.rs`): skips redundant `ID3D12CommandQueue::Wait` calls when the
+/// same command queue has already waited for at least that mapping fence value. Bit-exact (D3D12 queues execute waits in FIFO order).
+pub(crate) static MAPPER_DEDUP: Part = Part::new("mapper_dedup", "XIAOHU_NATIVE_PC_MAPPER_DEDUP", When::Never);
+
+/// While recording threads actively record a frame (`engine/order.rs::GATE`), throttles the engine's 13 spinning job workers
+/// (`1..=3` active recorders: `<= 10 us`, `<= 2` lookers; `>= 4` active recorders: sleep at once) so idle workers stop stealing cores and
+/// SMT siblings from short recording jobs, while leaving full `30 us` looking intact during simulation and the inter-frame gap
+/// (`engine/jobs.rs`, `engine/order.rs`). Same picture.
+pub(crate) static WORKERS_YIELD_RECORD: Part = Part::new("workers_yield_record", "XIAOHU_NATIVE_PC_WORKERS_YIELD_RECORD", When::Never);
+
+/// Per-draw recording fast paths (`render/recorder.rs`): returns immediately from `barriers_for` when no inbox or engine barrier waits (~90% of
+/// calls), caches raw scissor inputs `(viewport, raw_scissor)` to skip `engine::scissor` and `RSSetScissorRects` on identical draws, and caches
+/// raw index/vertex buffer headers `(raw_addr, count, stride[, place])` to skip `title_address`/`Space::va`/`reach` lookups on repeated binds. Bit-exact.
+pub(crate) static DRAW_FAST_STATE: Part = Part::new("draw_fast_state", "XIAOHU_NATIVE_PC_DRAW_FAST_STATE", When::Never);
+
+/// Leaner view & ready-table hot path (`render/space.rs`, `render/views.rs`, `render/places.rs`): fuses `Space::buffer_place` (one lookup instead
+/// of four per buffer view), avoids WC-draining `LOCK XCHG` (`short_of.swap`/`told.swap`) when unchanged, and checks `Places::already_borrows`
+/// lock-free before acquiring `Places::making` on unchanged ready-table copies. Bit-exact; on by itself for all cards via `SAVINGS`.
+pub(crate) static RECORD_LEAN: Part = Part::new("record_lean", "XIAOHU_NATIVE_PC_RECORD_LEAN", When::Never);
+
+/// Tightens lean `lead_depth` when the card stands (`render/lead_depth.rs`): trims the intentional lean stand budget (`0.15 -> 0.04 ms`),
+/// flexes `OWN_CAP` (`1.0 -> 1.15`) only when `floor > 0.5 ms` (leaving smooth scenes at `1.0`), and preserves `floor` across brief
+/// CPU-pinched bursts while the card is actively standing. Bit-exact; on by itself on RTX cards ([`SAVINGS`]), not with generated pictures.
+pub(crate) static LEAD_TIGHT: Part = Part::new("lead_tight", "XIAOHU_NATIVE_PC_LEAD_TIGHT", When::Never);
 
 #[cfg(test)]
 thread_local! {
@@ -902,8 +1198,45 @@ thread_local! {
     pub(crate) static TEST_RING_SEEN_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for [`SUBMIT_BATCH`] in unit tests (`None`: follow the switch).
     pub(crate) static TEST_SUBMIT_BATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for [`MAPPER_DEDUP`] in unit tests (`None`: follow the switch).
+    pub(crate) static TEST_MAPPER_DEDUP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for [`ASIDE_INLINE`] in unit tests (`None`: follow the switch).
+    pub(crate) static TEST_ASIDE_INLINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for [`TEXTURES_AGAIN`] in unit tests (`None`: follow the switch).
     pub(crate) static TEST_TEXTURES_AGAIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for [`DRAW_FAST_STATE`] in unit tests (`None`: follow the switch).
+    pub(crate) static TEST_DRAW_FAST_STATE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for [`RECORD_LEAN`] in unit tests (`None`: follow the switch).
+    pub(crate) static TEST_RECORD_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for [`LEAD_TIGHT`] in unit tests (`None`: follow the switch).
+    pub(crate) static TEST_LEAD_TIGHT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+pub(crate) fn draw_fast_state_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DRAW_FAST_STATE.get() {
+        return on;
+    }
+    DRAW_FAST_STATE.on()
+}
+
+#[inline]
+pub(crate) fn record_lean_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RECORD_LEAN.get() {
+        return on;
+    }
+    RECORD_LEAN.on()
+}
+
+#[inline]
+pub(crate) fn lead_tight_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEAD_TIGHT.get() {
+        return on;
+    }
+    LEAD_TIGHT.on()
 }
 
 #[inline]
@@ -945,6 +1278,24 @@ pub(crate) fn submit_batch_on() -> bool {
         return on;
     }
     SUBMIT_BATCH.on()
+}
+
+#[inline]
+pub(crate) fn mapper_dedup_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MAPPER_DEDUP.get() {
+        return on;
+    }
+    MAPPER_DEDUP.on()
+}
+
+#[inline]
+pub(crate) fn aside_inline_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ASIDE_INLINE.get() {
+        return on;
+    }
+    ASIDE_INLINE.on()
 }
 
 /// Whether [`LISTS_ONCE`] is put in place: asked once, when the views are made (it costs 8 MiB of memory).
@@ -1021,20 +1372,20 @@ pub(crate) fn cached_slots_on() -> bool {
 }
 
 /// Those that can take turns.
-static PARTS: [&Part; 224] = [
+static PARTS: [&Part; 282] = [
     &RAY_REST, &HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &SKY_GUARD, &SKY_SHADE, &SKY_WITH_REST, &ROOM_SHINE, &AIR_LAMPS, &RAY_AHEAD,
     &FAR_LIT,
     &ROOM_BY_SIGHT, &ROOM_GRAINS, &LOCAL_COVER,
     &RAY_GATHER, &WAKES, &FEW_LOOK, &FEW_AWAKE, &LOOK_FREE, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WORLD_JOBS, &KEEP_YIELD, &QUEUE_TURN, &SCRIBE, &PORTER, &CHANGED_BYTES,
-    &EXACT_WAITS, &COMPUTE_WAITS, &RAY_BUILDS_FAST, &ONE_WAIT, &FEWER_CHANGES, &DISCARDS, &ROWS_ASKED, &WRITES_THROUGH, &SECOND_QUEUE, &WAITS_SPARED, &FG_PASS, &FG_SHOW,
+    &EXACT_WAITS, &COMPUTE_WAITS, &RAY_BUILDS_FAST, &ONE_WAIT, &FEWER_CHANGES, &DISCARDS, &ROWS_ASKED, &WRITES_THROUGH, &SECOND_QUEUE, &SUN_TILED_QUEUE, &LISTS_OVER_NOTES, &WAITS_SPARED, &FG_PASS, &FG_SHOW,
     &FG_SLEEPS, &FG_SHARPEN_LAST, &FG_OWN_WAITS, &SAME_VIEWS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &BODY_CROWD, &FIGHT_CARS, &WATER_REST, &CLOSER_THINGS,
     &CROWD_BODIES,
     &BODY_AT_SPEED,
-    &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GI_CHECK_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &FOG_DRIVE, &CUTOUT_SHADOWS_NEAR,
+    &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &LEAF_PIXELS_FAST, &TRUNK_DRY_FAST, &TRUNK_FAR_WIND_FAST, &LEAF_FAR_WIND_FAST, &PROBE_REST, &GI_CHECK_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &FOG_DRIVE, &FOG_DAY_REST, &FOG_CARRY_FAST, &FOG_NATIVE_CAP, &CUTOUT_SHADOWS_NEAR,
     &IMPOSTER_SHADOWS_NEAR, &NO_IMPOSTER_SHADOWS,
     &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &FINE_HAIR, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS, &NOTHING, &FEWER_LOCKS, &FAST_TABLES, &FAST_STAGE,
     &EMPTY_MESH, &CARS_BY_DRAWN, &MODELS_BY_PIXELS, &SHADOW_SIMPLER, &RAY_SIMPLER, &HIDDEN_WIDE, &EMPTY_EFFECTS, &ANISO_CAP, &CALM_MIP, &POST_REST, &SKY_REST, &SLOT_INDEX, &TEX_SHARDS, &SHADER_KIN,
-    &CHANGED_AVX512, &REPORT_APART, &CONTIGUOUS_TILES, &RING_SEEN_ONLY, &SUBMIT_BATCH, &RPF_OFTEN, &TEXTURES_AGAIN, &NOTED_SLOTS, &LASTING_WATCH, &LISTS_ONCE, &KEPT_VIEWS, &KEPT_RUNS, &KEEP_TABLE_CELLS, &RAY_LENGTHS_KEPT, &RAY_FAR_BEAT, &RAY_STILL_TRACE, &EMPTY_DISPATCH, &COLD_DOUBLES, &TAIL_FIRST, &EARLY_LONG, &FULL_PC, &FAR_BEAT, &FAR_RATES,
+    &CHANGED_AVX512, &REPORT_APART, &CONTIGUOUS_TILES, &RING_SEEN_ONLY, &SUBMIT_BATCH, &ASIDE_INLINE, &RPF_OFTEN, &TEXTURES_AGAIN, &NOTED_SLOTS, &LASTING_WATCH, &LISTS_ONCE, &KEPT_VIEWS, &KEPT_RUNS, &KEEP_TABLE_CELLS, &RAY_LENGTHS_KEPT, &RAY_FAR_BEAT, &RAY_REFIT_CULL, &RAY_STILL_TRACE, &EMPTY_DISPATCH, &EMPTY_DRAW, &COLD_DOUBLES, &TAIL_FIRST, &EARLY_LONG, &FULL_PC, &FAR_BEAT, &FAR_RATES,
     &SHORT_FIRST,
     &STREAM_YIELD,
     &ANISO_SEEN,
@@ -1048,18 +1399,27 @@ static PARTS: [&Part; 224] = [
     &FOG_REST_RAYLESS,
     &QUEUE_MORE_4, &QUEUE_MORE_8, &QUEUE_MORE_200, &QUEUE_MORE_8000, &QUEUE_MORE_400,
     &REST_WALK,
-    &SMOKE_LIGHT, &REST_TURN, &REST_SLOW, &REST_SLOW_LESS, &REST_BY_ROOMS,
+    &SMOKE_LIGHT, &REST_TURN, &REST_SLOW, &REST_SLOW_LESS, &REST_SLOW_EVEN, &REST_BY_ROOMS,
     &ENLARGED_REST,
     &ENLARGED_WHOLE,
     &LAMP_MAPS_WHOLE,
     &CASCADE_REST, &CASCADE_REST_FAST, &CASCADE_REST_STILL, &CASCADE_SPEED, &CASCADE_RAYS_REST, &FEWER_LAMP_MAPS, &PROBES_16,
     &SUN_CHEQUERED,
+    &SUN_EVERY_OTHER,
+    &SUN_CHEQUERED_LEAN,
+    &MATERIAL_MASKS_LEAN,
+    &PROJ_DECAL_FAST,
+    &ALPHA_BLUR_FAST,
     &CULL_READS, &SMALL_MESHLETS,
     &LAMP_SQUARES,
+    &TILED_NOLAMP,
+    &LAMP_SQUARES_FAST,
     &SORTS_REST, &SHINE_ONCE, &ESTIMATE_HALF, &ESTIMATE_QUICK, &ESTIMATE_HIER, &ESTIMATE_RAISE_FAST,
     &HALF_GATHER_RAYLESS,
-    &GATHER_REST_RAYLESS, &GATHER_DRIVE, &GATHER_PACE, &MIRROR_REST_RAYLESS, &MIRROR_DRIVE, &MIRROR_TURN, &PROBES_SLOW, &ESTIMATE_REST, &REST_LEAN,
+    &GATHER_REST_RAYLESS, &GATHER_DRIVE, &GATHER_PACE, &MIRROR_REST_RAYLESS, &MIRROR_DRIVE, &MIRROR_TURN, &MIRROR_WIDE, &MIRROR_RESOLVE_FAST, &MIRROR_REST_DEAD, &PROBES_SLOW, &ESTIMATE_REST, &REST_LEAN,
     &DLSS_LIGHTER,
+    &RR_LIGHTER,
+    &RR_OWN_LEAN,
     &WRITTEN_LATE,
     &WRITTEN_NAMED,
     &OWN_LEAD,
@@ -1071,9 +1431,9 @@ static PARTS: [&Part; 224] = [
     &TABLES_REST,
     &MENU_CARD_LINE,
     &FEWER_CLOCKS,
-    &TWIN_PLANES, &TWIN_ANEW,
+    &TWIN_PLANES, &TWIN_ANEW, &MASKS_WHOLE, &TWIN_PLANES_LATE,
     &YOUNG_LIGHT,
-    &GAP_AWAKE, &RAYLESS_REFL, &LAMPS_HIDDEN, &DEPTH_COPY_DIRECT, &EXPOSURE_REST, &BEATS_EVEN, &SUN_PROP_CULL, &WATER_FAR, &ALPHA_GI_REST, &FG_FINE_SLEEP, &PROBES_SHINE, &FACE_REACH, &CALM_PIPELINES, &RANK_CACHE, &CACHED_SLOTS, &FOUND_DIRECT, &PIPELINE_KEYS, &WATER_HIDDEN, &GRASS_DEPTH, &MESHLET_CULL_LAZY, &WATER_CALM, &DRAWN_WARM,
+    &GAP_AWAKE, &RAYLESS_REFL, &LAMPS_HIDDEN, &DEPTH_COPY_DIRECT, &EXPOSURE_REST, &EXPOSURE_DIRECT, &BEATS_EVEN, &BEATS_BALANCE, &SUN_PROP_CULL, &WATER_FAR, &ALPHA_GI_REST, &FG_FINE_SLEEP, &PROBES_SHINE, &FACE_REACH, &CALM_PIPELINES, &RANK_CACHE, &CACHED_SLOTS, &FOUND_DIRECT, &PIPELINE_KEYS, &WATER_HIDDEN, &GRASS_DEPTH, &MESHLET_CULL_LAZY, &WATER_CALM, &DRAWN_WARM, &PIPELINES_ROOM, &LEAD_EVEN, &LEAD_SHORT, &GPU_BOUND_REST,
     &PUDDLE_AT_SPEED,
     &MOTION_REST,
     &STILL_REST,
@@ -1089,6 +1449,31 @@ static PARTS: [&Part; 224] = [
     &TREES_AT_SPEED,
     &REFL_RAYS,
     &ALPHA_GI_RAYS,
+    &RESTED_HIT_BINS,
+    &NATIVE_SAMPLERS,
+    &SKY_SLOW,
+    &GI_CACHE_SPREAD,
+    &GATHER_1440_REST,
+    &SHADER_BINS_FAST,
+    &GATHER_QUARTER,
+    &GATHER_REST_DEAD,
+    &GATHER_WIDE_REST,
+    &GATHER_ACTIVE_FAST,
+    &GATHER_REST_RR,
+    &FOG_KEEP_WAKE,
+    &FACES_OFFSCREEN,
+    &FOG_DRIVE_OUTDOORS,
+    &ANISO_SPEED_FREE,
+    &SPATIAL_FILTER_FAST,
+    &BENT_CONES_FAST,
+    &EVAL_RAYS_FAST,
+    &GI_BARRIERS,
+    &BILATERAL_GRID_FAST,
+    &MAPPER_DEDUP,
+    &WORKERS_YIELD_RECORD,
+    &DRAW_FAST_STATE,
+    &RECORD_LEAN,
+    &LEAD_TIGHT,
 ];
 
 // ---------------------------------------------------------------------------
@@ -1302,6 +1687,8 @@ pub(crate) enum Cards {
 pub(crate) enum States {
     /// Without ray tracing alone.
     Rayless,
+    /// With ray tracing alone.
+    Rays,
     /// Both with ray tracing and without.
     Always,
 }
@@ -1346,24 +1733,26 @@ pub(crate) static SAVINGS: &[Saving] = &[
     Saving { of: SavingOf::Part(&PROBES_SHINE),                         cards: Cards::Rtx,    states: States::Rayless },
     Saving { of: SavingOf::Part(&FOG_REST_RAYLESS),                     cards: Cards::Rtx,    states: States::Rayless },
     Saving { of: SavingOf::Switch(crate::render::faster_rays::RAYLESS), cards: Cards::Rtx,    states: States::Rayless },
-    // (Nothing of these was measured with ray tracing on, or on a card that is no RTX: there they stay with who asks. The two that are on everywhere only leave
+    // (Nothing of these was measured on a card that is no RTX: there they stay with who asks. The ones that are on everywhere only leave
     // work of the processor's and the title's own programs out, and bring no program of ours to a card that has not run it. 2 January 2027.)
+    // (CLOSER_PLANTS stays Rayless: `v1-rlive` T21 measured +0.023 ms with rays ON, and wind gusts can sway leaves past `mad(r, 1.05, 0.25)`.)
     Saving { of: SavingOf::Part(&CLOSER_PLANTS),                        cards: Cards::Rtx,    states: States::Rayless },
     Saving { of: SavingOf::Part(&PUDDLE_REST),                          cards: Cards::All,    states: States::Always },
-    Saving { of: SavingOf::Part(&TWIN_PLANES),                          cards: Cards::Rtx,    states: States::Always },
-    Saving { of: SavingOf::Part(&ENLARGED_REST),                        cards: Cards::Rtx,    states: States::Always },
+    Saving { of: SavingOf::Part(&TWIN_PLANES),                          cards: Cards::All,    states: States::Always },
+    Saving { of: SavingOf::Part(&ENLARGED_REST),                        cards: Cards::All,    states: States::Always },
     Saving { of: SavingOf::Part(&SUN_CHEQUERED),                        cards: Cards::Rtx,    states: States::Always },
     Saving { of: SavingOf::Part(&SKY_REST),                             cards: Cards::Rtx,    states: States::Always },
-    Saving { of: SavingOf::Part(&DEPTH_COPY_DIRECT),                    cards: Cards::Rtx,    states: States::Always },
-    Saving { of: SavingOf::Part(&BEATS_EVEN),                           cards: Cards::Rtx,    states: States::Always },
-    Saving { of: SavingOf::Part(&CALM_PIPELINES),                       cards: Cards::Rtx,    states: States::Always },
-    Saving { of: SavingOf::Part(&BESIDE_YIELDS),                        cards: Cards::Rtx,    states: States::Always },
-    Saving { of: SavingOf::Part(&DRAWN_WARM),                           cards: Cards::Rtx,    states: States::Always },
+    Saving { of: SavingOf::Part(&DEPTH_COPY_DIRECT),                    cards: Cards::All,    states: States::Always },
+    Saving { of: SavingOf::Part(&BEATS_EVEN),                           cards: Cards::All,    states: States::Always },
+    Saving { of: SavingOf::Part(&CALM_PIPELINES),                       cards: Cards::All,    states: States::Always },
+    Saving { of: SavingOf::Part(&BESIDE_YIELDS),                        cards: Cards::All,    states: States::Always },
+    Saving { of: SavingOf::Part(&DRAWN_WARM),                           cards: Cards::All,    states: States::Always },
     // At speed alone (above 12 to 13 m/s, `render/samplers.rs`), and what the processor has less to do by (2 January 2027, city at 25 m/s):
     Saving { of: SavingOf::Part(&MOTION_REST),                   cards: Cards::Rtx,    states: States::Always },
     Saving { of: SavingOf::Part(&MIRROR_DRIVE),                  cards: Cards::Rtx,    states: States::Always },
     Saving { of: SavingOf::Part(&GATHER_DRIVE),                  cards: Cards::Rtx,    states: States::Always },
     Saving { of: SavingOf::Part(&ANISO_AT_SPEED),                cards: Cards::Rtx,    states: States::Always },
+    Saving { of: SavingOf::Part(&ANISO_SPEED_FREE),              cards: Cards::Rtx,    states: States::Always },
     Saving { of: SavingOf::Part(&PUDDLE_AT_SPEED),               cards: Cards::Rtx,    states: States::Always },
     Saving { of: SavingOf::Part(&BODY_AT_SPEED),                 cards: Cards::Rtx,    states: States::Always },
     // Disocclusion search unused by DLSS/FSR (131-frame audit; cut/pause guarded, hardware UAV clear):
@@ -1372,6 +1761,93 @@ pub(crate) static SAVINGS: &[Saving] = &[
     Saving { of: SavingOf::Part(&FOG_DRIVE),                     cards: Cards::Rtx,    states: States::Always },
     Saving { of: SavingOf::Part(&GATHER_PACE),                   cards: Cards::Rtx,    states: States::Always },
     Saving { of: SavingOf::Part(&MIRROR_TURN),                   cards: Cards::Rtx,    states: States::Always },
+    Saving { of: SavingOf::Part(&REST_SLOW_EVEN),                cards: Cards::Rtx,    states: States::Always },
+    // 4.3.3 bit-exact and verified defaults:
+    // Pure CPU / D3D12 omits (no custom shaders, no Wave32, no NVAPI, no AMD compiler wake):
+    Saving { of: SavingOf::Part(&EMPTY_DRAW),                    cards: Cards::All,    states: States::Always },
+    Saving { of: SavingOf::Part(&LISTS_OVER_NOTES),              cards: Cards::All,    states: States::Always },
+    Saving { of: SavingOf::Part(&FACES_OFFSCREEN),               cards: Cards::All,    states: States::Always },
+    // Bit-exact queue waits and depth-twin copy elisions:
+    Saving { of: SavingOf::Part(&WAITS_SPARED),                  cards: Cards::All,    states: States::Always },
+    Saving { of: SavingOf::Part(&TWIN_PLANES_LATE),              cards: Cards::All,    states: States::Always },
+    Saving { of: SavingOf::Part(&ENLARGED_WHOLE),                cards: Cards::All,    states: States::Always },
+    // Bit-exact NVIDIA-pack / Turing+ Wave32 shaders (RTX 20-50 and GTX 16; off on Radeon/Intel to keep COMPILER_GUARD & Wave32 rules):
+    Saving { of: SavingOf::Part(&PROJ_DECAL_FAST),               cards: Cards::Nvidia, states: States::Always },
+    Saving { of: SavingOf::Part(&LEAF_PIXELS_FAST),              cards: Cards::Nvidia, states: States::Always },
+    Saving { of: SavingOf::Part(&TRUNK_DRY_FAST),                cards: Cards::Nvidia, states: States::Always },
+    // Bit-exact far-wind and wave-uniform trunk mesh shaders (`903776ba`, `fe660f2d`, all 4 DXILs compiled):
+    Saving { of: SavingOf::Part(&TRUNK_FAR_WIND_FAST),           cards: Cards::Nvidia, states: States::Always },
+    Saving { of: SavingOf::Part(&LAMP_SQUARES_FAST),             cards: Cards::Nvidia, states: States::Always },
+    Saving { of: SavingOf::Part(&MATERIAL_MASKS_LEAN),           cards: Cards::Nvidia, states: States::Always },
+    Saving { of: SavingOf::Part(&MASKS_WHOLE),                   cards: Cards::Nvidia, states: States::Always },
+    // (SHADER_BINS_FAST stays off by itself until measured.)
+    Saving { of: SavingOf::Part(&TILED_NOLAMP),                  cards: Cards::Nvidia, states: States::Always },
+    // Paired with RTX-only SAVINGS (`SUN_CHEQUERED` and `FOG_DRIVE`; `SUN_TILED_QUEUE` stays off: global `ACTIVE_SLOT` is cleared by sibling recording threads before reveal):
+    Saving { of: SavingOf::Part(&SUN_CHEQUERED_LEAN),            cards: Cards::Rtx,    states: States::Always },
+    Saving { of: SavingOf::Part(&FOG_DRIVE_OUTDOORS),            cards: Cards::Rtx,    states: States::Always },
+    // Bit-exact ray structures, rested hit-bins, and dead rested GI passes (`GI_BARRIERS` stays off: 1-hop `DISJOINT_PAIRS` deferral can reorder transitive `X -> next` memory waits):
+    Saving { of: SavingOf::Part(&RESTED_HIT_BINS),               cards: Cards::All,    states: States::Rays },
+    Saving { of: SavingOf::Part(&GATHER_REST_DEAD),              cards: Cards::All,    states: States::Rays },
+    // (RAY_STILL_TRACE stays off: caused 0.7 to 1.6 s freezes ~17 times/hour in testing, 8 of 16 runs vs 0 of 29 without.)
+    Saving { of: SavingOf::Part(&RAY_BUILDS_FAST),               cards: Cards::Rtx,    states: States::Rays },
+    // Bit-exact reflection savings:
+    Saving { of: SavingOf::Part(&MIRROR_RESOLVE_FAST),           cards: Cards::Rtx,    states: States::Always },
+    Saving { of: SavingOf::Part(&MIRROR_REST_DEAD),              cards: Cards::All,    states: States::Always },
+    // Post-DLSS savings (1704x960 -> 2560x1440):
+    // (`BACKDROP_NEAR` stays off: 1-2 frames of stale frozen blur behind newly opened hints/wheels and `in_the_corner` does not bound expanded minimap width;
+    //  `EXPOSURE_DIRECT` stays off: skipping 13-tap Karis downsample drops firefly suppression and undersamples >85% of full-res HDR pixels.)
+    // Lossless Wave32 NVIDIA-pack stand-in for CS_ComputeLuminanceBilateralGrid (`fd46520032208bed`):
+    Saving { of: SavingOf::Part(&BILATERAL_GRID_FAST),           cards: Cards::Nvidia, states: States::Always },
+    // Bit-exact and zero-picture-change G-buffer defaults:
+    // Pure CPU / D3D12 omits and non-surface dynamic sampler revert (no custom shaders, no Wave32, no NVAPI):
+    Saving { of: SavingOf::Part(&MESHLET_CULL_LAZY),                         cards: Cards::All,    states: States::Always },
+    // Bit-exact render-target cast narrowing (`widen()` copies live texels via CopyResource, hands over Tracker UAV layout, re-binds all persistent slots, preserves `share()`, and skips row-major `in_place` targets):
+    // (NARROW_CASTS stays off by itself until measured and verified in a long run.)
+    // (ANISO_SEEN stays off: rejected in earlier measurement.)
+    // Bit-exact NVIDIA-pack 16-bit pair packing for cars & people (keeps translated ground grass) + unread mesh output trim:
+    // (PAIR_PACK_ACTORS stays off: rejected in earlier measurement.)
+    Saving { of: SavingOf::Switch(crate::render::nvidia::MESH_TRIM_SWITCH),  cards: Cards::Nvidia, states: States::Always },
+    // Bit-exact processor-side pacing, scheduling, buffer-copy offload, and queue-wait / timestamp trimming:
+    // LEAD_EVEN stays off by itself: 1.85 * period starved frame pacing at 70+ fps (capped 298/300 frames, stood 0.35 -> 1.82 ms, 73.4 -> 69.3 fps).
+    Saving { of: SavingOf::Part(&SHORT_FIRST),                   cards: Cards::All,    states: States::Always },
+    Saving { of: SavingOf::Part(&RANK_CACHE),                    cards: Cards::All,    states: States::Always },
+    // The card stands less between two frames (`render/lead_depth.rs`; not with generated pictures):
+    Saving { of: SavingOf::Part(&LEAD_TIGHT),                    cards: Cards::Rtx,    states: States::Always },
+    // LOOK_FREE stays off by itself on >12-thread CPUs: FULL_UNDER=1.5 / FREE_FROM=4.0 latches workers to sleep-at-once
+    // (288-300/300 frames under background compile, 120-156/300 even at 0 ms/s), collapsing job finds 1065 -> 65/f and
+    // lengthening the engine tick by +1.1 to +2.7 ms (rq-a1/c1 70.5-70.8 fps, rk-def 74.2 vs 4.3.2 75.5-76.1 fps).
+    // (PORTER stays off: rejected in earlier measurement.)
+    Saving { of: SavingOf::Part(&FEWER_CLOCKS),                  cards: Cards::All,    states: States::Always },
+    Saving { of: SavingOf::Part(&MAPPER_DEDUP),                  cards: Cards::All,    states: States::Always },
+    // Bit-exact recording, descriptor-table/run caching, buffer-copy diffing, and recording-aware worker yielding:
+    // (KEEP_TABLE_CELLS stays off: could bind a wrong texture and showed no measured gain.)
+    // (PIPELINE_KEYS stays off: unfixed UAF/ABA wrong-pipeline races across `KeyBook` and `Described::Drop` in `recorder.rs`.)
+    // (RING_SEEN_ONLY stays off: has a known data race and showed no measured gain.)
+    // (KEPT_RUNS stays off: could bind a wrong texture and showed no measured gain.)
+    // (CHANGED_BYTES stays off: has a known data race and showed no measured gain.)
+    // (CHANGED_AVX512 & LOOK_RESTS stay off: measured slower (+0.16 +- 0.14 ms and +0.05 +- 0.06 ms).)
+    // Bounced light at 1704x960 and native widths:
+    // (`GATHER_WIDE_REST`: outer 48/64 px rings require strict same-surface + planar midpoint continuity, and CPU budget
+    //  stays strictly 31 px unless moving >=9 m/s or turning smoothly fast; kept off by itself until verified in blind pairs;
+    //  `GI_CHECK_REST` stays off: only runs with rays ON where `PROBE_REST` is Rayless, so `watch_sky`/`whole_changes` never wakes `ShadeVerify` on dynamic lamps at 10 Hz.)
+    Saving { of: SavingOf::Part(&GATHER_ACTIVE_FAST),            cards: Cards::Nvidia, states: States::Rays },
+    // Mended `ASIDE_INLINE` (external upscalers isolated via `aside_alone`, deferred tracker re-entry, OM unbind) and
+    // `ALPHA_BLUR_FAST` (NaN-proof `load_weighted`/`karis_accept_weight`, exact Mip-4 UV parity, `raw_shifts` validation):
+    // (ASIDE_INLINE stays off in 4.3.3: 0.02 ms gain does not justify running external upscalers inline.)
+    Saving { of: SavingOf::Part(&ALPHA_BLUR_FAST),               cards: Cards::Nvidia, states: States::Always },
+    // Far sun-shadow cascade 3 rest (40..160 m trees/imposters/buildings) with rays ON alone (`cascade_rest.rs` self-gates on `finds_with_rays()` + stock `+0x980666`; Photo Mode, cutscene, clock, and movement guarded):
+    // (CASCADE_RAYS_REST stays off until visually verified: CASCADE_REST caused moving cars to flicker.)
+    // Bit-exact zero-VRAM CPU recording & scheduler savings for whole draw distance:
+    // (In paired testing the 14-part bundle lost 1.4 fps because CACHED_SLOTS caused 48k-80k false-positive 64 KiB retries per 300 frames,
+    //  doubling the frames' data copy time from 0.94 to 1.60 ms/f (peak 3.40 ms) and saturating PCIe WC buffers, while KEPT_VIEWS had 0/17.5M hits,
+    //  LISTS_ONCE polled an 8 MiB table, and WORKERS_YIELD_RECORD bounced global atomics under look_free::full(). Those stay off; only the two
+    //  proven high-impact reducers SAME_VIEWS (-2,088 buffer views/f) and FAST_TABLES (-29,629 WC table words/f) return, paired with EARLY_LONG
+    //  and RECORD_LEAN.)
+    // (EARLY_LONG: off by itself until measured.)
+    // (RECORD_LEAN: off by itself until measured.)
+    // (SAME_VIEWS: off by itself until measured.)
+    // (FAST_TABLES: off by itself until measured.)
+    // Keep `FOG_CARRY_FAST` off until barrier closing and a driving smoke test pass on GPU.
 ];
 
 /// Whether a word of [`SAVINGS_SWITCH`] asks for [`SAVINGS`]. `None` or empty: follow `by_itself`.
@@ -1390,6 +1866,7 @@ fn is_saving(switch: &str, said: Option<&str>, by_itself: bool, [nvidia, rtx, ra
     };
     let state_fits = match entry.states {
         States::Rayless => !rays,
+        States::Rays => rays,
         States::Always => true,
     };
     if !state_fits || (!nvidia && entry.cards != Cards::All) {
@@ -1461,6 +1938,20 @@ fn after_picture(switch: &str) -> bool {
     true
 }
 
+/// Whether the part with this switch is one of the pixel-bounded distance parts driven by `XIAOHU_NATIVE_TINY_SOONER`.
+fn is_tiny_sooner(switch: &str) -> bool {
+    [MODELS_BY_PIXELS.switch, SMALL_MESHLETS.switch].contains(&switch)
+}
+
+/// Whether `XIAOHU_NATIVE_TINY_SOONER` asks for the part with this switch. Each part's own switch (`=0`) goes first.
+fn tiny_sooner(switch: &str) -> bool {
+    if !is_tiny_sooner(switch) || crate::settings::optimised::tiny_plan().is_none() {
+        return false;
+    }
+    tracing::info!("the engine: {switch} is asked for ({})", crate::settings::optimised::TINY_SOONER);
+    true
+}
+
 fn takes_turns(word: &str) -> bool {
     those().0.iter().any(|part| part.word == word)
 }
@@ -1480,9 +1971,9 @@ static PHOTO_HELD: Mutex<Vec<&'static Part>> = Mutex::new(Vec::new());
 
 /// Parts held off while Photo Mode is open: every live picture-affecting saving that can change from one frame to the next.
 const PHOTO_PARTS: &[&Part] = &[
-    &DLSS_LIGHTER, &CASCADE_REST, &CASCADE_REST_FAST, &CASCADE_REST_STILL, &CASCADE_SPEED, &CASCADE_RAYS_REST, &SKY_REST, &FOG_REST, &FOG_REST_RAYLESS, &FOG_DRIVE,
+    &DLSS_LIGHTER, &RR_LIGHTER, &CASCADE_REST, &CASCADE_REST_FAST, &CASCADE_REST_STILL, &CASCADE_SPEED, &CASCADE_RAYS_REST, &SKY_REST, &SKY_SLOW, &FOG_REST, &FOG_REST_RAYLESS, &FOG_DRIVE, &FOG_DAY_REST,
     &GATHER_REST, &GATHER_REST_RAYLESS, &GATHER_DRIVE, &GATHER_PACE, &MIRROR_REST, &MIRROR_REST_RAYLESS, &MIRROR_DRIVE, &ESTIMATE_SHARED, &ESTIMATE_HALF, &HALF_GATHER_RAYLESS,
-    &ESTIMATE_HIER, &ESTIMATE_REST, &PROBE_REST, &GI_CHECK_REST, &PROBES_SLOW, &EXPOSURE_REST, &ALPHA_GI_REST, &POST_REST, &HISTORY_REST, &BACKDROP_NEAR,
+    &ESTIMATE_HIER, &ESTIMATE_REST, &PROBE_REST, &GI_CHECK_REST, &PROBES_SLOW, &EXPOSURE_REST, &EXPOSURE_DIRECT, &ALPHA_GI_REST, &POST_REST, &HISTORY_REST, &BACKDROP_NEAR,
     &CLOSER_THINGS, &CLOSER_PLANTS, &GRASS_DEPTH, &GRASS_NEAR, &FAR_LEAVES, &FACE_REACH, &ENLARGED_REST, &LAMPS_HIDDEN, &FEWER_LAMP_MAPS,
     &WATER_REST, &WATER_FAR, &WATER_HIDDEN, &WATER_CALM, &WAVE_REST, &PUDDLE_REST, &SUN_PROP_CULL, &CUTOUT_SHADOWS_NEAR, &IMPOSTER_SHADOWS_NEAR,
     &NO_IMPOSTER_SHADOWS, &SHADOW_SHARPNESS, &MODELS_BY_PIXELS, &SMALL_MESHLETS, &REST_LEAN, &ANISO_AT_SPEED,
@@ -1509,6 +2000,25 @@ const PHOTO_PARTS: &[&Part] = &[
     &MIRROR_TURN,
     &SKY_SHADE,
     &RAY_STILL_TRACE,
+    &RAY_REFIT_CULL,
+    &RESTED_HIT_BINS,
+    &MASKS_WHOLE,
+    &TWIN_PLANES_LATE,
+    &SUN_EVERY_OTHER,
+    &NATIVE_SAMPLERS,
+    &MIRROR_WIDE,
+    &GI_CACHE_SPREAD,
+    &GATHER_1440_REST,
+    &GATHER_QUARTER,
+    &GATHER_WIDE_REST,
+    &GATHER_REST_RR,
+    &REST_SLOW_EVEN,
+    &SUN_TILED_QUEUE,
+    &FOG_KEEP_WAKE,
+    &FACES_OFFSCREEN,
+    &FOG_DRIVE_OUTDOORS,
+    &ANISO_SPEED_FREE,
+    &BILATERAL_GRID_FAST,
 ];
 
 /// While Photo Mode is open the parts of "Extra fps" that can change from one frame to the next rest: a photo is for the picture and not for its frames. (Not the
@@ -1709,16 +2219,109 @@ mod tests {
     /// Fast processors, their cores, all processors: only eight fast cores and more with slow ones beside them are no longer few by the switch.
     #[test]
     fn eight_fast_cores_beside_slow_ones_are_few_only_without_the_switch() {
-        // 265K, 285K; then 245K, 14600K, 13400F, eight cores with a thread each, 5600, 7700.
-        for pc in [[8, 8, 20], [8, 8, 24]] {
-            assert_eq!([false, true].map(|by| are_few(pc[0], pc[1], pc[2], by)), [true, false], "{pc:?}");
+        // Core Ultra 7 265K / 255HX (8P+12E), 270K Plus / 285K / 275HX / 285HX (8P+16E),
+        // i7-14700 HT-off (8P+12E), and 270K Plus held to 8P+8E: not few once BY_CORES is on (`=0` reverts).
+        for (name, pc) in [
+            ("265K / 255HX", [8, 8, 20]),
+            ("270K Plus / 285K / 275HX / 285HX", [8, 8, 24]),
+            ("270K Plus held to 8P+8E", [8, 8, 16]),
+            ("270K Plus held to 8P+5E", [8, 8, 13]),
+        ] {
+            assert_eq!([false, true].map(|by| are_few(pc[0], pc[1], pc[2], by)), [true, false], "{name} {pc:?}");
         }
-        for pc in [[6, 6, 14], [12, 6, 20], [12, 6, 16], [8, 8, 8], [12, 6, 12], [8, 4, 8]] {
-            assert_eq!([false, true].map(|by| are_few(pc[0], pc[1], pc[2], by)), [true; 2], "{pc:?}");
+        // Stay few both ways: 6P Arrow Lake (245K, 255H, 285H), 6P-HT Intel (13600/14600K, 13400F/12600K),
+        // 12700 HT-off (8P+4E=12), AMD 6C/12T (5600/7600), 4C/8T (7700), 8C/8T & 12C/12T no-SMT,
+        // and a 270K Plus / 255H held to P-cores alone, 8P+4E, 6P+16E, 12 E-cores alone, or 8E+2LPE.
+        for (name, pc) in [
+            ("245K", [6, 6, 14]),
+            ("255H / 285H", [6, 6, 16]),
+            ("13600 / 14600K", [12, 6, 20]),
+            ("12600K / 13400F", [12, 6, 16]),
+            ("12700 HT-off", [8, 8, 12]),
+            ("AMD 6C/12T", [12, 6, 12]),
+            ("AMD 8C/8T or 270K Plus P-only", [8, 8, 8]),
+            ("270K Plus held to 8P+4E", [8, 8, 12]),
+            ("270K Plus held to 6P+16E", [6, 6, 22]),
+            ("12C/12T or 12 E-cores only", [12, 12, 12]),
+            ("255H held to 8E+2LPE", [8, 8, 10]),
+            ("4C/8T", [8, 4, 8]),
+        ] {
+            assert_eq!([false, true].map(|by| are_few(pc[0], pc[1], pc[2], by)), [true; 2], "{name} {pc:?}");
         }
-        // 9800X3D, 14700K: never few.
-        for pc in [[16, 8, 16], [16, 8, 28]] {
-            assert_eq!([false, true].map(|by| are_few(pc[0], pc[1], pc[2], by)), [false; 2], "{pc:?}");
+        // Never few: AMD 8C/16T (5800X3D/7800X3D/9800X3D), Intel 12700 (8P-HT+4E), Intel 14700/14700K (8P-HT+12E).
+        for (name, pc) in [
+            ("AMD 8C/16T", [16, 8, 16]),
+            ("12700", [16, 8, 20]),
+            ("14700 / 14700K", [16, 8, 28]),
+        ] {
+            assert_eq!([false, true].map(|by| are_few(pc[0], pc[1], pc[2], by)), [false; 2], "{name} {pc:?}");
+        }
+        if std::env::var_os(BY_CORES).is_none() {
+            assert!(xiaohu_native_core::switch::default_on(BY_CORES), "{BY_CORES} is on by itself");
+        }
+    }
+
+    #[test]
+    fn six_fast_cores_have_the_second_queue_by_mode_and_guard_binds_only_to_six_core_rule() {
+        assert_eq!(SixCores::parse(None), SixCores::All);
+        assert_eq!(SixCores::parse(Some("1")), SixCores::All);
+        assert_eq!(SixCores::parse(Some(" Hybrid ")), SixCores::Hybrid);
+        assert_eq!(SixCores::parse(Some("0")), SixCores::Off);
+        assert_eq!(SixCores::parse(Some("off")), SixCores::Off);
+        // Processors that already had the second queue before (`fast > 12` or `>= 8` fast cores with `usable > 12`): NEVER bound to six-core guard.
+        for (name, [fast, cores, usable]) in [
+            ("i9-14900K", [16, 8, 32]),
+            ("Core Ultra 7 265K", [8, 8, 20]),
+            ("i9-10850K", [20, 10, 20]),
+            ("Ryzen 7 9800X3D", [16, 8, 16]),
+        ] {
+            assert!(!are_few_with(fast, cores, usable, true, SixCores::All), "{name} not few");
+            assert!(!admitted_by_six_cores(fast, cores, usable, true, SixCores::All), "{name} guard stays off");
+        }
+        // 6P + E hybrids: off -> few, hybrid/all -> not few and bound to six-core guard.
+        for (name, [fast, cores, usable]) in [
+            ("i5-14600K (6P/12T+8E)", [12, 6, 20]),
+            ("i5-13400F (6P/12T+4E)", [12, 6, 16]),
+            ("Core Ultra 5 245K (6P/6T+8E)", [6, 6, 14]),
+            ("Core Ultra 7 285H (6P/6T+8E+2LPE)", [6, 6, 16]),
+        ] {
+            assert_eq!(
+                [SixCores::Off, SixCores::Hybrid, SixCores::All].map(|m| are_few_with(fast, cores, usable, true, m)),
+                [true, false, false],
+                "{name}"
+            );
+            assert!(admitted_by_six_cores(fast, cores, usable, true, SixCores::All), "{name} guard on");
+            assert!(admitted_by_six_cores(fast, cores, usable, true, SixCores::Hybrid), "{name} hybrid guard on");
+        }
+        // Pure 6C/12T (no slow cores) and 8P+4E HT-off (12 threads total): only `All` lets them in, bound to six-core guard.
+        for (name, [fast, cores, usable]) in [
+            ("i5-12400", [12, 6, 12]),
+            ("Ryzen 5 7600 / 9800X3D @ 0xFFF", [12, 6, 12]),
+            ("i7-12700 HT-off (8P+4E=12)", [8, 8, 12]),
+        ] {
+            assert_eq!(
+                [SixCores::Off, SixCores::Hybrid, SixCores::All].map(|m| are_few_with(fast, cores, usable, true, m)),
+                [true, true, false],
+                "{name}"
+            );
+            assert!(admitted_by_six_cores(fast, cores, usable, true, SixCores::All), "{name} guard on");
+            assert!(!admitted_by_six_cores(fast, cores, usable, true, SixCores::Hybrid), "{name} not admitted in hybrid");
+        }
+        // Stay few under every mode: <6 fast cores or <12 usable threads.
+        for (name, [fast, cores, usable]) in [
+            ("Core Ultra 5 225 (6P+4E=10)", [6, 6, 10]),
+            ("9800X3D @ 0x5555 / i7-9700K (8C/8T)", [8, 8, 8]),
+            ("i5-9600K / 5600 SMT-off (6C/6T)", [6, 6, 6]),
+            ("i5-12450H (4P/8T+4E=12)", [8, 4, 12]),
+            ("i3-12100 (4C/8T)", [8, 4, 8]),
+            ("i5-7600K (4C/4T)", [4, 4, 4]),
+        ] {
+            assert_eq!(
+                [SixCores::Off, SixCores::Hybrid, SixCores::All].map(|m| are_few_with(fast, cores, usable, true, m)),
+                [true, true, true],
+                "{name}"
+            );
+            assert!(!admitted_by_six_cores(fast, cores, usable, true, SixCores::All), "{name} not admitted");
         }
     }
 
@@ -1838,31 +2441,100 @@ mod tests {
             if let SavingOf::Part(part) = entry.of {
                 assert!(PARTS.iter().any(|one| one.switch == part.switch), "not in PARTS: {sw}");
             }
-            let on_rayless = entry.states == States::Rayless;
+            let state_fits = |rays: bool| match entry.states {
+                States::Rayless => !rays,
+                States::Rays => rays,
+                States::Always => true,
+            };
             let on_all = entry.cards == Cards::All;
             let on_rtx_only = entry.cards == Cards::Rtx;
             // AMD and Intel get Cards::All entries alone (and stay off on Cards::Rtx / Cards::Nvidia even with =1).
             for rays in [false, true] {
-                let fits = on_all && (!on_rayless || !rays);
+                let fits = on_all && state_fits(rays);
                 assert_eq!(is_saving(sw, None, true, [false, false, rays]), fits, "non-NVIDIA by itself (rays={rays}): {sw}");
                 assert_eq!(is_saving(sw, Some("1"), false, [false, false, rays]), fits, "non-NVIDIA forced (rays={rays}): {sw}");
                 assert!(!is_saving(sw, Some("0"), true, [false, false, rays]), "non-NVIDIA =0 (rays={rays}): {sw}");
                 assert!(!is_saving(sw, None, false, [false, false, rays]), "non-NVIDIA by_itself=false (rays={rays}): {sw}");
             }
             // RTX, GTX, with and without rays; `=0` takes every one back.
-            assert!(is_saving(sw, None, true, [true, true, false]), "RTX rayless: {sw}");
-            assert_eq!(is_saving(sw, None, true, [true, true, true]), !on_rayless, "RTX rays: {sw}");
-            assert_eq!(is_saving(sw, None, true, [true, false, false]), !on_rtx_only, "GTX rayless: {sw}");
-            assert_eq!(is_saving(sw, None, true, [true, false, true]), !on_rtx_only && !on_rayless, "GTX rays: {sw}");
-            assert!(is_saving(sw, Some("1"), false, [true, false, false]), "GTX rayless forced: {sw}");
-            assert_eq!(is_saving(sw, Some("1"), false, [true, false, true]), !on_rayless, "GTX rays forced: {sw}");
-            assert!(!is_saving(sw, Some("0"), true, [true, true, false]), "=0 takes back: {sw}");
-            assert!(!is_saving(sw, None, false, [true, true, false]), "by_itself=false takes back: {sw}");
+            assert_eq!(is_saving(sw, None, true, [true, true, false]), state_fits(false), "RTX rayless: {sw}");
+            assert_eq!(is_saving(sw, None, true, [true, true, true]), state_fits(true), "RTX rays: {sw}");
+            assert_eq!(is_saving(sw, None, true, [true, false, false]), !on_rtx_only && state_fits(false), "GTX rayless: {sw}");
+            assert_eq!(is_saving(sw, None, true, [true, false, true]), !on_rtx_only && state_fits(true), "GTX rays: {sw}");
+            assert_eq!(is_saving(sw, Some("1"), false, [true, false, false]), state_fits(false), "GTX rayless forced: {sw}");
+            assert_eq!(is_saving(sw, Some("1"), false, [true, false, true]), state_fits(true), "GTX rays forced: {sw}");
+            for rays in [false, true] {
+                assert!(!is_saving(sw, Some("0"), true, [true, true, rays]), "=0 takes back (rays={rays}): {sw}");
+                assert!(!is_saving(sw, None, false, [true, true, rays]), "by_itself=false takes back (rays={rays}): {sw}");
+            }
         }
         // Nothing outside SAVINGS is turned on by it.
         for part in PARTS.iter().filter(|part| SAVINGS.iter().all(|entry| entry.switch() != part.switch)) {
             assert!(!is_saving(part.switch, None, true, [true, true, false]), "{}", part.word);
             assert!(!is_saving(part.switch, Some("1"), true, [true, true, false]), "{}", part.word);
+        }
+    }
+
+    #[test]
+    fn bit_exact_queue_waits_and_depth_twin_savings_are_on_by_themselves() {
+        for sw in [WAITS_SPARED.switch, TWIN_PLANES_LATE.switch, ENLARGED_WHOLE.switch] {
+            for card in [[true, true, true], [true, true, false], [true, false, true], [false, false, true], [false, false, false]] {
+                assert!(is_saving(sw, None, true, card), "Cards::All by itself ({card:?}): {sw}");
+                assert!(!is_saving(sw, Some("0"), true, card), "=0 takes back ({card:?}): {sw}");
+            }
+        }
+        // `MASKS_WHOLE` relies on the audited NVIDIA material-masks shader (same guard as `MATERIAL_MASKS_LEAN`).
+        for card in [[true, true, true], [true, true, false], [true, false, true], [true, false, false]] {
+            assert!(is_saving(MASKS_WHOLE.switch, None, true, card), "NVIDIA by itself ({card:?})");
+        }
+        for card in [[false, false, true], [false, false, false]] {
+            assert!(!is_saving(MASKS_WHOLE.switch, None, true, card), "non-NVIDIA stays off ({card:?})");
+        }
+        assert!(!is_saving(MASKS_WHOLE.switch, Some("0"), true, [true, true, true]));
+    }
+
+    #[test]
+    fn rays_only_savings_stay_off_without_rays() {
+        for (sw, cards) in [
+            (RESTED_HIT_BINS.switch, Cards::All),
+            (GATHER_REST_DEAD.switch, Cards::All),
+            (RAY_BUILDS_FAST.switch, Cards::Rtx),
+            (GATHER_ACTIVE_FAST.switch, Cards::Nvidia),
+        ] {
+            for card in [[true, true, false], [true, false, false], [false, false, false]] {
+                assert!(!is_saving(sw, None, true, card), "must stay off without rays ({card:?}): {sw}");
+                assert!(!is_saving(sw, Some("1"), false, card), "SAVINGS=1 must stay off without rays ({card:?}): {sw}");
+            }
+            assert!(is_saving(sw, None, true, [true, true, true]), "RTX with rays: {sw}");
+            assert_eq!(is_saving(sw, None, true, [true, false, true]), cards != Cards::Rtx, "GTX with rays: {sw}");
+            assert_eq!(is_saving(sw, None, true, [false, false, true]), cards == Cards::All, "non-NVIDIA with rays: {sw}");
+            assert!(!is_saving(sw, Some("0"), true, [true, true, true]), "=0 takes back: {sw}");
+        }
+        // RAY_STILL_TRACE stays out of SAVINGS (0.7-1.6 s pauses in long sessions).
+        for card in [[true, true, true], [true, true, false], [true, false, true], [false, false, true], [false, false, false]] {
+            assert!(!is_saving(RAY_STILL_TRACE.switch, None, true, card), "RAY_STILL_TRACE stays off ({card:?})");
+        }
+    }
+
+    #[test]
+    fn gain3_recording_savings_stay_off_until_measured() {
+        for sw in [
+            EARLY_LONG.switch,
+            RECORD_LEAN.switch,
+            SAME_VIEWS.switch,
+            FAST_TABLES.switch,
+            CACHED_SLOTS.switch,
+            KEPT_VIEWS.switch,
+            LISTS_ONCE.switch,
+            WORKERS_YIELD_RECORD.switch,
+        ] {
+            for card in [[true, true, true], [true, true, false], [true, false, true], [false, false, true], [false, false, false]] {
+                assert!(!is_saving(sw, None, true, card), "must stay out of SAVINGS ({card:?}): {sw}");
+            }
+        }
+        // LOOK_FREE stays out of SAVINGS: sleep-at-once under FREE_FROM=4.0 hysteresis lengthened engine ticks by +1.1-2.7 ms on 16-thread CPUs.
+        for card in [[true, true, true], [true, true, false], [true, false, true], [false, false, true], [false, false, false]] {
+            assert!(!is_saving(LOOK_FREE.switch, None, true, card), "LOOK_FREE must stay out of SAVINGS ({card:?})");
         }
     }
 
@@ -1875,6 +2547,55 @@ mod tests {
         assert!(!is_saving(sw, None, true, [false, false, true]));
         assert!(!is_saving(sw, Some("0"), true, [true, true, true]));
         assert!(!is_saving(sw, None, false, [true, true, true]));
+    }
+
+    #[test]
+    fn f7_post_savings_are_on_for_their_cards_and_always() {
+        for sw in [BACKDROP_NEAR.switch, EXPOSURE_DIRECT.switch] {
+            for card in [[true, true, true], [true, true, false], [true, false, true], [false, false, true], [false, false, false]] {
+                assert!(!is_saving(sw, None, true, card), "stays off by default: {sw} {card:?}");
+            }
+        }
+        let bg = BILATERAL_GRID_FAST.switch;
+        assert!(is_saving(bg, None, true, [true, true, true]));
+        assert!(is_saving(bg, None, true, [true, true, false]));
+        assert!(is_saving(bg, None, true, [true, false, true]));
+        assert!(is_saving(bg, None, true, [true, false, false]));
+        assert!(!is_saving(bg, None, true, [false, false, true]));
+        assert!(!is_saving(bg, Some("1"), true, [false, false, true]));
+        assert!(!is_saving(bg, Some("0"), true, [true, true, true]));
+        assert!(!is_saving(bg, None, false, [true, true, true]));
+    }
+
+    #[test]
+    fn g2_closer_plants_and_cascade_rays_rest_are_on_with_rays() {
+        let plants = CLOSER_PLANTS.switch;
+        assert!(!is_saving(plants, None, true, [true, true, true]), "off with rays on");
+        assert!(is_saving(plants, None, true, [true, true, false]), "on rayless RTX");
+        assert!(!is_saving(plants, None, true, [true, false, false]));
+        assert!(!is_saving(plants, None, true, [false, false, false]));
+        assert!(!is_saving(plants, Some("0"), true, [true, true, false]));
+        assert!(!is_saving(plants, None, false, [true, true, false]));
+
+        let c3 = CASCADE_RAYS_REST.switch;
+        for card in [[true, true, true], [true, true, false], [true, false, true], [false, false, true], [false, false, false]] {
+            assert!(!is_saving(c3, None, true, card), "stays off by default: {c3} {card:?}");
+        }
+
+        let trunk_wind = TRUNK_FAR_WIND_FAST.switch;
+        assert!(is_saving(trunk_wind, None, true, [true, true, true]));
+        assert!(is_saving(trunk_wind, None, true, [true, true, false]));
+        assert!(is_saving(trunk_wind, None, true, [true, false, true]));
+        assert!(is_saving(trunk_wind, None, true, [true, false, false]));
+        assert!(!is_saving(trunk_wind, None, true, [false, false, true]));
+        assert!(!is_saving(trunk_wind, Some("1"), true, [false, false, true]));
+        assert!(!is_saving(trunk_wind, Some("0"), true, [true, true, true]));
+        assert!(!is_saving(trunk_wind, None, false, [true, true, true]));
+
+        let leaf_wind = LEAF_FAR_WIND_FAST.switch;
+        for card in [[true, true, true], [true, true, false], [true, false, true], [false, false, true]] {
+            assert!(!is_saving(leaf_wind, None, true, card), "stays off until DXILs are built: {leaf_wind} {card:?}");
+        }
     }
 
     #[test]
@@ -1933,13 +2654,13 @@ mod tests {
 
     #[test]
     fn what_no_run_has_shown_is_not_there_by_itself() {
-        for part in [&STILL_REST, &GI_CHECK_REST, &MIRROR_TURN, &REFL_RAYS, &ALPHA_GI_RAYS, &TREES_AT_SPEED, &POST_AT_SPEED, &MIRROR_DRY_AT_SPEED, &SMALL_CULL_AT_SPEED, &DETAIL_AT_SPEED, &STREAM_YIELD, &RAY_SIMPLER, &SHADOW_SIMPLER, &FACES_AT_SPEED, &DAY_LAMPS_AT_SPEED, &SMALL_PARTS_AT_SPEED, &MIRROR_DECALS_AT_SPEED, &MOTION_REST, &PUDDLE_AT_SPEED, &BODY_AT_SPEED, &DRAWN_WARM, &WATER_CALM, &MESHLET_CULL_LAZY, &GRASS_DEPTH, &WATER_HIDDEN, &PIPELINE_KEYS, &FOUND_DIRECT, &CACHED_SLOTS, &RANK_CACHE, &CALM_PIPELINES, &FACE_REACH, &PROBES_SHINE, &FG_FINE_SLEEP, &ALPHA_GI_REST, &WATER_FAR, &SUN_PROP_CULL, &BEATS_EVEN, &EXPOSURE_REST, &DEPTH_COPY_DIRECT, &LAMPS_HIDDEN, &RAYLESS_REFL, &POST_REST, &SKY_REST, &HITS_REST, &MIRROR_REST_RAYLESS, &MIRROR_DRIVE, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &SKY_GUARD, &SKY_SHADE, &SKY_WITH_REST, &AIR_LAMPS, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WAKES, &SAME_VIEWS, &EXACT_WAITS, &COMPUTE_WAITS, &WAITS_SPARED, &RAY_BUILDS_FAST, &DISCARDS, &RINGS, &CHANGED_BYTES, &FG_SLEEPS, &FG_OWN_WAITS, &FIGHT_CARS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &WATER_REST, &CLOSER_THINGS, &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &FOG_DRIVE, &CUTOUT_SHADOWS_NEAR, &IMPOSTER_SHADOWS_NEAR, &NO_IMPOSTER_SHADOWS, &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &FINE_HAIR, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS, &FEWER_LOCKS, &FAST_TABLES, &FAST_STAGE, &CARS_BY_DRAWN, &HIDDEN_WIDE, &EMPTY_EFFECTS, &ANISO_CAP, &CALM_MIP, &SLOT_INDEX, &TEX_SHARDS, &SHADER_KIN, &CHANGED_AVX512, &REPORT_APART, &CONTIGUOUS_TILES, &RING_SEEN_ONLY, &SUBMIT_BATCH, &RPF_OFTEN, &TEXTURES_AGAIN, &NOTED_SLOTS, &LASTING_WATCH, &LISTS_ONCE, &KEPT_VIEWS, &KEPT_RUNS, &KEEP_TABLE_CELLS, &RAY_LENGTHS_KEPT, &EMPTY_DISPATCH, &COLD_DOUBLES, &FEW_AWAKE, &LOOK_FREE, &TAIL_FIRST, &EARLY_LONG, &FULL_PC, &FAR_BEAT, &FAR_RATES, &SUN_BIAS_HIGH, &WIDE_SPARE, &PIPELINES_BY_PLACE, &CASCADE_REST, &CASCADE_REST_FAST, &CASCADE_REST_STILL, &CASCADE_SPEED, &CASCADE_RAYS_REST, &SUN_CHEQUERED, &CULL_READS, &SMALL_MESHLETS, &FEWER_LAMP_MAPS, &WRITTEN_LATE, &ENLARGED_REST, &DLSS_LIGHTER, &BESIDE_YIELDS, &SORTS_REST, &SHINE_ONCE, &ESTIMATE_HALF, &HALF_GATHER_RAYLESS, &GATHER_REST_RAYLESS, &GATHER_DRIVE, &GATHER_PACE, &ROOM_BY_SIGHT, &LOCAL_COVER, &HISTORY_REST, &BACKDROP_NEAR, &TABLES_REST, &RAY_FAR_BEAT, &RAY_STILL_TRACE, &CROWD_BODIES, &PUDDLE_REST, &SMOKE_LIGHT, &REST_TURN, &WRITTEN_NAMED, &SHORT_FIRST, &ANISO_SEEN, &ANISO_AT_SPEED, &BEATS_APART, &FEWER_CLOCKS, &TWIN_PLANES, &TWIN_ANEW, &LAMP_SQUARES, &REST_BY_ROOMS, &YOUNG_LIGHT, &REST_SLOW, &ENLARGED_WHOLE, &REST_SLOW_LESS, &ROOM_GRAINS, &LAMP_MAPS_WHOLE, &PROBES_SLOW, &ESTIMATE_REST, &FG_SHARPEN_LAST, &PROBES_16, &FAR_LIT, &GAP_AWAKE, &ESTIMATE_HIER, &ESTIMATE_RAISE_FAST, &REST_LEAN, &MODELS_BY_PIXELS] {
+        for part in [&LEAD_TIGHT, &WORKERS_YIELD_RECORD, &DRAW_FAST_STATE, &RECORD_LEAN, &GATHER_ACTIVE_FAST, &MAPPER_DEDUP, &BILATERAL_GRID_FAST, &MIRROR_REST_DEAD, &SPATIAL_FILTER_FAST, &BENT_CONES_FAST, &EVAL_RAYS_FAST, &GI_BARRIERS, &MIRROR_RESOLVE_FAST, &LAMP_SQUARES_FAST, &ASIDE_INLINE, &PROJ_DECAL_FAST, &LEAF_PIXELS_FAST, &TRUNK_DRY_FAST, &TRUNK_FAR_WIND_FAST, &LEAF_FAR_WIND_FAST, &RR_LIGHTER, &RR_OWN_LEAN, &LEAD_SHORT, &GPU_BOUND_REST, &ANISO_SPEED_FREE, &FOG_DRIVE_OUTDOORS, &FACES_OFFSCREEN, &EMPTY_DRAW, &FOG_KEEP_WAKE, &LISTS_OVER_NOTES, &GATHER_REST_RR, &SUN_TILED_QUEUE, &PIPELINES_ROOM, &LEAD_EVEN, &FOG_CARRY_FAST, &FOG_NATIVE_CAP, &REST_SLOW_EVEN, &BEATS_BALANCE, &ALPHA_BLUR_FAST, &SUN_CHEQUERED_LEAN, &MATERIAL_MASKS_LEAN, &TILED_NOLAMP, &GATHER_QUARTER, &GATHER_REST_DEAD, &GATHER_WIDE_REST, &SHADER_BINS_FAST, &GATHER_1440_REST, &GI_CACHE_SPREAD, &EXPOSURE_DIRECT, &FOG_DAY_REST, &SKY_SLOW, &MIRROR_WIDE, &NATIVE_SAMPLERS, &SUN_EVERY_OTHER, &TWIN_PLANES_LATE, &MASKS_WHOLE, &RESTED_HIT_BINS, &RAY_REFIT_CULL, &STILL_REST, &GI_CHECK_REST, &MIRROR_TURN, &REFL_RAYS, &ALPHA_GI_RAYS, &TREES_AT_SPEED, &POST_AT_SPEED, &MIRROR_DRY_AT_SPEED, &SMALL_CULL_AT_SPEED, &DETAIL_AT_SPEED, &STREAM_YIELD, &RAY_SIMPLER, &SHADOW_SIMPLER, &FACES_AT_SPEED, &DAY_LAMPS_AT_SPEED, &SMALL_PARTS_AT_SPEED, &MIRROR_DECALS_AT_SPEED, &MOTION_REST, &PUDDLE_AT_SPEED, &BODY_AT_SPEED, &DRAWN_WARM, &WATER_CALM, &MESHLET_CULL_LAZY, &GRASS_DEPTH, &WATER_HIDDEN, &PIPELINE_KEYS, &FOUND_DIRECT, &CACHED_SLOTS, &RANK_CACHE, &CALM_PIPELINES, &FACE_REACH, &PROBES_SHINE, &FG_FINE_SLEEP, &ALPHA_GI_REST, &WATER_FAR, &SUN_PROP_CULL, &BEATS_EVEN, &EXPOSURE_REST, &DEPTH_COPY_DIRECT, &LAMPS_HIDDEN, &RAYLESS_REFL, &POST_REST, &SKY_REST, &HITS_REST, &MIRROR_REST_RAYLESS, &MIRROR_DRIVE, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &SKY_GUARD, &SKY_SHADE, &SKY_WITH_REST, &AIR_LAMPS, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WAKES, &SAME_VIEWS, &EXACT_WAITS, &COMPUTE_WAITS, &WAITS_SPARED, &RAY_BUILDS_FAST, &DISCARDS, &RINGS, &CHANGED_BYTES, &FG_SLEEPS, &FG_OWN_WAITS, &FIGHT_CARS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &WATER_REST, &CLOSER_THINGS, &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &FOG_DRIVE, &CUTOUT_SHADOWS_NEAR, &IMPOSTER_SHADOWS_NEAR, &NO_IMPOSTER_SHADOWS, &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS, &FEWER_LOCKS, &FAST_TABLES, &FAST_STAGE, &CARS_BY_DRAWN, &HIDDEN_WIDE, &EMPTY_EFFECTS, &ANISO_CAP, &CALM_MIP, &SLOT_INDEX, &TEX_SHARDS, &SHADER_KIN, &CHANGED_AVX512, &REPORT_APART, &CONTIGUOUS_TILES, &RING_SEEN_ONLY, &SUBMIT_BATCH, &RPF_OFTEN, &TEXTURES_AGAIN, &NOTED_SLOTS, &LASTING_WATCH, &LISTS_ONCE, &KEPT_VIEWS, &KEPT_RUNS, &KEEP_TABLE_CELLS, &RAY_LENGTHS_KEPT, &EMPTY_DISPATCH, &COLD_DOUBLES, &FEW_AWAKE, &LOOK_FREE, &TAIL_FIRST, &EARLY_LONG, &FULL_PC, &FAR_BEAT, &FAR_RATES, &SUN_BIAS_HIGH, &WIDE_SPARE, &PIPELINES_BY_PLACE, &CASCADE_REST, &CASCADE_REST_FAST, &CASCADE_REST_STILL, &CASCADE_SPEED, &CASCADE_RAYS_REST, &SUN_CHEQUERED, &CULL_READS, &SMALL_MESHLETS, &FEWER_LAMP_MAPS, &WRITTEN_LATE, &ENLARGED_REST, &DLSS_LIGHTER, &BESIDE_YIELDS, &SORTS_REST, &SHINE_ONCE, &ESTIMATE_HALF, &HALF_GATHER_RAYLESS, &GATHER_REST_RAYLESS, &GATHER_DRIVE, &GATHER_PACE, &ROOM_BY_SIGHT, &LOCAL_COVER, &HISTORY_REST, &BACKDROP_NEAR, &TABLES_REST, &RAY_FAR_BEAT, &RAY_STILL_TRACE, &CROWD_BODIES, &PUDDLE_REST, &SMOKE_LIGHT, &REST_TURN, &WRITTEN_NAMED, &SHORT_FIRST, &ANISO_SEEN, &ANISO_AT_SPEED, &BEATS_APART, &FEWER_CLOCKS, &TWIN_PLANES, &TWIN_ANEW, &LAMP_SQUARES, &REST_BY_ROOMS, &YOUNG_LIGHT, &REST_SLOW, &ENLARGED_WHOLE, &REST_SLOW_LESS, &ROOM_GRAINS, &LAMP_MAPS_WHOLE, &PROBES_SLOW, &ESTIMATE_REST, &FG_SHARPEN_LAST, &PROBES_16, &FAR_LIT, &GAP_AWAKE, &ESTIMATE_HIER, &ESTIMATE_RAISE_FAST, &REST_LEAN, &MODELS_BY_PIXELS] {
             assert!(matches!(part.when, When::Never), "{}", part.word);
         }
         // ("More fps" of the row "Reflex timing" is the first of these; standing in the city, 1 January 2027: 1.07 ms a frame, give or take 0.28.)
         assert_eq!([&OWN_LEAD, &MIN_QUEUE].map(|part| matches!(part.when, When::Always)), [true, false]);
         // (Five minute drives on an RTX 4070, 31 Dec 2026: 54.4 frames a second without, 55.1 and 56.0 with them.)
-        for part in [&ROWS_ASKED, &WRITES_THROUGH, &EMPTY_MESH, &RAY_GATHER] {
+        for part in [&ROWS_ASKED, &WRITES_THROUGH, &EMPTY_MESH, &RAY_GATHER, &FINE_HAIR] {
             assert!(matches!(part.when, When::Always), "{}", part.word);
         }
         assert!(matches!(FEW_LOOK.when, When::FourOnWine));

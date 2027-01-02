@@ -40,6 +40,32 @@ const HELD: f64 = 0.3;
 /// What is added where it stood goes by so much with each frame that is well, and is never more than this.
 const GOES: f64 = 0.015;
 const FLOOR: f64 = 8.0;
+/// Under `lead_even` (`XIAOHU_NATIVE_PC_LEAD_EVEN=1`, off by itself): keeps `lead` at or below this multiple of `period` so `ahead = 2` in
+/// [`Depth::left`] never collapses to zero and piles a 3rd frame into the engine's 2-frame ring (`Word::wait`: "asleep until the card was so far").
+/// Smooth play runs at `1.67–1.75x period`; sawtooth bursts ran at `2.15–2.42x`.
+const EVEN_LEAD_CAP: f64 = 1.85;
+/// Lower ceiling for lean `floor` under `lead_even` so a transient CPU or driver burst cannot ratchet `depth` into the ring fence.
+const EVEN_FLOOR: f64 = 4.0;
+/// Under `lead_short` (`XIAOHU_NATIVE_PC_LEAD_SHORT=1`, off by itself): trims steady-state pre-arrival cushion and jitter-induced floor ratcheting
+/// when the card is the limit without altering the picture.
+const SHORT_CUSHION: f64 = 0.6;
+const SHORT_FLOOR: f64 = 2.5;
+const SHORT_LEAD_CAP: f64 = 1.80;
+/// Maximum pre-arrival buffer (`lead - (period + first_way)`) allowed under `lead_short` once `way` and `span` are known.
+const SHORT_BUFFER_MAX: f64 = 3.5;
+/// Mild period-scaled lean stand budget under `lead_short` (`1.0%` of frame time, capped at `0.30 ms`: unchanged at 66 fps, `0.30 ms` at 33 fps).
+const SHORT_STANDS_OF: f64 = 0.01;
+const SHORT_STANDS_MOST: f64 = 0.30;
+/// Phase-smoothing gain for the cadence anchor under `lead_short`, damping alternating ray-rest frame jitter (`+-2.5 ms`) before it ratchets `floor`.
+const SHORT_PHASE: f64 = 0.35;
+/// Spin tail when `Waker` (high-resolution waitable timer) is available under `lead_short`.
+const SHORT_AWAKE: Duration = Duration::from_micros(150);
+/// Under `lead_tight` (`XIAOHU_NATIVE_PC_LEAD_TIGHT=1`, off by itself): trims the intentional lean stand budget (`0.15 -> 0.04 ms`),
+/// flexes `OWN_CAP` (`1.0 -> 1.15`) only when `floor` shows active standing, and preserves `floor` across brief CPU-pinched bursts.
+const TIGHT_STANDS: f64 = 0.04;
+const TIGHT_CAP: f64 = 1.15;
+const TIGHT_FLEX_FLOOR: f64 = 0.5;
+const TIGHT_FLEX_SPAN: f64 = 3.0;
 /// Lean (`XIAOHU_NATIVE_LEAD_LEAN=0`: not): for so long the card may stand in a frame, on average. What lies in front of it goes up by a part of what it stood
 /// beyond that, of so much at the most (a hitch says little), and down by a part of what it stood less; as far below the pause between two frames'
 /// lists as this, and never below the last. `XIAOHU_NATIVE_LEAD_STANDS`: another time, 0.02 to 1. With more a tick begins later.
@@ -302,6 +328,8 @@ struct Depth {
     margin: f64,
     /// The last frame the card is through with, and when it was.
     last: Option<(u64, Instant)>,
+    /// Phase-smoothed frame-end anchor used under `lead_short` to damp alternating GPU frame times.
+    anchor: Option<Instant>,
     /// When the thread that draws was through with the last one.
     ended: Option<Instant>,
     periods: Last<16>,
@@ -359,6 +387,71 @@ static DEPTH: Mutex<Depth> = Mutex::new(Depth::new());
 /// Frames, and in microseconds what the card worked and stood in them, how long ticks waited, how long before the end of the frame before they began and before
 /// that of their own; how often something was added; and what pictures of ours took.
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Frames whose tick lead was capped by `lead_even` since the last log line.
+static EVEN_CAPPED: AtomicU64 = AtomicU64::new(0);
+/// Frames where `lead_short` ran and frames where it capped `lead`, since the last log line.
+static SHORT_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Frames where `lead_tight` ran and frames where it flexed `cap` above `self.cap`, since the last log line.
+static TIGHT_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[inline]
+fn lead_even() -> bool {
+    // `lead_short` and `lead_even` both control frame lead and are never active together: `lead_short` wins.
+    crate::engine::parts::LEAD_EVEN.on() && !lead_short()
+}
+
+#[inline]
+fn lead_short() -> bool {
+    crate::engine::parts::LEAD_SHORT.on()
+}
+
+#[inline]
+fn lead_tight() -> bool {
+    // (Generated pictures have a pace of their own, and nothing of this was measured with them.)
+    crate::engine::parts::lead_tight_on() && !lead_short() && super::generate::to_a_frame() == 0
+}
+
+/// Applies [`EVEN_LEAD_CAP`] to `to` when `even` is active and `period` is known.
+/// Never caps below `first_way + period + CUSHION + 0.5 * uneven + 2.0` when `first_way > 0.0`, so high-fps play
+/// where CPU `way` exceeds `0.85 * period` (`70+ fps`, `period <= 14 ms`) is not starved of pre-arrival buffer.
+/// Returns `(capped_to, was_capped)`.
+fn cap_lead_for(to: f64, period: f64, first_way: f64, uneven: f64, even: bool) -> (f64, bool) {
+    if !even || period <= 1.0 {
+        return (to, false);
+    }
+    let need = if first_way > 0.0 { first_way + period + CUSHION + 0.5 * uneven + 2.0 } else { 0.0 };
+    let limit = (EVEN_LEAD_CAP * period).max(need).min(FARTHEST);
+    if to > limit { (limit, true) } else { (to, false) }
+}
+
+/// Applies [`EVEN_LEAD_CAP`] without a `first_way` floor (used by unit tests).
+#[cfg(test)]
+fn cap_lead(to: f64, period: f64, even: bool) -> (f64, bool) {
+    cap_lead_for(to, period, 0.0, 0.0, even)
+}
+
+/// Applies `lead_short`'s tighter cap: at most `SHORT_LEAD_CAP * period` and (when `first_way > 0.0`) at most `period + first_way + SHORT_BUFFER_MAX`.
+fn cap_short_lead(to: f64, period: f64, first_way: f64) -> (f64, bool) {
+    if period <= 1.0 {
+        return (to, false);
+    }
+    let mut limit = (SHORT_LEAD_CAP * period).min(FARTHEST);
+    if first_way > 0.0 {
+        limit = limit.min((period + first_way + SHORT_BUFFER_MAX).min(FARTHEST));
+    }
+    if to > limit { (limit, true) } else { (to, false) }
+}
+
+/// Advances a phase-smoothed frame-end anchor toward `now`, snapping on large shifts or skipped frames.
+fn smooth_anchor(prev: Option<Instant>, now: Instant, period: f64, snap: bool) -> Instant {
+    let Some(prev) = prev.filter(|_| !snap && period > 1.0) else { return now };
+    let predicted = prev + time(period);
+    let err = if now >= predicted { ms(now.duration_since(predicted)) } else { -ms(predicted.duration_since(now)) };
+    if err.abs() > 0.5 * period {
+        return now;
+    }
+    prev + time(period + SHORT_PHASE * err)
+}
 
 /// Whether this rule holds the ticks now.
 pub(super) fn on() -> bool {
@@ -556,6 +649,7 @@ impl Depth {
             stood: 0.0,
             margin: f64::MAX,
             last: None,
+            anchor: None,
             ended: None,
             periods: Last::new(),
             ways: Last::new(),
@@ -691,10 +785,12 @@ impl Depth {
             return;
         }
         // (Those before it never came.)
-        self.frames.drain(..place.unwrap_or(0));
+        let skipped = place.unwrap_or(0);
+        self.frames.drain(..skipped);
         let Some(this) = self.frames.pop_front() else { return };
         self.last = Some((frame, now));
         if self.seen >= FIRST && since.is_some_and(|since| since > HITCH.max(2.0 * self.period)) {
+            self.anchor = Some(now);
             // (Several one after the other are no hitch: it is slow now.)
             self.hitches += 1;
             if self.hitches >= 4 {
@@ -710,6 +806,7 @@ impl Depth {
         } else if self.period == 0.0 && worked > 1.0 {
             self.period = worked;
         }
+        self.anchor = Some(smooth_anchor(self.anchor, now, self.period, skipped > 0 || self.seen < FIRST));
         nears(&mut self.work, worked, 0.05);
         self.learns(&this, now, stood, margin);
         self.seen = self.seen.saturating_add(1);
@@ -739,13 +836,55 @@ impl Depth {
     /// All that was learned is of another time.
     fn forgets(&mut self) {
         let new = Depth::new();
-        (self.last, self.stands, self.periods, self.ways) = (None, None, new.periods, new.ways);
+        (self.last, self.anchor, self.stands, self.periods, self.ways) = (None, None, None, new.periods, new.ways);
         (self.period, self.way, self.span, self.pictures, self.uneven, self.floor) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         (self.depth, self.lead, self.changed, self.stand) = (new.depth, new.lead, None, None);
         (self.seen, self.unheld, self.hitches) = (0, 0, 0);
     }
 
     fn learns(&mut self, f: &Frame, now: Instant, stood: f64, margin: f64) {
+        let (even, short, tight) = (lead_even(), lead_short(), lead_tight());
+        let (even_capped, short_capped, tight_flexed) = self.learns_with_all(f, now, stood, margin, even, short, tight);
+        if even_capped {
+            EVEN_CAPPED.fetch_add(1, Relaxed);
+        }
+        if short {
+            SHORT_COUNTS[0].fetch_add(1, Relaxed);
+            if short_capped {
+                SHORT_COUNTS[1].fetch_add(1, Relaxed);
+            }
+        }
+        if tight {
+            TIGHT_COUNTS[0].fetch_add(1, Relaxed);
+            if tight_flexed {
+                TIGHT_COUNTS[1].fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn learns_with(&mut self, f: &Frame, now: Instant, stood: f64, margin: f64, even: bool) -> bool {
+        self.learns_with_all(f, now, stood, margin, even, false, false).0
+    }
+
+    #[cfg(test)]
+    fn learns_with_options(&mut self, f: &Frame, now: Instant, stood: f64, margin: f64, even: bool, short: bool) -> (bool, bool) {
+        let (e, s, _) = self.learns_with_all(f, now, stood, margin, even, short, false);
+        (e, s)
+    }
+
+    fn learns_with_all(&mut self, f: &Frame, now: Instant, stood: f64, margin: f64, even: bool, short: bool, tight: bool) -> (bool, bool, bool) {
+        // Never active together: `lead_short` wins over `lead_even` and `lead_tight`.
+        let even = even && !short;
+        let tight = tight && !short;
+        let floor_max = if short { SHORT_FLOOR } else if even { EVEN_FLOOR } else { FLOOR };
+        let stands_for = if short {
+            self.stands_for.max((self.period * SHORT_STANDS_OF).min(SHORT_STANDS_MOST))
+        } else if tight {
+            self.stands_for.min(TIGHT_STANDS)
+        } else {
+            self.stands_for
+        };
         if let Some((first, last)) = f.given {
             // (What it lay there is the thread's that draws: a tick that began later would have had it as soon.)
             let way = (ms(last.saturating_duration_since(f.began)) - f.waited).clamp(0.0, FARTHEST);
@@ -767,40 +906,73 @@ impl Depth {
             // (A tick that nobody held began as soon as it could: the processor is what is slow.)
             self.unheld = self.unheld.saturating_add(1);
             if self.unheld >= 60 {
-                self.floor = (self.floor - 0.1).max(self.floor.min(0.0));
+                let decay = if tight {
+                    if stood >= stands_for { 0.0 } else { GOES }
+                } else {
+                    0.1
+                };
+                self.floor = (self.floor - decay).max(self.floor.min(0.0));
             }
         } else if self.seen >= FIRST && !self.limited {
             self.unheld = 0;
             if self.lean {
-                self.floor = (self.floor + FOLLOWS * (stood.min(STOOD_MOST) - self.stands_for)).clamp(BELOW, FLOOR);
-                COUNTS[6].fetch_add((stood > self.stands_for).into(), Relaxed);
+                self.floor = (self.floor + FOLLOWS * (stood.min(STOOD_MOST) - stands_for)).clamp(BELOW, floor_max);
+                COUNTS[6].fetch_add((stood > stands_for).into(), Relaxed);
             }
             let new = !self.lean && self.changed.is_none_or(|at| f.began >= at);
             if new && stood >= STOOD {
                 let again = self.stand.is_some_and(|before| f.n.saturating_sub(before) <= 16);
                 let by = if again { stood.clamp(0.8, 4.0) } else { (0.5 * stood).clamp(0.4, 2.0) };
                 (more, self.stand) = (Some(by), Some(f.n));
-                self.adds(by, now);
+                self.adds(by, now, floor_max);
             } else if new && margin < NEARLY {
-                self.adds((0.25 * (NEARLY - margin)).clamp(0.05, 0.4), now);
+                self.adds((0.25 * (NEARLY - margin)).clamp(0.05, 0.4), now, floor_max);
             } else if !self.lean && stood < STOOD && margin >= NEARLY {
                 self.floor = (self.floor - GOES).max(0.0);
             }
         }
-        let pause = (self.period - self.span).max(0.0) + CUSHION + 0.5 * self.uneven;
+        if (even || short) && self.floor > floor_max {
+            self.floor = floor_max;
+        }
+        let cushion = if short { SHORT_CUSHION } else { CUSHION };
+        let pause = (self.period - self.span).max(0.0) + cushion + 0.5 * self.uneven;
         let tail = (SHARE * self.period + 0.6 * self.uneven + 0.5 * self.pictures).max(LEAST);
         let deep = if self.lean { (pause + self.floor).max(LEAN_LEAST) } else { pause.max(tail) + self.floor };
-        self.depth = deep.min(self.cap * self.period);
-        let to = (self.way + self.depth).min(FARTHEST);
+        let eff_cap = if tight && self.floor > TIGHT_FLEX_FLOOR && self.cap < TIGHT_CAP {
+            let flex = ((self.floor - TIGHT_FLEX_FLOOR) / TIGHT_FLEX_SPAN).clamp(0.0, 1.0);
+            self.cap + flex * (TIGHT_CAP - self.cap)
+        } else {
+            self.cap
+        };
+        let tight_flexed = tight && eff_cap > self.cap && deep > self.cap * self.period;
+        self.depth = deep.min(eff_cap * self.period);
+        let first_way = if self.way > 0.0 && self.span > 0.0 { (self.way - self.span).max(0.0) } else { 0.0 };
+        let (to, mut even_capped) = cap_lead_for((self.way + self.depth).min(FARTHEST), self.period, first_way, self.uneven, even);
+        let (to, mut short_capped) = if short { cap_short_lead(to, self.period, first_way) } else { (to, false) };
         self.lead = match more {
             _ if self.seen < FIRST => to,
             Some(by) => self.lead.max((self.lead + by).min(to)),
             None => self.lead + (to - self.lead).clamp(-DOWN, UP),
         };
+        if even && self.period > 1.0 {
+            let (clamped, hit) = cap_lead_for(self.lead, self.period, first_way, self.uneven, true);
+            if hit {
+                self.lead = clamped;
+                even_capped = true;
+            }
+        }
+        if short && self.period > 1.0 {
+            let (clamped, hit) = cap_short_lead(self.lead, self.period, first_way);
+            if hit {
+                self.lead = clamped;
+                short_capped = true;
+            }
+        }
+        (even_capped, short_capped, tight_flexed)
     }
 
-    fn adds(&mut self, by: f64, now: Instant) {
-        (self.floor, self.changed) = ((self.floor + by).min(FLOOR), Some(now));
+    fn adds(&mut self, by: f64, now: Instant, floor_max: f64) {
+        (self.floor, self.changed) = ((self.floor + by).min(floor_max), Some(now));
         COUNTS[6].fetch_add(1, Relaxed);
     }
 
@@ -811,10 +983,15 @@ impl Depth {
 
     /// How long the tick of `frame` is still to wait.
     fn left(&self, frame: u64, now: Instant) -> Duration {
-        let Some((_, at)) = self.last else { return Duration::ZERO };
-        if self.seen < FIRST || self.period <= 1.0 || self.limited || ms(now.saturating_duration_since(at)) > PAUSE {
+        self.left_with(frame, now, lead_short())
+    }
+
+    fn left_with(&self, frame: u64, now: Instant, short: bool) -> Duration {
+        let Some((_, raw_at)) = self.last else { return Duration::ZERO };
+        if self.seen < FIRST || self.period <= 1.0 || self.limited || ms(now.saturating_duration_since(raw_at)) > PAUSE {
             return Duration::ZERO;
         }
+        let at = if short { self.anchor.unwrap_or(raw_at) } else { raw_at };
         // (The card has those of the frames that began, and this one behind them.)
         let ahead = (self.frames.iter().filter(|f| f.n < frame).count() + 1).min(5);
         let from = ahead as f64 * self.period - self.lead;
@@ -867,8 +1044,10 @@ fn news() {
 
 fn waits_for(left: Duration) {
     let began = Instant::now();
-    if let Some(long) = left.checked_sub(AWAKE) {
-        match WAKER.get_or_init(Waker::new).as_ref().and_then(|waker| waker.sleeps(long)) {
+    let waker = WAKER.get_or_init(Waker::new).as_ref();
+    let awake = if waker.is_some() && lead_short() { SHORT_AWAKE } else { AWAKE };
+    if let Some(long) = left.checked_sub(awake) {
+        match waker.and_then(|waker| waker.sleeps(long)) {
             Some(true) => return,
             Some(false) => {}
             None => std::thread::sleep(long),
@@ -1024,11 +1203,29 @@ pub(super) fn waits(frame: u64) {
 
 pub(super) fn line() -> Option<String> {
     let [frames, worked, stood, waited, before, own, more, ours] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+    let even_capped = EVEN_CAPPED.swap(0, Relaxed);
+    let [short_active, short_capped] = SHORT_COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+    let [tight_active, tight_flexed] = TIGHT_COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     let each = |us: u64| us as f64 / 1000.0 / frames.max(1) as f64;
     let d = depth();
+    let even_note = if even_capped > 0 || crate::engine::parts::LEAD_EVEN.is_in_place() {
+        format!("; lead_even: capped {even_capped} of {frames} frames")
+    } else {
+        String::new()
+    };
+    let short_note = if short_active > 0 || crate::engine::parts::LEAD_SHORT.is_in_place() {
+        format!("; lead_short: active {short_active} of {frames} frames ({short_capped} capped)")
+    } else {
+        String::new()
+    };
+    let tight_note = if tight_active > 0 || crate::engine::parts::LEAD_TIGHT.is_in_place() {
+        format!("; lead_tight: active {tight_active} of {frames} frames ({tight_flexed} cap-flexed)")
+    } else {
+        String::new()
+    };
     (frames > 0).then(|| {
         format!(
-            "lead: {frames} frames; in each the card worked {:.1} ms and stood {:.2}, its tick waited {:.1} ms and began {:.1} ms before the card was through with the one before, and {:.1} ms before it was through with its own; by depth: {:.1} ms are to lie in front of the card ({:.1} for having stood, the way uneven by {:.1}), more was added {more} times; {:.1} ms of the work was on pictures of ours",
+            "lead: {frames} frames; in each the card worked {:.1} ms and stood {:.2}, its tick waited {:.1} ms and began {:.1} ms before the card was through with the one before, and {:.1} ms before it was through with its own; by depth: {:.1} ms are to lie in front of the card ({:.1} for having stood, the way uneven by {:.1}), more was added {more} times; {:.1} ms of the work was on pictures of ours{even_note}{short_note}{tight_note}",
             each(worked),
             each(stood),
             each(waited),
@@ -1533,5 +1730,121 @@ mod tests {
         assert_eq!(last.of_hundred(50), 0.0);
         [5.0, 1.0, 9.0, 3.0, 7.0].iter().for_each(|&x| last.push(x));
         assert_eq!([0, 50, 100].map(|part| last.of_hundred(part)), [1.0, 3.0, 9.0]);
+    }
+
+    #[test]
+    fn lead_even_caps_runaway_lead_and_floor_while_leaving_smooth_play_alone() {
+        let start = Instant::now();
+        let at = |ms: f64| start + time(ms);
+        // Smooth 45 fps play (1.67x period) is untouched by lead_even.
+        assert_eq!(cap_lead(35.8, 21.4, true), (35.8, false));
+        // Runaway 2.42x period (56.9 ms at 23.5 ms period) is capped to 1.85x period (43.475 ms), keeping ahead=2 positive.
+        let (capped, hit) = cap_lead(56.9, 23.5, true);
+        assert!(hit && (capped - EVEN_LEAD_CAP * 23.5).abs() < 1e-9);
+        assert_eq!(cap_lead(56.9, 23.5, false), (56.9, false));
+
+        // Live-toggle: a Depth already ratcheted to 56.9 ms and floor 7.8 ms clamps immediately when lead_even turns on,
+        // so ahead=2 still waits instead of piling a 3rd frame into the 2-frame ring.
+        let mut d = Depth::new();
+        (d.lean, d.cap, d.period, d.way, d.span, d.floor, d.lead, d.seen) = (true, OWN_CAP, 23.5, 22.0, 9.0, 7.8, 56.9, FIRST + 10);
+        d.last = Some((100, at(0.0)));
+        d.frames.push_back(begun(101, at(0.0), 4.0));
+        // Without lead_even, ahead=2 has from = 47.0 - 56.9 < 0 (no wait -> 3rd frame slams into Word::wait).
+        assert_eq!(d.left(102, at(0.0)), Duration::ZERO);
+        let f = Frame { n: 101, began: at(0.0), built: None, waited: 0.0, held: 8.0, given: Some((at(13.0), at(22.0))) };
+        assert!(d.learns_with(&f, at(22.0), 2.5, -2.0, true));
+        assert!(d.floor <= EVEN_FLOOR + 1e-9, "floor={}", d.floor);
+        assert!((d.lead - EVEN_LEAD_CAP * 23.5).abs() < 1e-9, "lead={}", d.lead);
+        assert!(d.left(102, at(0.0)) >= Duration::from_millis(3), "ahead=2 must stay paced");
+
+        // High-fps play (75 fps, period=13.0 ms, way=17.0 ms, span=6.0 ms -> first_way=11.0 ms, uneven=1.5 ms):
+        // 1.85 * period = 24.05 ms would starve the GPU; cap_lead_for preserves first_way + period + CUSHION + 0.5*uneven + 2.0 (28.25 ms).
+        let (hi, hi_hit) = cap_lead_for(27.5, 13.0, 11.0, 1.5, true);
+        assert!(!hi_hit && (hi - 27.5).abs() < 1e-9, "high-fps lead must not be starved: hi={hi} hit={hi_hit}");
+        let (hi_cap, hi_cap_hit) = cap_lead_for(35.0, 13.0, 11.0, 1.5, true);
+        assert!(hi_cap_hit && (hi_cap - 28.25).abs() < 1e-9, "runaway high-fps lead still caps at 28.25: {hi_cap}");
+    }
+
+    #[test]
+    fn lead_short_damps_alternating_gpu_jitter_and_trims_pre_arrival_lead() {
+        let start = Instant::now();
+        let at = |ms: f64| start + time(ms);
+        // Alternating 20 / 25 ms GPU frames (mean 22.5 ms, midpoint 22.5*n - 1.25, +-1.25 ms raw swing):
+        // smooth_anchor damps steady-state phase swing to ~+-0.27 ms (< 0.4 ms).
+        let mut anchor = Some(at(0.0));
+        let mut now_ms = 0.0;
+        let mut max_err = 0.0f64;
+        for n in 1..=40u32 {
+            now_ms += if n % 2 == 0 { 25.0 } else { 20.0 };
+            let next = smooth_anchor(anchor, at(now_ms), 22.5, false);
+            anchor = Some(next);
+            if n > 10 {
+                let midpoint = 22.5 * f64::from(n) - 1.25;
+                max_err = max_err.max((ms(next.duration_since(start)) - midpoint).abs());
+            }
+        }
+        assert!(max_err < 0.4, "smoothed anchor error={max_err}");
+        // Large shift (>0.5*period) or explicit snap resets immediately to now.
+        assert_eq!(smooth_anchor(Some(at(100.0)), at(140.0), 22.5, false), at(140.0));
+        assert_eq!(smooth_anchor(Some(at(100.0)), at(123.0), 22.5, true), at(123.0));
+
+        // At 33 fps (30.3 ms period, 18.0 ms way, 6.0 ms span -> 12.0 ms first_way): caps pre-arrival buffer to SHORT_BUFFER_MAX (3.5 ms).
+        let (capped, hit) = cap_short_lead(48.5, 30.3, 12.0);
+        assert!(hit && (capped - (30.3 + 12.0 + SHORT_BUFFER_MAX)).abs() < 1e-9, "capped={capped}");
+        // Without known first_way, falls back to SHORT_LEAD_CAP * period.
+        let (capped_no_way, hit_no_way) = cap_short_lead(56.0, 30.3, 0.0);
+        assert!(hit_no_way && (capped_no_way - SHORT_LEAD_CAP * 30.3).abs() < 1e-9);
+
+        // Live-toggle: a Depth inflated to 41.5 ms at 24.2 ms period (onv-fight) clamps immediately when lead_short turns on.
+        let mut d = Depth::new();
+        (d.lean, d.cap, d.period, d.way, d.span, d.floor, d.lead, d.seen) = (true, OWN_CAP, 24.2, 18.0, 6.3, 3.3, 41.5, FIRST + 10);
+        d.last = Some((100, at(0.0)));
+        d.anchor = Some(at(0.5));
+        let f = Frame { n: 101, began: at(0.0), built: None, waited: 0.0, held: 12.0, given: Some((at(11.7), at(18.0))) };
+        let (even_hit, short_hit) = d.learns_with_options(&f, at(18.0), 0.15, 4.0, true, true);
+        assert!(!even_hit && short_hit);
+        assert!(d.floor <= SHORT_FLOOR + 1e-9, "floor={}", d.floor);
+        assert!(d.lead <= 24.2 + (18.0 - 6.3) + SHORT_BUFFER_MAX + 1e-6, "lead={}", d.lead);
+        // left_with uses the smoothed anchor when short=true and raw last when short=false.
+        d.frames.push_back(begun(101, at(0.0), 12.0));
+        assert!(d.left_with(102, at(0.0), true) > d.left_with(102, at(0.0), false));
+    }
+
+    #[test]
+    fn lead_tight_trims_lean_stand_flexes_cap_when_standing_and_keeps_floor_while_pinched() {
+        let start = Instant::now();
+        let at = |ms: f64| start + time(ms);
+        let f_held = Frame { n: 101, began: at(0.0), built: None, waited: 0.0, held: 2.0, given: Some((at(6.0), at(12.0))) };
+
+        // 1. Lean stand budget tightens (0.15 -> 0.04 ms): at stood = 0.12 ms, default lowers floor while lead_tight raises it.
+        let (mut d_def, mut d_tight) = (Depth::new(), Depth::new());
+        for d in [&mut d_def, &mut d_tight] {
+            (d.lean, d.cap, d.period, d.way, d.span, d.floor, d.seen) = (true, OWN_CAP, 13.4, 12.0, 6.0, 0.0, FIRST + 10);
+        }
+        d_def.learns_with_all(&f_held, at(12.0), 0.12, 1.0, false, false, false);
+        let (_, _, flexed_smooth) = d_tight.learns_with_all(&f_held, at(12.0), 0.12, 1.0, false, false, true);
+        assert!(d_def.floor < 0.0 && d_tight.floor > 0.0, "def={} tight={}", d_def.floor, d_tight.floor);
+        // Smooth scene (floor <= 0.5): cap does not flex above OWN_CAP.
+        assert!(!flexed_smooth);
+
+        // 2. Standing uneven city scene (floor = 5.0, period = 13.4): default clips depth at 13.4, lead_tight flexes smoothly to 1.15 * 13.4.
+        let (mut d_def, mut d_tight) = (Depth::new(), Depth::new());
+        for d in [&mut d_def, &mut d_tight] {
+            (d.lean, d.cap, d.period, d.way, d.span, d.floor, d.seen) = (true, OWN_CAP, 13.4, 12.0, 5.0, 5.0, FIRST + 10);
+        }
+        d_def.learns_with_all(&f_held, at(12.0), 0.50, -0.5, false, false, false);
+        let (_, _, flexed) = d_tight.learns_with_all(&f_held, at(12.0), 0.50, -0.5, false, false, true);
+        assert!(flexed, "cap must flex when floor > TIGHT_FLEX_FLOOR and deep > period");
+        assert!((d_def.depth - 13.4).abs() < 1e-6 && d_tight.depth > 14.5 && d_tight.depth <= 1.15 * 13.4 + 1e-6);
+
+        // 3. Brief CPU-pinched burst (unheld >= 60): while GPU is actively standing, lead_tight preserves floor instead of wiping by 0.1/frame.
+        let f_unheld = Frame { n: 102, began: at(13.4), built: None, waited: 0.0, held: 0.0, given: Some((at(19.4), at(25.4))) };
+        let (mut d_def, mut d_tight) = (Depth::new(), Depth::new());
+        for d in [&mut d_def, &mut d_tight] {
+            (d.lean, d.cap, d.period, d.floor, d.unheld, d.seen) = (true, OWN_CAP, 13.4, 3.0, 65, FIRST + 10);
+        }
+        d_def.learns_with_all(&f_unheld, at(25.4), 0.50, -0.5, false, false, false);
+        d_tight.learns_with_all(&f_unheld, at(25.4), 0.50, -0.5, false, false, true);
+        assert!((d_def.floor - 2.9).abs() < 1e-9 && (d_tight.floor - 3.0).abs() < 1e-9);
     }
 }

@@ -25,12 +25,12 @@
 //! With `XIAOHU_NATIVE_PC_BEATS_EVEN=1` (the part `beats_even`, off by itself) all four resting passes share the common period with distinct phases: light
 //! caches at `0`, our own light (`estimate_rest`) at [`THIRD_US`], gathering (including `probes_slow`) at [`HALF_US`], and reflections (`mirror_rest`) at
 //! [`TWO_THIRDS_US`].
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::time::Instant;
 
-use super::parts::{BEATS_APART, BEATS_EVEN, REST_SLOW, REST_SLOW_LESS};
-use super::probe_rest::Step;
+use super::parts::{BEATS_APART, BEATS_BALANCE, BEATS_EVEN, REST_SLOW, REST_SLOW_EVEN, REST_SLOW_LESS};
+use super::probe_rest::{PAUSE_US, Step};
 use super::water_rest::PERIOD_US;
 
 /// The middle of the period.
@@ -50,6 +50,11 @@ pub(crate) fn now_us() -> u64 {
 /// Whether all four resting passes share the common period with separated phases ([`BEATS_EVEN`]).
 pub(super) fn even() -> bool {
     BEATS_EVEN.on()
+}
+
+/// Whether [`BEATS_BALANCE`] spreads heavy resting passes (`0 / 1/3 / 2/3` and heavy-only deferral) on top of [`BEATS_EVEN`].
+pub(super) fn balance() -> bool {
+    even() && BEATS_BALANCE.on()
 }
 
 /// Whether all go by one period just now: with [`BEATS_EVEN`], [`BEATS_APART`], or together with [`super::probe_rest`] unless `XIAOHU_NATIVE_PC_BEATS_APART`
@@ -108,64 +113,454 @@ pub(super) enum Stage {
 
 static STAGE_LAST: AtomicU8 = AtomicU8::new(u8::MAX);
 static STAGE_DUE: AtomicU8 = AtomicU8::new(0);
+/// Stages that actually ran (`step != Step::Rests`, including `Step::Lamp` wakes) in the current frame.
+static STAGE_RAN: AtomicU8 = AtomicU8::new(0);
+/// Most recent active period (us) of `Stage::Caches`, published when `Caches` queries [`busy_for`] so `Mirrors` can scale anti-coincidence
+/// deferral when `motion_rest` stretches `Caches` to `50 ms` while `Mirrors` stays on `33.3 ms`.
+static CACHES_PERIOD_US: AtomicU64 = AtomicU64::new(PERIOD_US);
+/// Telemetry for [`BEATS_BALANCE`] since the last log line: `[frames, all3_heavy, m_due, m_with_c, g_with_c, deferred]`.
+static BALANCE_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Frame-time thresholds (us) for [`BEATS_BALANCE`] heavy-pass deferral:
+/// * `<= 19_000` (>= 52.6 fps, >= 2 frames/period): `Gather` and `Mirrors` defer off `Caches` (covers 55 fps = 18.18 ms too).
+/// * `<= 13_500` (>= 74.1 fps, >= 3 frames/period): `Mirrors` also defers off `Gather` so all three heavy passes run in separate frames.
+/// * `> 19_000` (40-52 fps): relies on the `0 / 1/3 / 2/3` phase grid and defers `Mirrors` only when both `Caches` and `Gather` already ran.
+pub(super) const TWO_PER_PERIOD_US: u64 = 19_000;
+const THREE_PER_PERIOD_US: u64 = 13_500;
+/// Maximum frame time (us, ~48.8 fps at 30 Hz) at which default `beats_even` (`!balance`) defers heavy passes; above this the `0 / 1/3 / 2/3` grid
+/// holds steady without pushing a pass onto the next frame's other two passes or starving a 23/27 ms waver to 20 Hz.
+const EVEN_DEFER_US: u64 = 20_500;
+
+/// Scales a 30 Hz frame-time threshold proportionally when a pass runs on a slower fixed grid (e.g. `50 ms` driving pace).
+#[inline]
+pub(super) fn scale_threshold_us(base_us: u64, period_us: u64) -> u64 {
+    if period_us > PERIOD_US {
+        period_us.saturating_mul(base_us) / PERIOD_US
+    } else {
+        base_us
+    }
+}
+
+/// Pure heavy-only deferral rule for [`BEATS_BALANCE`]: `Fog` never triggers deferral for `Caches`, `Gather`, or `Mirrors`.
+#[cfg(test)]
+pub(super) fn defer_for_balance(stage: Stage, ran_mask: u8, took_us: u64) -> bool {
+    defer_for_balance_in(stage, ran_mask, took_us, PERIOD_US)
+}
+
+/// As `defer_for_balance`, scaling `Gather`'s two-per-period threshold for slower driving grids (`50 ms` `GATHER_PACE`).
+#[cfg(test)]
+pub(super) fn defer_for_balance_in(stage: Stage, ran_mask: u8, took_us: u64, period_us: u64) -> bool {
+    defer_for_balance_with_caches(stage, ran_mask, took_us, period_us, PERIOD_US)
+}
+
+/// As `defer_for_balance_in`, also scaling `Mirrors` deferral off `Caches` when `motion_rest` stretches `Caches` (`50 ms`).
+pub(super) fn defer_for_balance_with_caches(stage: Stage, ran_mask: u8, took_us: u64, period_us: u64, caches_period_us: u64) -> bool {
+    let caches = (ran_mask & (1u8 << Stage::Caches as u8)) != 0;
+    let gather = (ran_mask & (1u8 << Stage::Gather as u8)) != 0;
+    let two_us = scale_threshold_us(TWO_PER_PERIOD_US, period_us);
+    let mirror_caches_us = scale_threshold_us(TWO_PER_PERIOD_US, period_us.max(caches_period_us));
+    match stage {
+        Stage::Fog | Stage::Caches => false,
+        Stage::Gather => caches && took_us <= two_us,
+        Stage::Mirrors => (caches && gather) || (caches && took_us <= mirror_caches_us) || (gather && took_us <= THREE_PER_PERIOD_US),
+    }
+}
+
+/// Pure heavy-only deferral rule for default [`BEATS_EVEN`] (`!balance`): checks actual `STAGE_RAN` (including `Step::Lamp` / `Step::Turned`
+/// wakes, not only `Step::Due`), ignores light `Fog`, always blocks 3-way `Caches + Gather + Mirrors` stacks, and scales `Mirrors` deferral
+/// off `Caches` by `caches_period_us` so `50 ms` `motion_rest` caches do not beat into `33.3 ms` mirrors at native 1440p (44-48 fps).
+pub(super) fn defer_for_even_in(stage: Stage, ran_mask: u8, took_us: u64, period_us: u64, caches_period_us: u64) -> bool {
+    let caches = (ran_mask & (1u8 << Stage::Caches as u8)) != 0;
+    let gather = (ran_mask & (1u8 << Stage::Gather as u8)) != 0;
+    match stage {
+        Stage::Fog | Stage::Caches => false,
+        Stage::Gather => caches && took_us <= scale_threshold_us(EVEN_DEFER_US, period_us),
+        Stage::Mirrors => {
+            (caches && gather)
+                || (caches && took_us <= scale_threshold_us(EVEN_DEFER_US, period_us.max(caches_period_us)))
+                || (gather && took_us <= scale_threshold_us(TWO_PER_PERIOD_US, period_us))
+        }
+    }
+}
+
+/// Whether `Stage::Caches` actually ran (`step != Step::Rests`) earlier in the current update frame.
+pub(super) fn caches_ran_this_frame() -> bool {
+    STAGE_LAST.load(Relaxed) >= Stage::Caches as u8 && (STAGE_RAN.load(Relaxed) & (1u8 << Stage::Caches as u8)) != 0
+}
 
 /// Notes the start of `stage` on the update thread and returns whether an earlier stage already ran a scheduled `Step::Due` turn in this frame.
 pub(super) fn earlier_due(stage: Stage) -> bool {
     let idx = stage as u8;
     if idx <= STAGE_LAST.swap(idx, Relaxed) {
         STAGE_DUE.store(0, Relaxed);
+        STAGE_RAN.store(0, Relaxed);
     }
     (STAGE_DUE.load(Relaxed) & ((1u8 << idx) - 1)) != 0
 }
 
-/// Records whether `stage` ran as a scheduled `Step::Due` turn in this frame (continuous `Step::Lamp`/`Calm`/`Held` runs do not mark the frame busy).
-pub(super) fn note_due(stage: Stage, step: Step) {
-    if step == Step::Due {
-        STAGE_DUE.fetch_or(1u8 << (stage as u8), Relaxed);
+/// Notes the start of `stage` on the update thread once per frame and returns whether a scheduled `Step::Due` turn should defer.
+/// Uses the stage's active `period_us` so `50 ms` driving grids scale deferral cleanly and light `Fog` never pushes `Caches` onto `Gather + Mirrors`
+/// in default `beats_even`.
+pub(super) fn busy_for(stage: Stage, took_us: u64, period_us: u64) -> bool {
+    let idx = stage as u8;
+    if idx <= STAGE_LAST.swap(idx, Relaxed) {
+        STAGE_DUE.store(0, Relaxed);
+        STAGE_RAN.store(0, Relaxed);
+    }
+    if stage == Stage::Caches {
+        CACHES_PERIOD_US.store(period_us.max(PERIOD_US), Relaxed);
+    }
+    let earlier = (1u8 << idx) - 1;
+    let ran = STAGE_RAN.load(Relaxed) & earlier;
+    let caches_period = CACHES_PERIOD_US.load(Relaxed);
+    if balance() {
+        let defer = defer_for_balance_with_caches(stage, ran, took_us, period_us, caches_period);
+        if defer {
+            BALANCE_COUNTS[5].fetch_add(1, Relaxed);
+        }
+        defer
+    } else {
+        defer_for_even_in(stage, ran, took_us, period_us, caches_period)
     }
 }
 
-/// The three that rest in turns while the frames are slow, in the order in which the title asks for them in a frame, on one thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Three {
-    Caches,
-    Gather,
-    Mirrors,
+/// Records whether `stage` ran as a scheduled `Step::Due` turn (or ran at all for [`BEATS_BALANCE`]) in this frame.
+pub(super) fn note_due(stage: Stage, step: Step) {
+    let bit = 1u8 << (stage as u8);
+    if step == Step::Due {
+        STAGE_DUE.fetch_or(bit, Relaxed);
+    }
+    if step != Step::Rests {
+        STAGE_RAN.fetch_or(bit, Relaxed);
+    }
+    if stage == Stage::Mirrors && balance() {
+        let ran = STAGE_RAN.load(Relaxed);
+        let caches = (ran & (1u8 << Stage::Caches as u8)) != 0;
+        let gather = (ran & (1u8 << Stage::Gather as u8)) != 0;
+        let mirrors = step != Step::Rests;
+        BALANCE_COUNTS[0].fetch_add(1, Relaxed);
+        BALANCE_COUNTS[1].fetch_add(u64::from(caches && gather && mirrors), Relaxed);
+        if step == Step::Due {
+            BALANCE_COUNTS[2].fetch_add(1, Relaxed);
+            BALANCE_COUNTS[3].fetch_add(u64::from(caches), Relaxed);
+        }
+        if caches && gather {
+            BALANCE_COUNTS[4].fetch_add(1, Relaxed);
+        }
+    }
 }
 
-/// The number of the frame, for these three alone, and who of them asked last.
+/// Those that rest in turns while the frames are slow, in the order in which the title asks for them in a frame, on one thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Three {
+    Fog = 0,
+    Caches = 1,
+    Gather = 2,
+    Mirrors = 3,
+}
+
+/// Maps the three legacy slow-rest participants (`REST_SLOW` / `REST_SLOW_LESS`) to `0..3`; `Fog` participates only under [`REST_SLOW_EVEN`].
+fn three_index(who: Three) -> Option<u64> {
+    match who {
+        Three::Fog => None,
+        Three::Caches => Some(0),
+        Three::Gather => Some(1),
+        Three::Mirrors => Some(2),
+    }
+}
+
+/// Which slow-frame rule governs a [`Place`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlowMode {
+    More,
+    Less,
+    Even,
+}
+
+/// Hitch guard and EMA cap for [`REST_SLOW_EVEN`] (microseconds).
+pub(super) const EVEN_HITCH_US: u64 = 55_000;
+const EVEN_MOST_US: u64 = 60_000;
+/// Smoothed frame-time band for [`REST_SLOW_EVEN`]: enters at 24.0–39.2 fps and stays active across 23.3–41.7 fps (1.5 ms hysteresis; `allows_waver`
+/// already keeps 30 Hz clock resting active across 24–25.5 ms so 42–45 fps never self-locks into slow mode after a single hitch).
+const EVEN_BEGINS_US: std::ops::Range<u64> = 25_500..41_700;
+const EVEN_GOES_ON_US: std::ops::Range<u64> = 24_000..43_000;
+/// Sub-band hysteresis for 1–2 pass sets (such as Ray Reconstruction) so every pass still refreshes >= 15–16 Hz down to 24 fps.
+const EVEN_BELOW_30_ENTER_US: u64 = 34_000;
+const EVEN_BELOW_30_EXIT_US: u64 = 31_000;
+/// Frame duration above which a frame counts as below ~39.2 fps in the [`REST_SLOW_EVEN`] log line.
+const BELOW_39_US: u64 = 25_500;
+
+/// How [`super::sky_rest`] behaves under [`REST_SLOW_EVEN`], published atomically once per frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SkySlow {
+    /// Keep default `SLOW_US` (`25_500`) and `MOST`.
+    Off = 0,
+    /// Above 39 fps mean: raise single-frame slow guard to [`EVEN_HITCH_US`] so 25 ms waver does not spike all passes.
+    Waver = 1,
+    /// Active at 30–45 fps: rest at most every other frame (`15–22.5 Hz`), hitch guard [`EVEN_HITCH_US`].
+    Half = 2,
+    /// Active at 24–30 fps: rest at most 1 in 3 frames (`16–20 Hz`), hitch guard [`EVEN_HITCH_US`].
+    Third = 3,
+}
+
+/// Three-sample median filter so a single hitch frame cannot spike the smoothed frame-time EMA into slow mode.
+fn median3(a: u64, b: u64, c: u64) -> u64 {
+    a + b + c - a.min(b).min(c) - a.max(b).max(c)
+}
+
+/// Shared per-frame EMA and hysteresis for [`REST_SLOW_EVEN`]: updated once per frame on the update thread so all passes in a frame agree.
+#[derive(Clone, Copy, Debug)]
+struct EvenSlow {
+    last_us: Option<u64>,
+    took_us: u64,
+    recent: [u64; 2],
+    samples: u8,
+    mean_us: u64,
+    on: bool,
+    below_30: bool,
+}
+
+impl EvenSlow {
+    const fn new() -> EvenSlow {
+        EvenSlow { last_us: None, took_us: 0, recent: [0; 2], samples: 0, mean_us: 0, on: false, below_30: false }
+    }
+
+    fn step(&mut self, now_us: u64) {
+        let Some(last) = self.last_us.replace(now_us) else {
+            self.took_us = u64::MAX;
+            return;
+        };
+        self.took_us = now_us.saturating_sub(last);
+        let clamped = self.took_us.min(EVEN_MOST_US);
+        let filtered = if self.samples < 2 {
+            self.recent[self.samples as usize] = clamped;
+            self.samples += 1;
+            clamped
+        } else {
+            let med = median3(self.recent[0], self.recent[1], clamped);
+            self.recent = [self.recent[1], clamped];
+            med
+        };
+        self.mean_us = (7 * self.mean_us + filtered) / 8;
+        let within = if self.on { EVEN_GOES_ON_US } else { EVEN_BEGINS_US };
+        self.on = within.contains(&self.mean_us);
+        self.below_30 = if self.below_30 {
+            self.mean_us >= EVEN_BELOW_30_EXIT_US
+        } else {
+            self.mean_us > EVEN_BELOW_30_ENTER_US
+        };
+    }
+
+    fn waver(&self) -> bool {
+        !self.on && self.mean_us < EVEN_BEGINS_US.end
+    }
+
+    fn sky_rule(&self) -> SkySlow {
+        if self.on {
+            if self.below_30 { SkySlow::Third } else { SkySlow::Half }
+        } else if self.waver() {
+            SkySlow::Waver
+        } else {
+            SkySlow::Off
+        }
+    }
+}
+
+/// Picks at most one pass of `{Fog, Caches, Gather, Mirrors}` to rest in frame `number` under [`REST_SLOW_EVEN`].
+/// Never puts two passes at rest in one frame, never rests any pass twice on end, and keeps every pass refreshed at >= 15–16 Hz across 24–45 fps
+/// (20–31 Hz at 27–33 ms when all four run; 15–18.5 Hz at 27–33 ms for the 2-pass `{Caches, Fog}` set under Ray Reconstruction).
+fn slot_owner(number: u64, mask: u8, below_30: bool) -> Option<Three> {
+    const ALL_FOUR: u8 = 0b1111;
+    const FOUR_ORDER: [Three; 6] = [Three::Caches, Three::Gather, Three::Mirrors, Three::Caches, Three::Gather, Three::Fog];
+    if mask == ALL_FOUR {
+        return Some(FOUR_ORDER[(number % 6) as usize]);
+    }
+    const ORDER: [Three; 4] = [Three::Caches, Three::Gather, Three::Mirrors, Three::Fog];
+    let mut active = [Three::Caches; 4];
+    let mut len = 0usize;
+    for who in ORDER {
+        if (mask & (1u8 << (who as u8))) != 0 {
+            active[len] = who;
+            len += 1;
+        }
+    }
+    match len {
+        0 => None,
+        1 => {
+            let period = if below_30 { 3 } else { 2 };
+            (number % period == 0).then_some(active[0])
+        }
+        2 => {
+            let period = if below_30 { 3 } else { 2 };
+            let slot = (number % period) as usize;
+            (slot < 2).then_some(active[slot])
+        }
+        3 => Some(active[(number % 3) as usize]),
+        _ => Some(FOUR_ORDER[(number % 6) as usize]),
+    }
+}
+
+struct EvenTracker {
+    slow: EvenSlow,
+    prev_mask: u8,
+    cur_mask: u8,
+    cur_below_39: bool,
+    cur_rest_mask: u8,
+}
+
+impl EvenTracker {
+    const fn new() -> EvenTracker {
+        EvenTracker { slow: EvenSlow::new(), prev_mask: 0, cur_mask: 0, cur_below_39: false, cur_rest_mask: 0 }
+    }
+
+    fn begin_frame(&mut self, now_us: u64, active: bool) {
+        if self.cur_below_39 {
+            SLOW_EVEN_FRAMES.fetch_add(1, Relaxed);
+            let n = self.cur_rest_mask.count_ones();
+            if n >= 1 {
+                SLOW_EVEN_ANY.fetch_add(1, Relaxed);
+            }
+            if n >= 2 {
+                SLOW_EVEN_TWO.fetch_add(1, Relaxed);
+            }
+        }
+        self.prev_mask = self.cur_mask;
+        self.cur_mask = 0;
+        self.cur_rest_mask = 0;
+        self.slow.step(now_us);
+        self.cur_below_39 = active && self.slow.took_us > BELOW_39_US && self.slow.took_us < PAUSE_US;
+        SLOW_EVEN_ACTIVE.store(active && self.slow.on, Relaxed);
+        SKY_SLOW.store(if active { self.slow.sky_rule() as u8 } else { SkySlow::Off as u8 }, Relaxed);
+    }
+}
+
+static EVEN_TRACKER: Mutex<EvenTracker> = Mutex::new(EvenTracker::new());
+static SLOW_EVEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SKY_SLOW: AtomicU8 = AtomicU8::new(SkySlow::Off as u8);
+/// Below-39-fps telemetry for [`REST_SLOW_EVEN`]: slow frames seen, frames with >=1 rest, frames with >=2 rests (invariant: 0), and per-pass rests `[Fog, Caches, Gather, Mirrors, Sky]`.
+static SLOW_EVEN_FRAMES: AtomicU64 = AtomicU64::new(0);
+static SLOW_EVEN_ANY: AtomicU64 = AtomicU64::new(0);
+static SLOW_EVEN_TWO: AtomicU64 = AtomicU64::new(0);
+static SLOW_EVEN_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The number of the frame, for these alone, and who of them asked last.
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
 
 /// Whether a frame begins as `who` asks, `last` having asked before: whoever does not come behind the last is the first of a new one. So it needs none of the
-/// three in particular. (Without ray tracing the caches' part is not there, and where a switch leaves another out, neither is that.)
+/// passes in particular. (Without ray tracing the caches' part is not there, and where a switch leaves another out, neither is that.)
 fn begins(last: u8, who: Three) -> bool {
     who as u8 <= last
 }
 
-/// Where somebody stands among the three in a frame, and how often they rest: [`REST_SLOW_LESS`] or [`REST_SLOW`].
+/// Where somebody stands among the resting passes in a frame, and which slow-frame rule governs it ([`REST_SLOW`], [`REST_SLOW_LESS`] or [`REST_SLOW_EVEN`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Place {
     number: u64,
     who: Three,
-    less: bool,
+    mode: SlowMode,
+    mask: u8,
+    even_on: bool,
+    even_below_30: bool,
+    even_waver: bool,
+    even_took_us: u64,
 }
 
-/// That, asked by each of the three once a frame. `None`: neither part is on, and nobody rests while the frames are slow. (With both it is the one that
-/// rests more.)
-pub(super) fn place(who: Three) -> Option<Place> {
-    if begins(LAST.swap(who as u8, Relaxed), who) {
+impl Place {
+    fn legacy(number: u64, who: Three, less: bool) -> Place {
+        Place { number, who, mode: if less { SlowMode::Less } else { SlowMode::More }, mask: 0, even_on: false, even_below_30: false, even_waver: false, even_took_us: 0 }
+    }
+
+    fn even(number: u64, who: Three, mask: u8, slow: &EvenSlow) -> Place {
+        Place { number, who, mode: SlowMode::Even, mask, even_on: slow.on, even_below_30: slow.below_30, even_waver: slow.waver(), even_took_us: slow.took_us }
+    }
+}
+
+/// That, asked by each participant once a frame (`eligible`: mode-level eligibility, e.g. `false` for gather/mirrors while Ray Reconstruction is on).
+pub(super) fn place_for(who: Three, eligible: bool) -> Option<Place> {
+    let new_frame = begins(LAST.swap(who as u8, Relaxed), who);
+    if new_frame {
         NUMBER.fetch_add(1, Relaxed);
     }
-    let (more, less) = (REST_SLOW.on(), REST_SLOW_LESS.on());
-    (more || less).then(|| Place { number: NUMBER.load(Relaxed), who, less: !more })
+    let more = REST_SLOW.on();
+    let even_asked = !more && REST_SLOW_EVEN.is_asked_for();
+    let even_on = even_asked && REST_SLOW_EVEN.on();
+    let less = !more && !even_on && REST_SLOW_LESS.on();
+    if even_asked {
+        let mut t = EVEN_TRACKER.lock().unwrap_or_else(PoisonError::into_inner);
+        if new_frame {
+            t.begin_frame(now_us(), even_on);
+        }
+        if eligible {
+            t.cur_mask |= 1u8 << (who as u8);
+        }
+        if even_on {
+            return Some(Place::even(NUMBER.load(Relaxed), who, t.prev_mask, &t.slow));
+        }
+    } else if new_frame {
+        SLOW_EVEN_ACTIVE.store(false, Relaxed);
+        SKY_SLOW.store(SkySlow::Off as u8, Relaxed);
+    }
+    if !more && !less {
+        return None;
+    }
+    three_index(who)?;
+    Some(Place::legacy(NUMBER.load(Relaxed), who, !more))
 }
 
-/// Whether the frames have been so slow for a while that the console's pace leaves next to nothing to rest, and the three rest in turns instead.
+/// Advances [`EVEN_TRACKER`] when `sky_rest` runs via `probe_rest::tell_sky` with none of `{Fog, Caches, Gather, Mirrors}` installed.
+pub(super) fn note_sky_frame(now_us: u64) {
+    if !REST_SLOW_EVEN.is_asked_for() || LAST.load(Relaxed) != u8::MAX {
+        return;
+    }
+    let active = !REST_SLOW.on() && REST_SLOW_EVEN.on();
+    EVEN_TRACKER.lock().unwrap_or_else(PoisonError::into_inner).begin_frame(now_us, active);
+}
+
+/// Whether [`REST_SLOW_EVEN`] is actively rotating passes below 39 fps right now (used by `render/gi_pace.rs` so `gi_cache_spread` does not halve
+/// the schedule cell budget while `probe_rest` is already slowed to 15–26 Hz).
+pub(crate) fn slow_even_active() -> bool {
+    !REST_SLOW.on() && REST_SLOW_EVEN.on() && SLOW_EVEN_ACTIVE.load(Relaxed)
+}
+
+/// Current slow-frame rule for [`super::sky_rest`].
+pub(super) fn sky_slow_rule() -> SkySlow {
+    if REST_SLOW.on() || !REST_SLOW_EVEN.on() {
+        return SkySlow::Off;
+    }
+    match SKY_SLOW.load(Relaxed) {
+        1 => SkySlow::Waver,
+        2 => SkySlow::Half,
+        3 => SkySlow::Third,
+        _ => SkySlow::Off,
+    }
+}
+
+/// Records a rested pass on the update thread for the below-39-fps log counter.
+pub(super) fn note_slow_rest(who: Three, rested: bool) {
+    if !rested || !REST_SLOW_EVEN.on() {
+        return;
+    }
+    let mut t = EVEN_TRACKER.lock().unwrap_or_else(PoisonError::into_inner);
+    if t.cur_below_39 {
+        t.cur_rest_mask |= 1u8 << (who as u8);
+        SLOW_EVEN_BY[who as usize].fetch_add(1, Relaxed);
+    }
+}
+
+/// Records a rested `sky_rest` frame below 39 fps.
+pub(super) fn note_sky_slow_rest(rested_below_39: bool) {
+    if rested_below_39 && REST_SLOW_EVEN.on() {
+        SLOW_EVEN_BY[4].fetch_add(1, Relaxed);
+    }
+}
+
+/// Whether the frames have been so slow for a while that the console's pace leaves next to nothing to rest, and the passes rest in turns instead.
 ///
 /// It goes by a mean, for single frames go to and fro: one with a rest is shorter than the one behind it. It begins where the rests by the clock end
 /// (`probe_rest`'s `SLOW_US`) and goes on until the frames are clearly shorter than what the rests themselves take off them, so that it does not turn itself
-/// off. At the other end it leaves those alone who have their frames held to 30 a second: they would get older light and no frame more.
+/// off. At the other end it leaves those alone who have their frames held to 30 a second (legacy `REST_SLOW` / `REST_SLOW_LESS`); [`REST_SLOW_EVEN`] covers
+/// 24 to 45 fps with a shared per-frame EMA and strict 1-pass-per-frame rotation.
 #[derive(Debug)]
 pub(super) struct Slow {
     mean_us: u64,
@@ -192,15 +587,34 @@ impl Slow {
         self.on = within.contains(&self.mean_us);
     }
 
-    /// Whether the three rest in turns in this frame. `place`: [`place`].
+    /// Smoothed frame duration (microseconds) tracked by this beat.
+    pub(super) fn mean_us(&self) -> u64 {
+        self.mean_us
+    }
+
+    /// Whether the passes rest in turns in this frame. `place`: [`place_for`].
     pub(super) fn is_on(&self, place: Option<Place>, took_us: u64) -> bool {
-        place.is_some() && self.on && took_us <= Self::HITCH_US
+        match place {
+            Some(p) if p.mode == SlowMode::Even => p.even_on && p.even_took_us <= EVEN_HITCH_US && took_us <= EVEN_HITCH_US,
+            Some(_) => self.on && took_us <= Self::HITCH_US,
+            None => false,
+        }
+    }
+
+    /// Under [`REST_SLOW_EVEN`], while the smoothed mean is faster than the slow-mode floor (e.g. wavering around 25 ms), individual frames below
+    /// [`EVEN_HITCH_US`] keep normal clock pacing instead of waking every pass at 25.5 ms.
+    pub(super) fn allows_waver(place: Option<Place>, took_us: u64) -> bool {
+        place.is_some_and(|p| p.mode == SlowMode::Even && p.even_waver && p.even_took_us <= EVEN_HITCH_US && took_us <= EVEN_HITCH_US)
     }
 
     /// Whether whoever stands there rests in it then: in his own frames, and never in two on end, whatever became of the count.
     pub(super) fn rests(&self, place: Option<Place>, rested: bool) -> bool {
         place.is_some_and(|place| {
-            let own = if place.less { place.number % self.one_in() == place.who as u64 } else { place.number % 2 == u64::from(place.who == Three::Gather) };
+            let own = match place.mode {
+                SlowMode::More => three_index(place.who).is_some_and(|idx| place.number % 2 == u64::from(idx == 1)),
+                SlowMode::Less => three_index(place.who).is_some_and(|idx| place.number % self.one_in() == idx),
+                SlowMode::Even => slot_owner(place.number, place.mask, place.even_below_30) == Some(place.who),
+            };
             own && !rested
         })
     }
@@ -321,12 +735,31 @@ pub(super) fn chose_mirror(step: Step) {
     }
 }
 
-/// For the log: in how many frames since the last time the two fell together.
+/// For the log: how often [`BEATS_BALANCE`] kept heavy resting passes spread across frames.
+pub(crate) fn balance_line() -> Option<String> {
+    format_balance_line(BALANCE_COUNTS.each_ref().map(|n| n.swap(0, Relaxed)))
+}
+
+fn format_balance_line([frames, all3, m_due, m_with_c, g_with_c, deferred]: [u64; 6]) -> Option<String> {
+    (frames > 0).then(|| {
+        format!(
+            "beats_balance: {frames} frames (3-way C+G+M {all3}, mirrors due {m_due} with caches {m_with_c}, gather with caches {g_with_c}, deferred {deferred}; XIAOHU_NATIVE_PC_BEATS_BALANCE=0: not)"
+        )
+    })
+}
+
+/// For the log: in how many frames since the last time the two fell together, and how many slow frames (< 39 fps) rested under [`REST_SLOW_EVEN`].
 pub(crate) fn line() -> Option<String> {
-    told_with_even(
+    told_with_slow(
         FRAMES.each_ref().map(|n| n.swap(0, Relaxed)),
         FOGS.each_ref().map(|n| n.swap(0, Relaxed)),
         EVEN.each_ref().map(|n| n.swap(0, Relaxed)),
+        (
+            SLOW_EVEN_FRAMES.swap(0, Relaxed),
+            SLOW_EVEN_ANY.swap(0, Relaxed),
+            SLOW_EVEN_TWO.swap(0, Relaxed),
+            SLOW_EVEN_BY.each_ref().map(|n| n.swap(0, Relaxed)),
+        ),
     )
 }
 
@@ -346,6 +779,20 @@ fn told_with_even(frames: [u64; 4], fogs: [u64; 2], [est, est_caches, mir, mir_c
         format!("beats_even: our light at its turn in {est} ({est_caches} with the caches), reflections at theirs in {mir} ({mir_caches} with the caches)")
     });
     match (told(frames, fogs), tail) {
+        (Some(base), Some(tail)) => Some(format!("{base}; {tail}")),
+        (Some(base), None) => Some(base),
+        (None, Some(tail)) => Some(format!("the beats: {tail}")),
+        (None, None) => None,
+    }
+}
+
+fn told_with_slow(frames: [u64; 4], fogs: [u64; 2], even: [u64; 4], (slow_frames, any, two, [fog, caches, gather, mirrors, sky]): (u64, u64, u64, [u64; 5])) -> Option<String> {
+    let slow_tail = (slow_frames > 0 || fog + caches + gather + mirrors + sky > 0).then(|| {
+        format!(
+            "rest_slow_even: rested below 39 fps in {any} of {slow_frames} slow frames (caches {caches}, gather {gather}, mirrors {mirrors}, fog {fog}, sky {sky}; {two} with two together; XIAOHU_NATIVE_PC_REST_SLOW_EVEN=0: not)"
+        )
+    });
+    match (told_with_even(frames, fogs, even), slow_tail) {
         (Some(base), Some(tail)) => Some(format!("{base}; {tail}")),
         (Some(base), None) => Some(base),
         (None, Some(tail)) => Some(format!("the beats: {tail}")),
@@ -471,7 +918,7 @@ mod tests {
             now += took(n);
             let mut rest = 0;
             for (who, beat) in beats.iter_mut().enumerate() {
-                beat.stands_at(less.map(|less| Place { number: n, who: ALL[who], less }));
+                beat.stands_at(less.map(|less| Place::legacy(n, ALL[who], less)));
                 beat.frame(now, false);
                 let rests = beat.choose_in(now, true, Change::Nothing, false, false) == Step::Rests;
                 on_end[who] = if rests { on_end[who] + 1 } else { 0 };
@@ -534,7 +981,7 @@ mod tests {
         slow.frame(u64::MAX);
         assert!(!slow.on, "{slow:?}");
         (0..60).for_each(|_| slow.frame(28_000));
-        let place = Some(Place { number: 0, who: Three::Caches, less: false });
+        let place = Some(Place::legacy(0, Three::Caches, false));
         assert!(slow.is_on(place, 28_000) && !slow.is_on(place, 45_000) && !slow.is_on(None, 28_000));
     }
 
@@ -562,7 +1009,7 @@ mod tests {
         let mut slow = Slow::new();
         (0..60).for_each(|_| slow.frame(28_000));
         for less in [false, true] {
-            let place = Some(Place { number: 0, who: Three::Caches, less });
+            let place = Some(Place::legacy(0, Three::Caches, less));
             assert!(slow.rests(place, false) && !slow.rests(place, true));
         }
         assert!(!slow.rests(None, false));
@@ -800,5 +1247,409 @@ mod tests {
         assert!(!is_cache_wake(Step::Rests));
         chose(Who::Caches, Step::Lamp);
         assert!(caches_woke_us() > 0);
+    }
+
+    #[test]
+    fn beats_balance_cuts_mirror_cache_collisions_and_evens_frame_work() {
+        // Fog alone never defers Caches, Gather, or Mirrors.
+        let fog_only = 1u8 << Stage::Fog as u8;
+        for took in [8_333u64, 13_333, 16_667, 22_222] {
+            for stage in [Stage::Fog, Stage::Caches, Stage::Gather, Stage::Mirrors] {
+                assert!(!defer_for_balance(stage, fog_only, took), "{stage:?} {took}");
+            }
+        }
+        let c_bit = 1u8 << Stage::Caches as u8;
+        let g_bit = 1u8 << Stage::Gather as u8;
+        assert!(!defer_for_balance(Stage::Gather, c_bit, 22_222));
+        assert!(defer_for_balance(Stage::Gather, c_bit, 16_667));
+        assert!(defer_for_balance(Stage::Mirrors, c_bit | g_bit, 22_222), "always blocks 3-way");
+        assert!(!defer_for_balance(Stage::Mirrors, c_bit, 22_222), "45 fps holds 2/3 grid");
+        assert!(defer_for_balance(Stage::Mirrors, c_bit, 16_667), "60 fps avoids Caches");
+        assert!(!defer_for_balance(Stage::Mirrors, g_bit, 16_667), "60 fps pairs Mirrors+Gather opposite Caches");
+        assert!(defer_for_balance(Stage::Mirrors, g_bit, 13_333), "75 fps separates all three");
+
+        // End-to-end 30 Hz spread across 45, 50, 60, 75, and 90 fps with jitter: zero Hz loss, low M+C, low 3-way spikes.
+        for frame_us in [22_222u64, 20_000, 16_667, 13_333, 11_111] {
+            let (mut fog, mut caches, mut gather, mut mirrors) = (
+                Beat::placed(0, THIRD_US),
+                Beat::new(0),
+                Beat::placed(0, THIRD_US),
+                Beat::placed(0, TWO_THIRDS_US),
+            );
+            let (mut now, mut start_us, mut end_us) = (0u64, 0u64, 0u64);
+            let (mut m_due, mut m_with_c, mut all3, mut counts) = (0u64, 0u64, 0u64, [0u64; 4]);
+            for n in 1..=2_700u64 {
+                let jitter = ((n.wrapping_mul(2_654_435_761) >> 24) as i64 % 2_001) - 1_000;
+                now = now.saturating_add((frame_us as i64 + jitter).max(4_000) as u64);
+                fog.frame(now, false);
+                caches.frame(now, false);
+                gather.frame(now, false);
+                mirrors.frame(now, false);
+                let mut ran = 0u8;
+                let f = fog.choose_in_with_busy(now, true, Change::Nothing, false, true, PERIOD_US, false);
+                if f != Step::Rests { ran |= 1 << Stage::Fog as u8; }
+                let c = caches.choose_in_with_busy(now, true, Change::Nothing, false, true, PERIOD_US, defer_for_balance(Stage::Caches, ran, caches.took_us()));
+                if c != Step::Rests { ran |= 1 << Stage::Caches as u8; }
+                let g = gather.choose_in_with_busy(now, true, Change::Nothing, false, true, PERIOD_US, defer_for_balance(Stage::Gather, ran, gather.took_us()));
+                if g != Step::Rests { ran |= 1 << Stage::Gather as u8; }
+                let m = mirrors.choose_in_with_busy(now, true, Change::Nothing, false, true, PERIOD_US, defer_for_balance(Stage::Mirrors, ran, mirrors.took_us()));
+                if n == 300 { start_us = now; }
+                if n > 300 {
+                    end_us = now;
+                    for (i, step) in [f, c, g, m].into_iter().enumerate() {
+                        counts[i] += u64::from(step != Step::Rests);
+                    }
+                    if m == Step::Due {
+                        m_due += 1;
+                        m_with_c += u64::from(c != Step::Rests);
+                    }
+                    all3 += u64::from(c != Step::Rests && g != Step::Rests && m != Step::Rests);
+                }
+            }
+            let secs = (end_us - start_us) as f64 / 1e6;
+            let hz = counts.map(|x| x as f64 / secs);
+            for (i, rate) in hz.into_iter().enumerate() {
+                assert!((28.0..=31.0).contains(&rate), "{frame_us} pass {i}: hz={hz:?}");
+            }
+            if frame_us <= 20_000 {
+                assert_eq!(all3, 0, "{frame_us}: 3-way C+G+M collided {all3} times");
+            } else {
+                assert!(all3 <= 40, "{frame_us}: 3-way C+G+M collided {all3} times");
+            }
+            if frame_us <= 16_667 {
+                assert!(m_with_c * 15 <= m_due, "{frame_us}: M+C={m_with_c}/{m_due}");
+            } else {
+                assert!(m_with_c * 100 <= m_due * 55, "{frame_us}: M+C={m_with_c}/{m_due}");
+            }
+        }
+
+        assert_eq!(format_balance_line([0; 6]), None);
+        assert_eq!(
+            format_balance_line([300, 2, 180, 12, 60, 45]).as_deref(),
+            Some("beats_balance: 300 frames (3-way C+G+M 2, mirrors due 180 with caches 12, gather with caches 60, deferred 45; XIAOHU_NATIVE_PC_BEATS_BALANCE=0: not)")
+        );
+    }
+
+    const FOUR: [Three; 4] = [Three::Fog, Three::Caches, Three::Gather, Three::Mirrors];
+
+    fn run_slow_even(
+        mask: u8,
+        frames: u64,
+        warm: u64,
+        took: impl Fn(u64) -> u64,
+        event: impl Fn(u64, Three) -> (bool, Change, bool),
+    ) -> ([u64; 4], [u64; 5], u64, u64, u64) {
+        let mut beats = [Beat::placed(0, HALF_US), Beat::new(0), Beat::new(HALF_US), Beat::new(0)];
+        let mut even = EvenSlow::new();
+        let (mut rested, mut together, mut on_end, mut max_on_end) = ([0u64; 4], [0u64; 5], [0u64; 4], 0u64);
+        let (mut now, mut flips, mut last_on, mut fog_calm_slow) = (0u64, 0u64, false, 0u64);
+        for n in 1..=frames {
+            now += took(n);
+            even.step(now);
+            if n > warm && even.on != last_on {
+                flips += 1;
+            }
+            last_on = even.on;
+            let mut in_frame = 0usize;
+            for (i, beat) in beats.iter_mut().enumerate() {
+                let who = FOUR[i];
+                let eligible = (mask & (1u8 << (who as u8))) != 0;
+                beat.stands_at(Some(Place::even(n, who, mask, &even)));
+                let (anew, change, wanted) = event(n, who);
+                beat.frame(now, anew || !eligible);
+                let step = beat.choose_in(now, eligible, change, wanted, true);
+                let rests = step == Step::Rests;
+                on_end[i] = if rests { on_end[i] + 1 } else { 0 };
+                if n > warm {
+                    if rests {
+                        rested[i] += 1;
+                        max_on_end = max_on_end.max(on_end[i]);
+                        in_frame += 1;
+                    }
+                    if i == 0 && step == Step::Calm && !anew && change != Change::Whole {
+                        fog_calm_slow += 1;
+                    }
+                }
+            }
+            if n > warm {
+                together[in_frame] += 1;
+            }
+        }
+        (rested, together, max_on_end, flips, fog_calm_slow)
+    }
+
+    #[test]
+    fn rest_slow_even_steady_27_30_33_and_41ms_never_doubles_and_keeps_rate() {
+        for took_us in [27_000u64, 30_000, 33_000, 41_600] {
+            let (rested, together, max_on_end, flips, fog_calm) = run_slow_even(0b1111, 1_300, 300, |_| took_us, |_, _| (false, Change::Nothing, false));
+            assert_eq!(together, [0, 1_000, 0, 0, 0], "{took_us}: {together:?}");
+            assert_eq!(max_on_end, 1, "{took_us}: rested twice on end");
+            assert_eq!(flips, 0, "{took_us}: mode chattered");
+            assert_eq!(fog_calm, 0, "{took_us}: fog dropped kept on slow frame");
+            // Fog & Mirrors rest 1/6 (166..167), Caches & Gather rest 2/6 (333..334); every pass >= 15.8 Hz down to 24 fps, >= 20 Hz at 27..33 ms.
+            assert!((165..=168).contains(&rested[0]) && (165..=168).contains(&rested[3]), "{took_us}: {rested:?}");
+            assert!((332..=335).contains(&rested[1]) && (332..=335).contains(&rested[2]), "{took_us}: {rested:?}");
+            for r in rested {
+                let hz = (1_000 - r) as f64 * 1_000.0 / took_us as f64;
+                assert!(hz >= 15.8, "{took_us}: {hz:.2} Hz below floor ({rested:?})");
+                if took_us <= 33_000 {
+                    assert!(hz >= 20.0, "{took_us}: {hz:.2} Hz below 20 Hz ({rested:?})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rest_slow_even_waver_around_25ms_has_no_chatter_and_no_cliff() {
+        // 24 / 26 ms waver (mean 25.0 ms < 25.5 ms): stays out of slow mode with 0 flips and never triggers Step::Calm on 26 ms frames.
+        let (rested, _, max_on_end, flips, fog_calm) = run_slow_even(0b1111, 1_300, 300, |n| if n % 2 == 0 { 24_000 } else { 26_000 }, |_, _| (false, Change::Nothing, false));
+        assert_eq!((flips, fog_calm), (0, 0), "24/26 ms waver must neither chatter nor spike Calm");
+        assert!(rested.iter().all(|&r| r >= 200) && max_on_end == 1, "{rested:?}");
+
+        // 24.8 / 26.8 ms waver (mean 25.8 ms) engages once and stays engaged even after rests shorten frames by 1.5 ms (23.3 / 25.3 ms).
+        let mut even = EvenSlow::new();
+        let (mut now, mut flips, mut last) = (0u64, 0u32, false);
+        for n in 1..=400u64 {
+            let dt = if n <= 120 {
+                if n % 2 == 0 { 24_800 } else { 26_800 }
+            } else if n <= 260 {
+                if n % 2 == 0 { 23_300 } else { 25_300 }
+            } else {
+                21_000
+            };
+            now += dt;
+            even.step(now);
+            if even.on != last {
+                flips += 1;
+                last = even.on;
+            }
+            if (80..=260).contains(&n) {
+                assert!(even.on, "dropped out during waver/post-rest at frame {n}: {even:?}");
+            }
+        }
+        assert!(!even.on && flips == 2, "expected single enter + single exit, got flips={flips}, {even:?}");
+    }
+
+    #[test]
+    fn rest_slow_even_cut_lamp_room_flash_and_turn_wake_at_once_at_27_30_33ms() {
+        for took_us in [27_000u64, 30_000, 33_000] {
+            let mut beats = [Beat::placed(0, HALF_US), Beat::new(0), Beat::new(HALF_US), Beat::new(0)];
+            let mut even = EvenSlow::new();
+            let mut now = 0u64;
+            for n in 1..=250u64 {
+                now += took_us;
+                even.step(now);
+                for (i, beat) in beats.iter_mut().enumerate() {
+                    beat.stands_at(Some(Place::even(n, FOUR[i], 0b1111, &even)));
+                    beat.frame(now, false);
+                    let _ = beat.choose_in(now, true, Change::Nothing, false, true);
+                }
+            }
+            assert!(even.on, "{took_us}");
+
+            // Cut wakes all four immediately on frame 0 and holds for full 2 s CALM_US, then resumes resting.
+            let cut_at = now + took_us;
+            let mut rested_during_calm = 0u32;
+            let mut rested_after_calm = 0u32;
+            for step_n in 0..160u64 {
+                let n = 251 + step_n;
+                now += took_us;
+                even.step(now);
+                for (i, beat) in beats.iter_mut().enumerate() {
+                    beat.stands_at(Some(Place::even(n, FOUR[i], 0b1111, &even)));
+                    beat.frame(now, step_n == 0);
+                    let s = beat.choose_in(now, true, Change::Nothing, false, true);
+                    if step_n == 0 {
+                        assert_eq!(s, Step::Calm, "{took_us} cut frame must wake {i}");
+                    } else if now < cut_at + super::super::probe_rest::CALM_US {
+                        rested_during_calm += u32::from(s == Step::Rests);
+                    } else {
+                        rested_after_calm += u32::from(s == Step::Rests);
+                    }
+                }
+            }
+            assert_eq!(rested_during_calm, 0, "{took_us}: rested during 2 s calm");
+            assert!(rested_after_calm >= 40, "{took_us}: did not resume resting after calm ({rested_after_calm})");
+
+            // Lamp, turn, room/flash (Change::Whole), and hitch > EVEN_HITCH_US all wake on frame 0.
+            let n = 420;
+            now += took_us;
+            even.step(now);
+            for (i, beat) in beats.iter_mut().enumerate() {
+                beat.stands_at(Some(Place::even(n, FOUR[i], 0b1111, &even)));
+                beat.frame(now, false);
+                let (chg, want) = if i == 1 { (Change::Lamp, false) } else if i == 2 { (Change::Nothing, true) } else { (Change::Nothing, false) };
+                let s = beat.choose_in(now, true, chg, want, true);
+                if i == 1 || i == 2 {
+                    assert_eq!(s, Step::Lamp, "{took_us}: lamp/turn must wake pass {i}");
+                }
+            }
+            now += took_us;
+            even.step(now);
+            for (i, beat) in beats.iter_mut().enumerate() {
+                beat.stands_at(Some(Place::even(n + 1, FOUR[i], 0b1111, &even)));
+                beat.frame(now, false);
+                let chg = if i == 1 { Change::Whole } else { Change::Nothing };
+                let s = beat.choose_in(now, true, chg, false, true);
+                if i == 1 {
+                    assert_eq!(s, Step::Calm, "{took_us}: room/flash Change::Whole must wake Caches");
+                }
+            }
+            now += EVEN_HITCH_US + 1;
+            even.step(now);
+            for (i, beat) in beats.iter_mut().enumerate() {
+                beat.stands_at(Some(Place::even(n + 2, FOUR[i], 0b1111, &even)));
+                beat.frame(now, false);
+                assert_eq!(beat.choose_in(now, true, Change::Nothing, false, true), Step::Calm, "{took_us}: hitch must wake {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn rest_slow_even_with_ray_reconstruction_rotates_caches_and_fog_and_respects_15hz_floor() {
+        let rr_mask = (1u8 << (Three::Fog as u8)) | (1u8 << (Three::Caches as u8));
+        // 27, 30, 33 ms: 2-slot [Caches, Fog], 50% each (15.2..18.5 Hz), never both together.
+        for took_us in [27_000u64, 30_000, 33_000] {
+            let (rested, together, max_on_end, flips, fog_calm) = run_slow_even(rr_mask, 1_300, 300, |_| took_us, |_, _| (false, Change::Nothing, false));
+            assert_eq!(together, [0, 1_000, 0, 0, 0], "{took_us}: {together:?}");
+            assert_eq!((rested[0], rested[1], rested[2], rested[3], max_on_end, flips, fog_calm), (500, 500, 0, 0, 1, 0, 0), "{took_us}");
+            let hz = 500.0 * 1_000.0 / took_us as f64;
+            assert!(hz >= 15.1, "{took_us}: {hz:.2} Hz");
+        }
+        // 37 ms and 41.6 ms (24–27 fps): below_30 shifts to 3-slot [Caches, Fog, None] so both stay >= 16.0 Hz.
+        for took_us in [37_000u64, 41_600] {
+            let (rested, together, max_on_end, flips, fog_calm) = run_slow_even(rr_mask, 1_300, 300, |_| took_us, |_, _| (false, Change::Nothing, false));
+            assert_eq!(together[2..], [0, 0, 0], "{took_us}: {together:?}");
+            assert!((332..=335).contains(&rested[0]) && (332..=335).contains(&rested[1]) && max_on_end == 1 && flips == 0 && fog_calm == 0, "{took_us}: {rested:?}");
+            let hz = (1_000 - rested[1]) as f64 * 1_000.0 / took_us as f64;
+            assert!(hz >= 15.9, "{took_us}: {hz:.2} Hz");
+        }
+    }
+
+    #[test]
+    fn rest_slow_even_log_line_reports_below_39_fps_rests() {
+        assert_eq!(told_with_slow([300, 0, 0, 0], [0, 0], [0; 4], (0, 0, 0, [0; 5])), None);
+        let line = told_with_slow([300, 0, 0, 0], [0, 0], [0; 4], (300, 294, 0, [48, 98, 98, 50, 150])).unwrap();
+        assert_eq!(
+            line,
+            "the beats: rest_slow_even: rested below 39 fps in 294 of 300 slow frames (caches 98, gather 98, mirrors 50, fog 48, sky 150; 0 with two together; XIAOHU_NATIVE_PC_REST_SLOW_EVEN=0: not)"
+        );
+    }
+
+    #[test]
+    fn single_hitch_at_40_to_45_fps_never_latches_rest_slow_even() {
+        for steady_us in [22_300u64, 22_700, 23_500, 24_500, 25_000] {
+            for hitch_us in [35_000u64, 45_000, 50_000, 58_000] {
+                let mut even = EvenSlow::new();
+                let mut now = 0u64;
+                for n in 1..=600u64 {
+                    now += if n == 200 { hitch_us } else { steady_us };
+                    even.step(now);
+                }
+                assert!(!even.on, "steady={steady_us}, hitch={hitch_us}: stayed latched ({even:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn deferral_preserves_30hz_at_40_to_45_fps_and_2_to_1_vsync() {
+        // 40 and 45 fps under beats_even (Fog/Caches/Gather/Mirrors) and 60 Hz 2:1 V-Sync under beats_balance must never starve below 28 Hz.
+        for (label, dts, balanced) in [
+            ("40fps even", vec![25_000u64], false),
+            ("45fps even", vec![22_222u64], false),
+            ("40fps balance", vec![25_000u64], true),
+            ("vsync60 2:1 balance", vec![16_667u64, 16_667, 33_333], true),
+        ] {
+            let (mut fog, mut caches, mut gather, mut mirrors) = (
+                Beat::placed(0, if balanced { THIRD_US } else { TWO_THIRDS_US }),
+                Beat::new(0),
+                Beat::placed(0, if balanced { THIRD_US } else { HALF_US }),
+                Beat::placed(0, TWO_THIRDS_US),
+            );
+            let (mut now, mut start_us, mut end_us) = (0u64, 0u64, 0u64);
+            let mut counts = [0u64; 4];
+            for n in 1..=900u64 {
+                now += dts[(n as usize) % dts.len()];
+                fog.frame(now, false);
+                caches.frame(now, false);
+                gather.frame(now, false);
+                mirrors.frame(now, false);
+                let (mut due, mut ran) = (0u8, 0u8);
+                let f = fog.choose_in_with_busy(now, true, Change::Nothing, false, true, PERIOD_US, false);
+                if f == Step::Due { due |= 1 << Stage::Fog as u8; }
+                if f != Step::Rests { ran |= 1 << Stage::Fog as u8; }
+                let c_defer = if balanced { defer_for_balance(Stage::Caches, ran & 1, caches.took_us()) } else { (due & 1) != 0 };
+                let c = caches.choose_in_with_busy(now, true, Change::Nothing, false, true, PERIOD_US, c_defer);
+                if c == Step::Due { due |= 1 << Stage::Caches as u8; }
+                if c != Step::Rests { ran |= 1 << Stage::Caches as u8; }
+                let g_defer = if balanced { defer_for_balance(Stage::Gather, ran & 3, gather.took_us()) } else { (due & 3) != 0 };
+                let g = gather.choose_in_with_busy(now, true, Change::Nothing, false, true, PERIOD_US, g_defer);
+                if g == Step::Due { due |= 1 << Stage::Gather as u8; }
+                if g != Step::Rests { ran |= 1 << Stage::Gather as u8; }
+                let m_defer = if balanced { defer_for_balance(Stage::Mirrors, ran & 7, mirrors.took_us()) } else { (due & 7) != 0 };
+                let m = mirrors.choose_in_with_busy(now, true, Change::Nothing, false, true, PERIOD_US, m_defer);
+                if n == 200 { start_us = now; }
+                if n > 200 {
+                    end_us = now;
+                    for (i, step) in [f, c, g, m].into_iter().enumerate() {
+                        counts[i] += u64::from(step != Step::Rests);
+                    }
+                }
+            }
+            let secs = (end_us - start_us) as f64 / 1e6;
+            for (i, c) in counts.into_iter().enumerate() {
+                let hz = c as f64 / secs;
+                assert!((28.0..=31.5).contains(&hz), "{label} pass {i}: {hz:.2} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn even_defer_scales_mirrors_off_50ms_caches_and_blocks_three_way_at_1440p() {
+        let c_bit = 1u8 << Stage::Caches as u8;
+        let g_bit = 1u8 << Stage::Gather as u8;
+        let fast = super::super::motion_rest::FAST_PERIOD_US;
+        // At 45 fps (22.2 ms): 33.3 ms grid does not disturb 0/1/3/2/3 spacing, but 50 ms Caches/Gather do defer and 3-way is always blocked.
+        assert!(!defer_for_even_in(Stage::Gather, c_bit, 22_222, PERIOD_US, PERIOD_US));
+        assert!(defer_for_even_in(Stage::Gather, c_bit, 22_222, fast, fast));
+        assert!(!defer_for_even_in(Stage::Mirrors, c_bit, 22_222, PERIOD_US, PERIOD_US));
+        assert!(defer_for_even_in(Stage::Mirrors, c_bit, 22_222, PERIOD_US, fast));
+        assert!(defer_for_even_in(Stage::Mirrors, c_bit | g_bit, 24_000, PERIOD_US, PERIOD_US));
+
+        // 45 fps cruising with 50 ms Caches + 50 ms Gather (at fast/2 = 25 ms) + 33.3 ms Mirrors: zero C+G or 3-way stacks, ~half M+C, full Hz.
+        let (mut caches, mut gather, mut mirrors) = (Beat::new(0), Beat::placed(0, fast / 2), Beat::placed(0, TWO_THIRDS_US));
+        let (mut now, mut start_us, mut end_us) = (0u64, 0u64, 0u64);
+        let (mut cg, mut cm, mut all3, mut counts) = (0u64, 0u64, 0u64, [0u64; 3]);
+        for n in 1..=1_200u64 {
+            let jitter = ((n.wrapping_mul(2_654_435_761) >> 24) as i64 % 1_601) - 800;
+            now = now.saturating_add((22_222i64 + jitter) as u64);
+            caches.frame(now, false);
+            gather.frame(now, false);
+            mirrors.frame(now, false);
+            let mut ran = 0u8;
+            let c = caches.choose_in_with_busy(now, true, Change::Nothing, false, true, fast, false);
+            if c != Step::Rests { ran |= c_bit; }
+            let g_defer = defer_for_even_in(Stage::Gather, ran, gather.took_us(), fast, fast);
+            let g = gather.choose_in_with_busy(now, true, Change::Nothing, false, true, fast, g_defer);
+            if g != Step::Rests { ran |= g_bit; }
+            let m_defer = defer_for_even_in(Stage::Mirrors, ran, mirrors.took_us(), PERIOD_US, fast);
+            let m = mirrors.choose_in_with_busy(now, true, Change::Nothing, false, true, PERIOD_US, m_defer);
+            if n == 200 { start_us = now; }
+            if n > 200 {
+                end_us = now;
+                let [ca, ga, ma] = [c != Step::Rests, g != Step::Rests, m != Step::Rests];
+                counts[0] += u64::from(ca);
+                counts[1] += u64::from(ga);
+                counts[2] += u64::from(ma);
+                cg += u64::from(ca && ga);
+                cm += u64::from(ca && ma);
+                all3 += u64::from(ca && ga && ma);
+            }
+        }
+        let secs = (end_us - start_us) as f64 / 1e6;
+        let [c_hz, g_hz, m_hz] = counts.map(|x| x as f64 / secs);
+        assert!((19.0..=21.0).contains(&c_hz) && (19.0..=21.0).contains(&g_hz) && (28.5..=31.0).contains(&m_hz), "{c_hz:.1}/{g_hz:.1}/{m_hz:.1}");
+        assert_eq!((cg, all3), (0, 0), "C+G={cg}, all3={all3}");
+        assert!(cm * 100 <= counts[2] * 25, "M+C too high: {cm}/{}", counts[2]);
     }
 }

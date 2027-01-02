@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::sync::{Mutex, PoisonError};
 
 use super::beats;
-use super::parts::{DISCARDS, SKY_REST};
+use super::parts::{DISCARDS, REST_SLOW_EVEN, SKY_REST, SKY_SLOW};
 use super::probe_rest::Title;
 
 /// Programs that work from the numbers of the frame alone, in one size, into the same pictures: in none of 16 frames written down by day and night did that
@@ -65,6 +65,8 @@ const FAST_MAX_REST_US: u64 = 75_000;
 const CALM_US: u64 = 2_000_000;
 const PAUSE_US: u64 = 100_000;
 const SLOW_US: u64 = 25_500;
+/// Slow-frame ceiling (microseconds, ~25 fps) for [`SKY_SLOW`] so 25–39 fps fights keep resting the steady sky passes.
+const SKY_SLOW_US: u64 = 40_000;
 /// What was said about jumps is good for so long.
 const SAID_US: u64 = 250_000;
 /// With ray tracing on, how far the camera may move (metres), climb (metres), turn (cosine of 2.5 degrees) or zoom (degrees) since the steady programs last
@@ -248,10 +250,12 @@ struct Sky {
     before: [Asked; STEADY.len()],
     /// It had a program nobody knows, or one whose size cannot be told.
     strange: bool,
-    /// So many frames in a row had the same work; so many rested since all ran.
+    /// So many frames in a row had the same work; so many rested since all ran; so many ran in a row since the last rest.
     same: u32,
     rested: u32,
+    ran: u32,
     last_us: Option<u64>,
+    last_took_us: u64,
     last_ran_us: u64,
     calm_until_us: u64,
     /// Camera pose when the steady programs last ran (used when ray tracing is on).
@@ -260,7 +264,7 @@ struct Sky {
 
 impl Sky {
     const fn new() -> Sky {
-        Sky { frame: None, why: Why::Soon, now: [NOT; STEADY.len()], before: [NOT; STEADY.len()], strange: false, same: 0, rested: 0, last_us: None, last_ran_us: 0, calm_until_us: 0, ran_way: None }
+        Sky { frame: None, why: Why::Soon, now: [NOT; STEADY.len()], before: [NOT; STEADY.len()], strange: false, same: 0, rested: 0, ran: 0, last_us: None, last_took_us: 0, last_ran_us: 0, calm_until_us: 0, ran_way: None }
     }
 
     /// A frame's first program of the sky: what the frame does.
@@ -274,10 +278,48 @@ impl Sky {
         self.begins_in(frame, now_us, told, held, most, false, None);
     }
 
+    #[cfg(test)]
     fn begins_in(&mut self, frame: u64, now_us: u64, told: Told, held: bool, most: u32, rays: bool, way: Option<Way>) {
+        let _ = self.begins_in_with_slow(frame, now_us, told, held, most, rays, way, beats::SkySlow::Off);
+    }
+
+    #[cfg(test)]
+    fn begins_in_with_slow(
+        &mut self,
+        frame: u64,
+        now_us: u64,
+        told: Told,
+        held: bool,
+        most: u32,
+        rays: bool,
+        way: Option<Way>,
+        sky_slow: beats::SkySlow,
+    ) -> u64 {
+        self.begins_in_with_slow_limit(frame, now_us, told, held, most, rays, way, sky_slow, SLOW_US)
+    }
+
+    #[cfg(test)]
+    fn begins_in_with_slow_us(&mut self, frame: u64, now_us: u64, told: Told, held: bool, most: u32, rays: bool, way: Option<Way>, slow_us: u64) {
+        let _ = self.begins_in_with_slow_limit(frame, now_us, told, held, most, rays, way, beats::SkySlow::Off, slow_us);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begins_in_with_slow_limit(
+        &mut self,
+        frame: u64,
+        now_us: u64,
+        told: Told,
+        held: bool,
+        most: u32,
+        rays: bool,
+        way: Option<Way>,
+        sky_slow: beats::SkySlow,
+        slow_us: u64,
+    ) -> u64 {
         // (A frame without any of the sky's work between the two is another work, too.)
         let same = self.frame.is_some_and(|last| frame == last + 1) && !self.strange && self.now == self.before;
         let took_us = self.last_us.replace(now_us).map_or(u64::MAX, |last| now_us.saturating_sub(last));
+        self.last_took_us = took_us;
         self.before = std::mem::replace(&mut self.now, [NOT; STEADY.len()]);
         (self.frame, self.strange) = (Some(frame), false);
         self.same = if same { self.same.saturating_add(1) } else { 0 };
@@ -298,7 +340,13 @@ impl Sky {
         if moved == WayMove::Cut {
             self.calm_until_us = self.calm_until_us.max(now_us + CALM_US);
         }
-        let too_old = most > MOST && self.last_ran_us != 0 && now_us.saturating_sub(self.last_ran_us) >= FAST_MAX_REST_US;
+        let (slow_limit, eff_most, min_run) = match sky_slow {
+            beats::SkySlow::Off => (slow_us, most, 1),
+            beats::SkySlow::Waver => (beats::EVEN_HITCH_US, most, 1),
+            beats::SkySlow::Half => (beats::EVEN_HITCH_US, most.min(1), 1),
+            beats::SkySlow::Third => (beats::EVEN_HITCH_US, most.min(1), 2),
+        };
+        let too_old = eff_most > MOST && self.last_ran_us != 0 && now_us.saturating_sub(self.last_ran_us) >= FAST_MAX_REST_US;
         self.why = if held {
             Why::Held
         } else if told.said_us == 0 || now_us.saturating_sub(told.said_us) > SAID_US {
@@ -307,11 +355,11 @@ impl Sky {
             Why::Another
         } else if now_us < self.calm_until_us {
             Why::Calm
-        } else if took_us > SLOW_US {
+        } else if took_us > slow_limit {
             Why::Slow
         } else if self.same < SAME_FOR {
             Why::Soon
-        } else if self.rested >= most || too_old {
+        } else if self.rested >= eff_most || (self.rested == 0 && self.ran < min_run) || too_old {
             Why::Due
         } else if moved != WayMove::Still {
             Why::Moved
@@ -323,6 +371,8 @@ impl Sky {
             self.ran_way = way;
         }
         self.rested = if self.why == Why::Rests { self.rested + 1 } else { 0 };
+        self.ran = if self.why == Why::Rests { 0 } else { self.ran.saturating_add(1) };
+        took_us
     }
 
     /// Whether this program of the frame that has begun is left out. `size`: its groups; none: the card says how many.
@@ -348,6 +398,8 @@ static FRAMES: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
 static PROGRAMS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last one nobody knew.
 static UNKNOWN: AtomicU64 = AtomicU64::new(0);
+/// Slow frames (`> SLOW_US`) that kept resting thanks to [`SKY_SLOW`] since the last line.
+static SLOW_SAVED: AtomicU64 = AtomicU64::new(0);
 
 /// A program of the sky's in phase 36 or 18 is to be recorded in the frame of this number: whether it is left out. `size`: its groups, if they are known here.
 pub(crate) fn leaves_out(frame: u64, program: u64, size: Option<[u32; 3]>) -> bool {
@@ -370,8 +422,16 @@ pub(crate) fn leaves_out(frame: u64, program: u64, size: Option<[u32; 3]>) -> bo
             MOST
         };
         let way = rays.then(super::camera_place::stance_now).flatten().map(Way::from_stance);
-        sky.begins_in(frame, beats::now_us(), told, held, most, rays, way);
+        let sky_slow = beats::sky_slow_rule();
+        // Unified slow-frame resting (`REST_SLOW_EVEN`) owns frames from 25.5 ms on (including below 23.3 fps where it stops); `SKY_SLOW` yields whenever it is on.
+        let slow_works = SKY_SLOW.is_in_place() && SKY_SLOW.works() && !REST_SLOW_EVEN.on();
+        let slow_us = if slow_works { SKY_SLOW_US } else { SLOW_US };
+        let took_us = sky.begins_in_with_slow_limit(frame, beats::now_us(), told, held, most, rays, way, sky_slow, slow_us);
+        beats::note_sky_slow_rest(sky.why == Why::Rests && took_us > SLOW_US);
         FRAMES[sky.why as usize].fetch_add(1, Relaxed);
+        if slow_works && sky.why == Why::Rests && sky.last_took_us > SLOW_US {
+            SLOW_SAVED.fetch_add(1, Relaxed);
+        }
     }
     let out = sky.leaves_out(program, size);
     let kind = match (STEADY.contains(&program), out) {
@@ -389,10 +449,16 @@ pub(crate) fn leaves_out(frame: u64, program: u64, size: Option<[u32; 3]>) -> bo
 
 /// For the log: what was left out since the last time, what ran, and why.
 pub(crate) fn line() -> Option<String> {
-    said(FRAMES.each_ref().map(|n| n.swap(0, Relaxed)), PROGRAMS.each_ref().map(|n| n.swap(0, Relaxed)), UNKNOWN.load(Relaxed))
+    said(
+        FRAMES.each_ref().map(|n| n.swap(0, Relaxed)),
+        PROGRAMS.each_ref().map(|n| n.swap(0, Relaxed)),
+        UNKNOWN.load(Relaxed),
+        SKY_SLOW.is_in_place(),
+        SLOW_SAVED.swap(0, Relaxed),
+    )
 }
 
-fn said(frames: [u64; WHYS], [out, ran, never, unknown]: [u64; 4], which: u64) -> Option<String> {
+fn said(frames: [u64; WHYS], [out, ran, never, unknown]: [u64; 4], which: u64, sky_slow_in_place: bool, slow_saved: u64) -> Option<String> {
     let all: u64 = frames.iter().sum();
     let of = |why: Why| frames[why as usize];
     (all > 0).then(|| {
@@ -412,6 +478,9 @@ fn said(frames: [u64; WHYS], [out, ran, never, unknown]: [u64; 4], which: u64) -
         );
         if unknown > 0 {
             line.push_str(&format!(", and {unknown} times one nobody here knows (the last: {which:016x})"));
+        }
+        if sky_slow_in_place {
+            line.push_str(&format!("; sky_slow: {slow_saved} slow frames rested (XIAOHU_NATIVE_PC_SKY_SLOW)"));
         }
         line
     })
@@ -601,15 +670,15 @@ mod tests {
     fn every_program_stands_in_one_list_and_the_line_says_all() {
         assert!(STEADY.iter().all(|program| !NEVER.contains(program)));
         assert!(STEADY.iter().chain(&NEVER).enumerate().all(|(at, program)| STEADY.iter().chain(&NEVER).skip(at + 1).all(|other| other != program)));
-        assert_eq!(said([0; WHYS], [0; 4], 0), None);
-        let line = said([1, 2, 3, 4, 5, 6, 7, 8, 9], [10, 11, 12, 0], 0).unwrap();
+        assert_eq!(said([0; WHYS], [0; 4], 0, false, 0), None);
+        let line = said([1, 2, 3, 4, 5, 6, 7, 8, 9], [10, 11, 12, 0], 0, false, 0).unwrap();
         assert!(
             line.contains("rested in 9 of 45 frames and ran in 1 at their turn, 8 for the camera's way")
                 && line.contains("10 times one was left out and 11 times not")
                 && !line.contains("nobody here knows"),
             "{line}"
         );
-        assert!(said([1; WHYS], [0, 0, 0, 2], 0xdead).unwrap().ends_with("2 times one nobody here knows (the last: 000000000000dead)"));
+        assert!(said([1; WHYS], [0, 0, 0, 2], 0xdead, false, 0).unwrap().ends_with("2 times one nobody here knows (the last: 000000000000dead)"));
     }
 
     #[test]
@@ -740,5 +809,124 @@ mod tests {
         // Unflagged teleport (>= WAY_CUT_M) triggers the 2-second Calm window.
         assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x + 60.0, 2.30, 9.0, 60.6))), Why::Calm);
         assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x + 60.0, 2.30, 9.0, 60.6))), Why::Calm);
+    }
+
+    #[test]
+    fn sky_slow_keeps_resting_down_to_25_fps_while_preserving_all_guards() {
+        let mut title = Title::at_work();
+        while title.sky.why != Why::Due {
+            title.frame(0, &[]);
+        }
+        let mut now_us = title.frame * FRAME_US;
+        // At 33 fps (30.3 ms/frame): default SLOW_US returns Why::Slow, while SKY_SLOW_US rests 2 of 3 frames.
+        let (mut rested, mut due) = (0usize, 0usize);
+        for _ in 0..30 {
+            now_us += 30_303;
+            title.sky.begins_in_with_slow_us(title.frame, now_us, Told { said_us: now_us, jumped_us: 0 }, false, MOST, false, None, SKY_SLOW_US);
+            for program in &STEADY {
+                let _ = title.sky.leaves_out(*program, Some(SIZE));
+            }
+            assert!(!title.sky.leaves_out(NEVER[0], Some(SIZE)), "NEVER passes must always run");
+            match title.sky.why {
+                Why::Rests => rested += 1,
+                Why::Due => due += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+            title.frame += 1;
+        }
+        assert_eq!((rested, due), (20, 10));
+        // Below 25 fps (45 ms/frame > SKY_SLOW_US): still fails closed to Why::Slow.
+        now_us += 45_000;
+        title.sky.begins_in_with_slow_us(title.frame, now_us, Told { said_us: now_us, jumped_us: 0 }, false, MOST, false, None, SKY_SLOW_US);
+        assert_eq!(title.sky.why, Why::Slow);
+        // Log line reports sky_slow telemetry only when in place.
+        let line = said([10, 0, 0, 0, 0, 0, 0, 0, 20], [240, 120, 80, 0], 0, true, 15).unwrap();
+        assert!(line.ends_with("; sky_slow: 15 slow frames rested (XIAOHU_NATIVE_PC_SKY_SLOW)"), "{line}");
+    }
+
+    #[test]
+    fn sky_rest_slow_even_paces_at_half_and_third_and_wakes_on_cut_and_way() {
+        let base = Way { back: [0.0, 1.0, 0.0], place: [0.0, 0.0, 2.0], fov: 60.0 };
+        let run = |dt_us: u64, mode: beats::SkySlow| {
+            let mut title = Title::at_work();
+            let mut now_us = title.frame * FRAME_US;
+            // Seed ran_way on a rays-on run frame.
+            now_us += dt_us;
+            title.sky.begins_in_with_slow(title.frame, now_us, Told { said_us: now_us, jumped_us: 0 }, false, MOST, true, Some(base), mode);
+            for program in &STEADY {
+                let _ = title.sky.leaves_out(*program, Some(SIZE));
+            }
+            title.frame += 1;
+            let (mut rested, mut due, mut streak, mut max_streak) = (0u32, 0u32, 0u32, 0u32);
+            for _ in 0..120 {
+                now_us += dt_us;
+                title.sky.begins_in_with_slow(title.frame, now_us, Told { said_us: now_us, jumped_us: 0 }, false, MOST, true, Some(base), mode);
+                for program in &STEADY {
+                    let _ = title.sky.leaves_out(*program, Some(SIZE));
+                }
+                match title.sky.why {
+                    Why::Rests => {
+                        rested += 1;
+                        streak += 1;
+                        max_streak = max_streak.max(streak);
+                    }
+                    Why::Due => {
+                        due += 1;
+                        streak = 0;
+                    }
+                    other => panic!("dt={dt_us}, mode={mode:?}: unexpected {other:?}"),
+                }
+                title.frame += 1;
+            }
+            (rested, due, max_streak)
+        };
+        // 27, 30, 33 ms with Half: exact 1-in-2 (60 rested, 60 due, max_streak 1 -> 15.2..18.5 Hz).
+        for dt_us in [27_000, 30_000, 33_000] {
+            assert_eq!(run(dt_us, beats::SkySlow::Half), (60, 60, 1), "{dt_us}");
+        }
+        // 41.6 ms (24 fps) with Third: exact 1-in-3 (40 rested, 80 due, max_streak 1 -> 16.0 Hz).
+        assert_eq!(run(41_600, beats::SkySlow::Third), (40, 80, 1));
+        // Waver around 25 ms (24 / 26 ms) never trips Why::Slow; hitch > EVEN_HITCH_US and cut wake at once.
+        let mut title = Title::at_work();
+        let mut now_us = title.frame * FRAME_US;
+        for i in 0..40u64 {
+            now_us += if i % 2 == 0 { 24_000 } else { 26_000 };
+            title.sky.begins_in_with_slow(title.frame, now_us, Told { said_us: now_us, jumped_us: 0 }, false, MOST, false, None, beats::SkySlow::Waver);
+            for program in &STEADY {
+                let _ = title.sky.leaves_out(*program, Some(SIZE));
+            }
+            assert_ne!(title.sky.why, Why::Slow, "waver frame {i}");
+            title.frame += 1;
+        }
+        // Cut wakes immediately into Why::Calm even under Half; camera turn wakes into Why::Moved; pause >= PAUSE_US into Why::Calm; hitch > 55 ms into Why::Slow.
+        now_us += 30_000;
+        title.sky.begins_in_with_slow(title.frame, now_us, Told { said_us: now_us, jumped_us: now_us }, false, MOST, false, None, beats::SkySlow::Half);
+        assert_eq!(title.sky.why, Why::Calm);
+        for program in &STEADY {
+            let _ = title.sky.leaves_out(*program, Some(SIZE));
+        }
+        title.frame += 1;
+        now_us += CALM_US + 30_000;
+        title.sky.begins_in_with_slow(title.frame, now_us, Told { said_us: now_us, jumped_us: 0 }, false, MOST, false, None, beats::SkySlow::Half);
+        assert_eq!(title.sky.why, Why::Calm, "pause gap >= PAUSE_US");
+        for program in &STEADY {
+            let _ = title.sky.leaves_out(*program, Some(SIZE));
+        }
+        let mut title2 = Title::at_work();
+        let now2 = title2.frame * FRAME_US + beats::EVEN_HITCH_US + 1;
+        title2.sky.begins_in_with_slow(title2.frame, now2, Told { said_us: now2, jumped_us: 0 }, false, MOST, false, None, beats::SkySlow::Half);
+        assert_eq!(title2.sky.why, Why::Slow);
+        // Quick camera turn (> WAY_TURN_COS) under Half wakes at once into Why::Moved instead of resting.
+        let mut title3 = Title::at_work();
+        let mut now3 = title3.frame * FRAME_US + 30_000;
+        title3.sky.begins_in_with_slow(title3.frame, now3, Told { said_us: now3, jumped_us: 0 }, false, MOST, true, Some(base), beats::SkySlow::Half);
+        for program in &STEADY {
+            let _ = title3.sky.leaves_out(*program, Some(SIZE));
+        }
+        title3.frame += 1;
+        now3 += 30_000;
+        let turned_way = Way { back: [1.0, 0.0, 0.0], ..base };
+        title3.sky.begins_in_with_slow(title3.frame, now3, Told { said_us: now3, jumped_us: 0 }, false, MOST, true, Some(turned_way), beats::SkySlow::Half);
+        assert_eq!(title3.sky.why, Why::Moved);
     }
 }

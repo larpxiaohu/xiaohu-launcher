@@ -169,6 +169,20 @@ fn clock() -> u64 {
 /// So many states stay at the most, but for those wanted lately. (In the game the driver has 0.3 MB for each. A long trip through all of the map's
 /// kinds of places draws with some 4,500, one place with 1,500.)
 pub(crate) const KEPT: usize = 4096;
+/// Live state cap under `pipelines_room` on PCs with `>= 20 GiB` RAM (`>= 10 GiB` free) where NVIDIA's default 512 MiB shader heap (`512..1024`)
+/// otherwise clamps residency to [`KEPT`] (`4,096`): `5,632` stays 513 below the 6,145 mark observed on 512 MiB while adding 1,536 live slots.
+pub(crate) const KEPT_ROOM: usize = KEPT + KEPT / 4 + KEPT / 8;
+/// Extra startup preloads over `KEPT - MIRROR_RESERVE` when `pipelines_room` raises a 512 MiB cap, keeping extra startup under ~1 s while leaving
+/// 1,024 free slots below [`KEPT_ROOM`] after mirrors load.
+pub(crate) const ROOM_START_EXTRA: usize = 512;
+/// Post-miss cooldown during play under `pipelines_room`: background `Ahead`/`Beside` workers pause for this long after any foreground `NOW` miss
+/// so clustered misses in a new street never collide with speculative `BESIDE` threads on Windows' `D3DSCache` lock.
+const ROOM_COOLDOWN: Duration = Duration::from_millis(1500);
+/// Whether `pipelines_room` (`XIAOHU_NATIVE_PC_PIPELINES_ROOM=1`, off by default) is active right now.
+#[inline]
+pub(super) fn pipelines_room() -> bool {
+    crate::engine::parts::PIPELINES_ROOM.on()
+}
 /// No state is taken away, however many there are ([`all_stay`]).
 static ALL_STAY: AtomicBool = AtomicBool::new(false);
 
@@ -200,6 +214,25 @@ pub(crate) fn kept_with(memory: u64, free: u64, room: Option<u32>) -> usize {
     }
 }
 
+/// As [`kept_with`], raising NVIDIA's 512 MiB default shader-heap cap from [`KEPT`] to [`KEPT_ROOM`] (`5,632`) when `extra_room` (`pipelines_room`)
+/// is on and the PC has `>= 20 GiB` RAM with `>= 10 GiB` free.
+pub(crate) fn kept_with_room(memory: u64, free: u64, room: Option<u32>, extra_room: bool) -> usize {
+    if extra_room && memory >> 30 >= 20 && free >> 30 >= 10 && room.is_some_and(|mib| (512..1024).contains(&mib)) {
+        return KEPT_ROOM;
+    }
+    kept_with(memory, free, room)
+}
+
+/// Remaining post-miss cooldown for background `Ahead`/`Beside` workers when `pipelines_room` is active in play.
+fn room_cooldown_left(last_stood_ms: u64, now_ms: u64, cooldown: Duration) -> Option<Duration> {
+    if last_stood_ms == 0 {
+        return None;
+    }
+    let elapsed = now_ms.saturating_sub(last_stood_ms);
+    let limit = cooldown.as_millis() as u64;
+    (elapsed < limit).then(|| Duration::from_millis(limit - elapsed))
+}
+
 /// As many as stay on this one.
 pub(crate) fn kept_here() -> usize {
     let nvidias = super::figures::card_ids().is_some_and(|(maker, ..)| maker == super::driver_profile::NVIDIA);
@@ -207,7 +240,7 @@ pub(crate) fn kept_here() -> usize {
     // (What Windows can still promise counts as well: a small page file makes less of what is free.)
     // (An NVIDIA driver that did not say what it has: then a PC with 16 GB keeps as few as before, whatever is free.)
     let counts = !nvidias || room.is_some();
-    crate::system::ram::now().map_or(KEPT, |ram| kept_with(ram.all, if counts { ram.free.min(ram.promise) } else { 0 }, room))
+    crate::system::ram::now().map_or(KEPT, |ram| kept_with_room(ram.all, if counts { ram.free.min(ram.promise) } else { 0 }, room, pipelines_room()))
 }
 
 /// Whether it has 32 GB or more, and 10 of them free now. (One with 16 GB may keep as many as that, but has not the room to make nearly all of them at once.)
@@ -377,21 +410,26 @@ fn can_take_ahead(defer_mode: bool, in_play: bool, at_now: usize, at_left_out: u
     at_ahead < cap
 }
 
-/// Raises worker thread `tid` to `THREAD_PRIORITY_NORMAL` so a foreground draw waiting on an in-flight `BELOW_NORMAL` background build does not suffer
-/// priority inversion. Returns whether Windows accepted the priority change.
+/// Raises worker thread `tid` to `THREAD_PRIORITY_NORMAL` (and clears any slow-core CPU-set wish under hybrid placement) so a foreground draw waiting on an in-flight
+/// `BELOW_NORMAL` background build does not suffer priority or speed inversion. Returns whether Windows accepted the priority change.
 fn boost_thread_priority(tid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenThread, SetThreadPriority as WinSetThreadPriority, THREAD_PRIORITY_NORMAL as WIN_NORMAL, THREAD_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, SetThreadPriority as WinSetThreadPriority, THREAD_PRIORITY_NORMAL as WIN_NORMAL, THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    };
     if tid == 0 {
         return false;
     }
-    // SAFETY: opens the worker thread solely to raise its priority, then closes the handle immediately.
+    // SAFETY: opens the worker thread solely to raise its priority (and clear its CPU-set wish), then closes the handle immediately.
     unsafe {
-        let handle = OpenThread(THREAD_SET_INFORMATION, 0, tid);
+        let handle = OpenThread(THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, tid);
         if handle.is_null() {
             return false;
         }
         let ok = WinSetThreadPriority(handle, WIN_NORMAL) != 0;
+        if crate::system::cores::hybrid_on() {
+            crate::system::cores::set_thread_preference(handle, &[]);
+        }
         CloseHandle(handle);
         ok
     }
@@ -444,6 +482,45 @@ fn too_many(count: usize, most: usize, few: bool) -> usize {
 }
 
 impl Made {
+    /// Pipeline description name (identifies RT formats, depth-stencil, blend, rasterizer, and program hashes).
+    pub(super) fn name(&self) -> Name {
+        self.name
+    }
+
+    /// Snapshots this graphics pipeline's recipe so a background thread can build a pixel-shader stand-in with identical
+    /// root signature, first stage, rectangles geometry stage, render targets, and fixed state.
+    pub(super) fn pixel_stand_in_order(&self, pixel: &'static [u8], static_samplers: usize) -> Result<PixelStandInOrder, String> {
+        let recipe = self.recipe.as_ref().ok_or_else(|| "it has no recipe".to_owned())?;
+        let graphics = recipe.graphics.as_ref().ok_or_else(|| "it is not a graphics pipeline".to_owned())?;
+        if !matches!(recipe.programs.first.stage, Stage::Vertex | Stage::Mesh) {
+            return Err("its first stage is not vertex or mesh".to_owned());
+        }
+        let Pixel::Of(p) = &recipe.programs.pixel else {
+            return Err("it has no pixel program".to_owned());
+        };
+        if p.stage != Stage::Pixel {
+            return Err("its pixel program is a quad form".to_owned());
+        }
+        if p.bindings.static_samplers.len() != static_samplers {
+            return Err(format!("it has {} static samplers, not {static_samplers}", p.bindings.static_samplers.len()));
+        }
+        if recipe.programs.pair.is_some() {
+            return Err("it uses a packed mesh/pixel pair".to_owned());
+        }
+        let first_code = recipe.programs.first.code.clone();
+        let mesh = recipe.programs.first.stage == Stage::Mesh;
+        if let Some(why) = values::misfit(&values::handed_on(&first_code)?, &values::taken(pixel)?, mesh) {
+            return Err(format!("its vertex/pixel signature does not match: {why}"));
+        }
+        Ok(PixelStandInOrder {
+            signature: recipe.signature.clone(),
+            first_stage: recipe.programs.first.stage,
+            first_code,
+            rectangles: recipe.rectangles,
+            graphics: graphics.clone(),
+            pixel,
+        })
+    }
     /// The pipeline state, once it is made. It stays for [`STAYS`] turns after a draw wanted it ([`Pipelines::want`]).
     pub fn state(&self) -> Option<&ID3D12PipelineState> {
         Some(&self.there()?.state)
@@ -680,6 +757,8 @@ struct Shared {
     /// When `Shared` was created, and the last time (ms + 1 since `began`, 0 = never) a draw asked for a `NOW` pipeline that was not ready.
     began: Instant,
     last_stood_ms: AtomicU64,
+    /// Background `Ahead`/`Beside` dispatches paused by `pipelines_room`'s post-miss cooldown in play.
+    room_pauses: AtomicU64,
     formats: Formats,
     /// By [`key`].
     all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
@@ -897,6 +976,7 @@ impl Pipelines {
             yields: OnceLock::new(),
             began: Instant::now(),
             last_stood_ms: AtomicU64::new(0),
+            room_pauses: AtomicU64::new(0),
             formats: Formats::of(device),
             all: Mutex::default(),
             signatures: Mutex::default(),
@@ -921,6 +1001,15 @@ impl Pipelines {
             std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
         };
         let threads = (0..threads).map(start).collect::<Result<_, _>>()?;
+        if super::sun_chequered::wants_warm() {
+            for hash in [super::sun_chequered::PLAIN, super::sun_chequered::TINTED] {
+                let of = Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None };
+                let name = compiled::name(NAMELESS, &key(&of, false));
+                if let Ok(made) = shared.describe(&of, false, name) {
+                    super::sun_chequered::warm(device, hash, &made);
+                }
+            }
+        }
         Ok(Self { shared, threads, most: AtomicUsize::new(KEPT), room: Mutex::new(StatesByRoom::new(KEPT)) })
     }
 
@@ -1078,6 +1167,11 @@ impl Pipelines {
         }
         let now = self.shared.began.elapsed().as_millis() as u64 + 1;
         now.saturating_sub(last) < within.as_millis() as u64
+    }
+
+    /// How many background `Ahead`/`Beside` dispatches paused for `pipelines_room`'s post-miss cooldown in play.
+    pub(super) fn room_pauses(&self) -> u64 {
+        self.shared.room_pauses.load(Ordering::Relaxed)
     }
 
     /// How many background workers take ahead/beside pipelines during play right now.
@@ -1377,7 +1471,7 @@ impl Shared {
             let _whole = lock(&made.done);
             made.asked.fetch_max(urgency, Ordering::AcqRel)
         };
-        if beside_first() && urgency == NOW && made.failed().is_none() && (before < BEGUN || made.state.load(Ordering::Acquire).is_null()) {
+        if (beside_first() || pipelines_room()) && urgency == NOW && made.failed().is_none() && (before < BEGUN || made.state.load(Ordering::Acquire).is_null()) {
             self.last_stood_ms.store(self.began.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
         }
         if before == BEGUN && urgency == NOW && self.yields() {
@@ -1540,8 +1634,9 @@ impl Shared {
 
     /// A thread's work, until it is over.
     fn make_all(&self) {
-        crate::system::cores::anywhere();
+        crate::system::cores::background();
         let mut behind = false;
+        let mut on_slow = crate::system::cores::hybrid_on();
         while let Some((made, turn)) = self.next() {
             let ahead = turn == Turn::Ahead;
             if behind != ahead {
@@ -1550,11 +1645,21 @@ impl Shared {
                 // SAFETY: this thread's own priority.
                 let _ = unsafe { SetThreadPriority(GetCurrentThread(), if behind { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
             }
+            if crate::system::cores::hybrid_on() && on_slow != ahead {
+                on_slow = ahead;
+                if ahead {
+                    crate::system::cores::background();
+                } else {
+                    // Both `Turn::Now` (stalled draw) and `Turn::LeftOut` (deferred visible draw) may run on any core.
+                    crate::system::cores::clear_preference();
+                }
+            }
             let at_it = parked::AtIt::with(&made, turn);
             self.make_one(&made);
             drop(at_it);
             if made.boosted.swap(false, Ordering::AcqRel) {
                 behind = false;
+                on_slow = false;
             }
             self.is_through(turn);
             // (Whoever left the next one to others because too many were at it, or paused Ahead for foreground work.)
@@ -1598,8 +1703,17 @@ impl Shared {
                 return Some((made, Turn::LeftOut));
             }
             let defer_mode = self.yields();
-            let in_play = defer_mode && self.in_play.get().is_some_and(|f| f());
+            let room_on = pipelines_room();
+            let in_play = self.in_play.get().map_or_else(|| room_on && super::frames::world_drawn(), |f| (defer_mode || room_on) && f());
             if !q.ahead.is_empty() && can_take_ahead(defer_mode, in_play, q.at_now, q.at_left_out, q.at_ahead, self.most_ahead, !q.left_out.is_empty()) {
+                if in_play && room_on {
+                    let now_ms = self.began.elapsed().as_millis() as u64 + 1;
+                    if let Some(left) = room_cooldown_left(self.last_stood_ms.load(Ordering::Relaxed), now_ms, ROOM_COOLDOWN) {
+                        self.room_pauses.fetch_add(1, Ordering::Relaxed);
+                        q = self.work.wait_timeout(q, left).unwrap_or_else(PoisonError::into_inner).0;
+                        continue;
+                    }
+                }
                 if !self.rests(&mut q) {
                     q.at_ahead += 1;
                     return q.ahead.pop().map(|made| (made, Turn::Ahead));
@@ -1692,6 +1806,9 @@ impl Shared {
         made.finish_as(result, was == AHEAD, was == BESIDE);
         if there {
             lock(&self.there).push(made.clone());
+            if was == AHEAD && recipe.programs.first.stage == Stage::Compute {
+                super::shader_bins::prewarm(&self.device, recipe.programs.first.hash, made);
+            }
         }
         if let Some(work) = work {
             super::finished::loaded(work);
@@ -2048,6 +2165,53 @@ impl std::ops::Deref for Taken {
     }
 }
 
+/// Snapshot of a graphics pipeline's fixed state and first-stage bytecode for building a pixel-shader stand-in on a background thread.
+pub(super) struct PixelStandInOrder {
+    signature: ID3D12RootSignature,
+    first_stage: Stage,
+    first_code: Code,
+    rectangles: Rectangles,
+    graphics: Graphics,
+    pixel: &'static [u8],
+}
+
+impl PixelStandInOrder {
+    /// Builds the D3D12 graphics pipeline state matching the stock pipeline's root signature, first stage, geometry stage, and fixed state.
+    pub(super) fn make(&self, device: &ID3D12Device) -> Result<ID3D12PipelineState, String> {
+        let device: ID3D12Device2 = device.cast().map_err(|e| format!("the device is no ID3D12Device2: {e}"))?;
+        let mut stream = Stream::default();
+        stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, self.signature.as_raw());
+        let first_is = match self.first_stage {
+            Stage::Mesh => D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+            _ => D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+        };
+        stream.add(first_is, bytecode(&self.first_code));
+        stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, bytecode(self.pixel));
+        if self.rectangles == Rectangles::GeometryStage {
+            stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, bytecode(rectangles::stage(&self.first_code)?));
+        }
+        let g = &self.graphics;
+        let mut inputs = Vec::new();
+        if self.first_stage == Stage::Vertex {
+            inputs = g.inputs.iter().map(element).collect();
+            stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: inputs.as_ptr(), NumElements: inputs.len() as u32 });
+            stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, g.strip_cut);
+        }
+        stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend);
+        stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask);
+        stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer);
+        stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth);
+        stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE(g.topology));
+        stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets);
+        stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format);
+        stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples);
+        let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: size_of_val(&stream.0[..]), pPipelineStateSubobjectStream: stream.0.as_mut_ptr().cast() };
+        // SAFETY: all subobjects and bytecode/input descriptors remain live until `CreatePipelineState` returns.
+        let made = unsafe { device.CreatePipelineState(&desc) };
+        drop(inputs);
+        made.map_err(|e| format!("the card refuses it: {e}"))
+    }
+}
 /// What a pipeline state is made of.
 struct Recipe {
     signature: ID3D12RootSignature,
@@ -4660,5 +4824,26 @@ pub(crate) mod tests {
         assert!(goes_calm(true, true, false, 120, false, 10) < goes_calm(true, true, true, 0, false, 5));
         // With calm off and defer_mode off, must_stand has no effect (matching stock).
         assert_eq!(goes_calm(false, false, true, 120, false, 10), goes_calm(false, false, false, 120, false, 10));
+    }
+
+    #[test]
+    fn pipelines_room_raises_512mib_cap_on_large_ram_and_cools_down_after_miss() {
+        // OFF matches stock 4,096 even on 32 GiB RAM with 512 MiB NVIDIA shader heap.
+        assert_eq!(kept_with_room(32 << 30, 14 << 30, Some(512), false), KEPT);
+        // ON raises 512 MiB cap on >=20 GiB RAM with >=10 GiB free to KEPT_ROOM (5,632), staying safely below 6,145.
+        assert_eq!(kept_with_room(32 << 30, 14 << 30, Some(512), true), KEPT_ROOM);
+        assert_eq!(KEPT_ROOM, 5_632);
+        // Leaves 16 GiB PCs, tight free RAM (<10 GiB), tiny heaps (<512 MiB), and >=1024 MiB heaps untouched.
+        assert_eq!(kept_with_room(16 << 30, 12 << 30, Some(512), true), KEPT);
+        assert_eq!(kept_with_room(32 << 30, 8 << 30, Some(512), true), KEPT);
+        assert_eq!(kept_with_room(32 << 30, 14 << 30, Some(256), true), KEPT);
+        assert_eq!(kept_with_room(32 << 30, 14 << 30, Some(2048), true), 2 * KEPT);
+        assert_eq!(kept_with_room(64 << 30, 32 << 30, None, true), 4 * KEPT);
+
+        // Post-miss cooldown pauses background workers for ROOM_COOLDOWN (1,500 ms) and clears cleanly once expired.
+        assert_eq!(room_cooldown_left(0, 5_000, ROOM_COOLDOWN), None);
+        assert_eq!(room_cooldown_left(1_000, 1_000, ROOM_COOLDOWN), Some(Duration::from_millis(1500)));
+        assert_eq!(room_cooldown_left(1_000, 2_200, ROOM_COOLDOWN), Some(Duration::from_millis(300)));
+        assert_eq!(room_cooldown_left(1_000, 2_500, ROOM_COOLDOWN), None);
     }
 }

@@ -251,7 +251,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["resolution", "*console", "+aspect_ratio", "+ultrawide", "+ultrawide_scale", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "+reflex_own_lead", "+second_queue", "+shorter_waits", "frame_warp", "frame_warp_reach", "+adapter"],
             ),
             ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
-            ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance", "car_detail_distance", "+far_detail", "+leaner_objects"]),
+            ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance", "car_detail_distance", "+far_detail", "+leaner_objects", "+fine_hair"]),
             ("look.section.world", &["crowd_density", "traffic_density"]),
             ("look.section.ray_tracing", &["+ray_tracing", "+rayless_light", "+rt_faster", "+faster_rays", "+ray_reconstruction", "+rr_preset", "+rr_raw", "+water_filter", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
         ],
@@ -296,7 +296,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.shadows",
         &[
-            ("look.section.sun_shadows", &["+crisp_shadows"]),
+            ("look.section.sun_shadows", &["+crisp_shadows", "+far_car_shadows"]),
             ("look.section.rt_shadows", &["+distant_rt_shadows"]),
         ],
     ),
@@ -307,7 +307,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             // Xiaohu Native's Memory rows: its texture quality is the base's texture
             // detail (one row); the rest from `extra::STARTS`.
             ("look.section.copies", &["+wc_no_back", "+inplace_view", "+soft_views", "+texture_no_wait"]),
-            ("look.section.texture_memory", &["texture_detail", "sharper_textures", "+sharp_at_speed", "+texture_pass_budget"]),
+            ("look.section.texture_memory", &["texture_detail", "+texture_nearest", "+texture_near", "sharper_textures", "+sharp_at_speed", "+texture_pass_budget"]),
             ("look.section.ram", &["+host_cache", "+ram_trim", "+pipeline_release", "+audio_heap_lock"]),
         ],
     ),
@@ -386,7 +386,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+vehicle_auto_center",
                 ],
             ),
-            ("look.section.vehicle", &["*keyboard_driving", "+gas_rise", "+wheel_hold"]),
+            ("look.section.vehicle", &["*keyboard_driving", "+gas_rise", "+fly_keys", "+wheel_hold"]),
             ("look.section.binding_options", &["+bindings_only"]),
             (
                 "look.section.pad",
@@ -977,7 +977,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
                         "picture_preset"|"fps60"|"extra_fps"|"optimised"|"reflex_own_lead"|"second_queue"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"rayless_light"|"rt_faster"|"ray_reconstruction"|"sharpener"|"shadow_lift"
                         |"shorter_waits"
-                        |"fg_keep_full"|"fg_room"|"eight_gb"|"sharp_at_speed"|"far_detail"|"crisp_shadows"
+                        |"fg_keep_full"|"fg_room"|"eight_gb"|"texture_nearest"|"texture_near"|"sharp_at_speed"|"far_detail"|"crisp_shadows"|"far_car_shadows"|"fine_hair"
                         // The menu's own layout: never only in Expert, or a column with its
                         // switch out of reach leaves no way back (anth_iv, 12-17).
                         |"menu_key"|"menu_opens"|"menu_layout"|"menu_graphs"

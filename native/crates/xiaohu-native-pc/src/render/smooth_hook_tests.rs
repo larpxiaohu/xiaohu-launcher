@@ -146,13 +146,13 @@ fn water_is_gathered_behind_the_step_that_resolves_it() {
     step.d.write(HIGH + 0x1000, &camera.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>());
     step.d.write(HIGH + 0x2000, &[0; 120]);
     step.d.write(HIGH + 0x3000, &[2f32, 1.0].map(f32::to_bits));
-    assert!(step.row(7, 3).iter().all(|w| w.0 == 7));
-    ask_water(true);
+    // On by default: gathers the half-grid water rays behind CS_TemporalResolve2_Water.
     let rows = [step.row(7, 3), step.row(7, 3)];
-    ask_water(false);
     for row in rows {
         assert!(row.iter().all(|w| (red(w.0) - 4.0).abs() < 0.03), "{row:x?}");
     }
+    // Opt-out (`XIAOHU_NATIVE_WATER_FILTER=0`) leaves the engine's own output untouched.
+    ask_water(false);
     assert!(step.row(7, 3).iter().all(|w| w.0 == 7));
     // Ray Reconstruction does it itself, but only where DLSS makes the pictures: chosen with another upscaler it leaves this one its work.
     let _rays = rr::MEASURES.lock().unwrap_or_else(|e| e.into_inner());
@@ -164,7 +164,6 @@ fn water_is_gathered_behind_the_step_that_resolves_it() {
     rr::made_by(false);
     let others = step.row(7, 3);
     rr::made_by(true);
-    ask_water(false);
     rr::ask(false);
     rr::offered(there);
     assert!(own.iter().all(|w| w.0 == 7), "{own:x?}");

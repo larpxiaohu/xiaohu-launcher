@@ -1,17 +1,87 @@
 //! The small changes: one function, one jump, one number each.
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
 use xiaohu_native_game::hooks::{Function, Hooks, Load};
 use xiaohu_native_game::settings::ScreenEffect;
 
+/// Environment switches for keeping the nearest (`band 3`) and near (`band 2`) streamed textures sharper than `texture_detail`.
+pub(crate) const TEXTURE_NEAREST_SWITCH: &str = "XIAOHU_NATIVE_TEXTURE_NEAREST";
+pub(crate) const TEXTURE_NEAR_SWITCH: &str = "XIAOHU_NATIVE_TEXTURE_NEAR";
+
+/// Live per-zone override encoding: 0 = follow environment, 1 = As Texture quality, 2 = Full (0 down), 3 = 1 level down, 4 = 2 levels down.
+const ZONE_FOLLOW_ENV: u32 = 0;
+const ZONE_AS_BASE: u32 = 1;
+const ZONE_FULL: u32 = 2;
+
 /// So many levels coarser than the engine asks for are the textures of the files.
 static COARSER: AtomicU32 = AtomicU32::new(0);
+/// Live override for the nearest band (`band == 3`: ground under foot, people, player vehicle).
+static NEAREST_COARSER: AtomicU32 = AtomicU32::new(ZONE_FOLLOW_ENV);
+/// Live override for the near band (`band == 2`: signs, walls, nearby vehicles).
+static NEAR_COARSER: AtomicU32 = AtomicU32::new(ZONE_FOLLOW_ENV);
 /// Additional automatic mip step-down while VRAM stays over budget (`render::limit`).
 static AUTO_COARSER: AtomicU32 = AtomicU32::new(0);
 
 /// The finest `levels` levels of every texture stay in the files, near and far.
 pub fn leave_out_levels(levels: u32) {
     COARSER.store(levels.min(3), Relaxed);
+}
+
+/// Parses a per-zone texture override (`"0"` / `"full"`, `"1"` / `"1 level down"`, `"2"` / `"2 levels down"`).
+/// Empty or `"as"` / `"same"` / `"default"` / `"as texture quality"` returns `None` (follow Texture quality).
+pub(crate) fn parse_texture_zone(value: &str) -> Option<u32> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "0" | "full" => Some(0),
+        "1" | "1 level down" => Some(1),
+        "2" | "2 levels down" => Some(2),
+        _ => None,
+    }
+}
+
+fn encode_zone(levels: Option<u32>) -> u32 {
+    match levels {
+        None => ZONE_AS_BASE,
+        Some(n) => ZONE_FULL + n.min(2),
+    }
+}
+
+fn load_zone(live: &AtomicU32, var: &str, env_cache: &OnceLock<Option<u32>>) -> Option<u32> {
+    match live.load(Relaxed) {
+        ZONE_FOLLOW_ENV => *env_cache.get_or_init(|| std::env::var(var).ok().and_then(|v| parse_texture_zone(&v))),
+        ZONE_AS_BASE => None,
+        code => Some(code.saturating_sub(ZONE_FULL).min(2)),
+    }
+}
+
+fn nearest_override() -> Option<u32> {
+    static ENV: OnceLock<Option<u32>> = OnceLock::new();
+    load_zone(&NEAREST_COARSER, TEXTURE_NEAREST_SWITCH, &ENV)
+}
+
+fn near_override() -> Option<u32> {
+    static ENV: OnceLock<Option<u32>> = OnceLock::new();
+    load_zone(&NEAR_COARSER, TEXTURE_NEAR_SWITCH, &ENV)
+}
+
+/// Sets the live Nearest-textures override (`None`: follow `Texture quality`, `Some(0..=2)`: Full / 1 / 2 levels down).
+pub(crate) fn set_nearest_levels(levels: Option<u32>) {
+    NEAREST_COARSER.store(encode_zone(levels), Relaxed);
+}
+
+/// Sets the live Near-textures override (`None`: follow `Texture quality`, `Some(0..=2)`: Full / 1 / 2 levels down).
+pub(crate) fn set_near_levels(levels: Option<u32>) {
+    NEAR_COARSER.store(encode_zone(levels), Relaxed);
+}
+
+/// Applies an F1 choice string for `texture_nearest` live without a restart.
+pub(crate) fn set_nearest_choice(value: &str) {
+    set_nearest_levels(parse_texture_zone(value));
+}
+
+/// Applies an F1 choice string for `texture_near` live without a restart.
+pub(crate) fn set_near_choice(value: &str) {
+    set_near_levels(parse_texture_zone(value));
 }
 
 /// Sets the automatic VRAM-pressure mip step-down without overwriting the player's setting.
@@ -23,12 +93,92 @@ fn effective_coarser(manual: u32, auto: u32) -> u32 {
     manual.saturating_add(auto).min(3)
 }
 
+/// Effective manual mip drops `(nearest, near, base)`: never coarser than `Texture quality` (`base`),
+/// and `nearest` is never coarser than `near`.
+fn effective_zone_drops(manual: u32, nearest: Option<u32>, near: Option<u32>) -> (u32, u32, u32) {
+    let base = manual.min(3);
+    let near_drop = near.unwrap_or(base).min(base);
+    let nearest_drop = nearest.unwrap_or(near_drop).min(near_drop);
+    (nearest_drop, near_drop, base)
+}
+
+/// Splits a multi-level drop (`prev - cur > 1`) across `[lo, hi]` into geometric sub-bands in squared distance,
+/// so walking forward or backward steps by at most one mip level per threshold crossing.
+fn soft_step(prev: u32, cur: u32, distance: f32, lo: f32, hi: f32) -> u32 {
+    let gap = prev.saturating_sub(cur);
+    if gap <= 1 || !distance.is_finite() || !lo.is_finite() || !hi.is_finite() || lo <= 0.0 || hi <= lo {
+        return cur;
+    }
+    let ratio = f64::from(hi) / f64::from(lo);
+    let d = f64::from(distance);
+    match gap {
+        2 => {
+            if d < f64::from(lo) * ratio.sqrt() {
+                prev - 1
+            } else {
+                cur
+            }
+        }
+        3 => {
+            let step = ratio.cbrt();
+            let edge1 = f64::from(lo) * step;
+            if d < edge1 {
+                prev - 1
+            } else if d < edge1 * step {
+                prev - 2
+            } else {
+                cur
+            }
+        }
+        _ => cur,
+    }
+}
+
 /// So many levels coarser a texture is that the engine wants as fine as `band` (3: the nearest). With `XIAOHU_NATIVE_ROAD_SHARP_TIGHT=1` what is far is one level
 /// coarser on a full card (`thins`, [`super::at_speed::thins_far`]), and the nearest is left out of the automatic step (`keeps`,
 /// [`super::at_speed::keeps_road`]), but only as long as nothing in use lies outside the card: where everything is near nothing else could give room.
 fn band_drop(band: u32, manual: u32, auto: u32, thins: bool, keeps: bool) -> u32 {
     let auto = if band >= 3 && keeps { 0 } else { auto.max(u32::from(thins && band <= 1)) };
     effective_coarser(manual, auto)
+}
+
+fn level_for(
+    distance: f32,
+    thresholds: &[f32],
+    manual: u32,
+    nearest: Option<u32>,
+    near: Option<u32>,
+    auto: u32,
+    thins: bool,
+    keeps: bool,
+    pressure_drop: impl FnOnce(u32) -> u32,
+) -> u32 {
+    // (What cannot be compared counts as reached, as in the engine's.)
+    let passed = thresholds.iter().position(|&t| t > distance).unwrap_or(thresholds.len());
+    let band = 3u32.saturating_sub(passed as u32);
+    let manual_drop = if nearest.is_none() && near.is_none() {
+        manual
+    } else {
+        let (nearest_drop, near_drop, base) = effective_zone_drops(manual, nearest, near);
+        let l3 = 3u32.saturating_sub(nearest_drop);
+        let l2 = 2u32.saturating_sub(near_drop);
+        let l1 = 1u32.saturating_sub(base);
+        let player_level = match band {
+            3 => l3,
+            2 => match (thresholds.first(), thresholds.get(1)) {
+                (Some(&lo), Some(&hi)) => soft_step(l3, l2, distance, lo, hi),
+                _ => l2,
+            },
+            1 => match (thresholds.get(1), thresholds.get(2)) {
+                (Some(&lo), Some(&hi)) => soft_step(l2, l1, distance, lo, hi),
+                _ => l1,
+            },
+            _ => 0,
+        };
+        band.saturating_sub(player_level)
+    };
+    let drop = band_drop(band, manual_drop, auto, thins, keeps).max(pressure_drop(band));
+    band.saturating_sub(drop)
 }
 
 /// In place of the engine's choice of how fine a texture is wanted: 3 (the finest) to 0, one less with every threshold that its distance (squared)
@@ -41,12 +191,17 @@ extern "system" fn level(distance: f32, thresholds: *const f32, count: u32, scal
         // SAFETY: the engine's own `count` numbers.
         unsafe { std::slice::from_raw_parts(thresholds, count as usize) }
     };
-    // (What cannot be compared counts as reached, as in the engine's.)
-    let passed = thresholds.iter().position(|&t| t > distance).unwrap_or(thresholds.len());
-    let band = 3u32.saturating_sub(passed as u32);
-    let drop = band_drop(band, COARSER.load(Relaxed), AUTO_COARSER.load(Relaxed), super::at_speed::thins_far(), super::at_speed::keeps_road())
-        .max(crate::render::pressure::band_drop(band));
-    band.saturating_sub(drop)
+    level_for(
+        distance,
+        thresholds,
+        COARSER.load(Relaxed),
+        nearest_override(),
+        near_override(),
+        AUTO_COARSER.load(Relaxed),
+        super::at_speed::thins_far(),
+        super::at_speed::keeps_road(),
+        crate::render::pressure::band_drop,
+    )
 }
 
 /// How far each of three kinds of reflected light reaches, for each quality of it: four numbers a kind, of which the engine divides by the difference
@@ -127,6 +282,13 @@ unsafe fn cells(base: usize) -> Result<(), String> {
 /// the very same ones as medium and differs in reflections alone. But the finest has four times the places medium has. So here medium and high have them 16
 /// pixels apart, one at a place and not up to four behind one another: as many places as before, four times as close. More rays go out, for more of the places
 /// are in use. It counts from the next time the engine lays its buffers out (a start, another size of the picture, another quality).
+///
+/// **Two-layer probes from 2048 drawn pixels wide on** (`XIAOHU_NATIVE_GI_PROBES_2_LAYERS=1`; start-time switch, off by itself).
+/// At native 2560x1440, stock `[32, 4]` lays 14,400 probes (2.22x Series X's 6,480 at 1704x960) while each 32x32 tile covers only 45% of its Series X
+/// screen area. Setting `[32, 2]` from 2048 drawn pixels wide on gives 7,200 probes (still 11% more than Series X, at 1.5x finer pitch), halving the
+/// fixed-grid probe passes and probe buffers. Below 2048 wide, stock `[32, 4]` stays; if `PROBES_16` is active and fits, it takes precedence.
+/// Where fewer layers could be seen: thin things before something far inside one 32x32 cell (railings, leaves, wires, a person's outline in front of a
+/// street; light leaking round edges).
 mod probes {
     use super::*;
     use crate::engine::parts::PROBES_16;
@@ -144,26 +306,63 @@ mod probes {
     /// The finest quality's own numbers: how many pixels apart the probes are, and how many lie at one place, one behind the other.
     pub(super) const HOW_FAR: usize = reflections::FINEST;
     pub(super) const OWN: [u32; 2] = [8, 1];
-    /// The same of medium and of high, as the engine has them and with [`PROBES_16`].
+    /// The same of medium and of high, as the engine has them, with [`PROBES_16`], and with [`TWO_LAYERS_SWITCH`].
     pub(super) const MIDDLES: [usize; 2] = [reflections::MIDDLE, reflections::MIDDLE + reflections::QUALITY];
     pub(super) const THEIRS: [u32; 2] = [32, 4];
     pub(super) const CLOSER: [u32; 2] = [16, 1];
+    pub(super) const TWO_LAYERS: [u32; 2] = [32, 2];
+    pub(super) const TWO_LAYERS_FROM_WIDTH: u32 = 2048;
+    pub(super) const TWO_LAYERS_SWITCH: &str = "XIAOHU_NATIVE_GI_PROBES_2_LAYERS";
     /// So many can be told apart.
     const MOST: u64 = 1 << 16;
 
     pub(super) static ENGINES: AtomicUsize = AtomicUsize::new(0);
     static BASE: AtomicUsize = AtomicUsize::new(0);
+    static TWO_LAYERS_ON: AtomicBool = AtomicBool::new(false);
+
+    /// Total probe slots for `[spacing, layers]` in a picture with these drawn `sides`.
+    pub(super) fn places([by, deep]: [u32; 2], sides: [u32; 2]) -> u64 {
+        sides.iter().map(|side| u64::from(side.div_ceil(by))).product::<u64>() * u64::from(deep)
+    }
 
     /// How far apart they are in a picture with these sides: what the quality asks for, or the next of the engine's distances with which a ray can
     /// name every one.
     pub(super) fn apart([own, deep]: [u32; 2], sides: [u32; 2]) -> u32 {
-        let all = |by: u32| sides.iter().map(|side| u64::from(side.div_ceil(by))).product::<u64>() * u64::from(deep);
-        [own, 16, 32].into_iter().find(|&by| by >= own && all(by) <= MOST).unwrap_or(32)
+        [own, 16, 32].into_iter().find(|&by| by >= own && places([by, deep], sides) <= MOST).unwrap_or(32)
+    }
+
+    /// What medium and high get for a picture with these drawn sides. `closer` (`PROBES_16`) takes precedence where a ray can name all of them;
+    /// otherwise `two_layers` (`XIAOHU_NATIVE_GI_PROBES_2_LAYERS=1`) uses `[32, 2]` from [`TWO_LAYERS_FROM_WIDTH`] wide on.
+    pub(super) fn middle_for(closer: bool, two_layers: bool, sides: [u32; 2]) -> [u32; 2] {
+        if closer && apart(CLOSER, sides) == CLOSER[0] {
+            CLOSER
+        } else if two_layers && sides[0] >= TWO_LAYERS_FROM_WIDTH {
+            TWO_LAYERS
+        } else {
+            THEIRS
+        }
     }
 
     /// What medium and high get for a picture with these sides. (Where a ray could not name all of the closer ones they stay as they are.)
+    #[cfg(test)]
     pub(super) fn middle(closer: bool, sides: [u32; 2]) -> [u32; 2] {
-        if closer && apart(CLOSER, sides) == CLOSER[0] { CLOSER } else { THEIRS }
+        middle_for(closer, false, sides)
+    }
+
+    pub(super) fn format_middle_line(now: [u32; 2], sides: [u32; 2]) -> String {
+        let count = places(now, sides);
+        let stock = places(THEIRS, sides);
+        if count != stock {
+            format!(
+                "the engine: at medium and high the light's probes are {} pixels apart, {} at a place ({count} probes, stock {stock}), for a picture of {} by {}",
+                now[0], now[1], sides[0], sides[1]
+            )
+        } else {
+            format!(
+                "the engine: at medium and high the light's probes are {} pixels apart, {} at a place ({count} probes), for a picture of {} by {}",
+                now[0], now[1], sides[0], sides[1]
+            )
+        }
     }
 
     extern "system" fn made(reset: usize) {
@@ -178,15 +377,17 @@ mod probes {
         if far.swap(by, Relaxed) != by {
             tracing::info!("the engine: at the finest quality the light's probes are {by} pixels apart now, for a picture of {} by {}", sides[0], sides[1]);
         }
-        if PROBES_16.is_in_place() {
-            let now = middle(PROBES_16.works(), sides);
+        let closer_in = PROBES_16.is_in_place();
+        let two_in = TWO_LAYERS_ON.load(Acquire);
+        if closer_in || two_in {
+            let now = middle_for(closer_in && PROBES_16.works(), two_in, sides);
             for row in MIDDLES {
                 for (n, value) in now.into_iter().enumerate() {
                     // SAFETY: as above; `install` has found the engine's own numbers there.
                     unsafe { &*((base + row + n * 4) as *const AtomicU32) }.store(value, Relaxed);
                 }
             }
-            tracing::info!("the engine: at medium and high the light's probes are {} pixels apart, {} at a place, for a picture of {} by {}", now[0], now[1], sides[0], sides[1]);
+            tracing::info!("{}", format_middle_line(now, sides));
         }
         // SAFETY: the function whose place this took, with its own argument.
         unsafe { std::mem::transmute::<usize, extern "system" fn(usize)>(ENGINES.load(Acquire))(reset) }
@@ -205,13 +406,26 @@ mod probes {
             }
             BASE.store(base, Release);
             super::super::before(base, &SETUP, made as *const () as usize, &ENGINES, WHAT)?;
+            let middles_ok = MIDDLES.iter().all(|&row| ((base + row) as *const [u32; 2]).read_unaligned() == THEIRS);
             if PROBES_16.wanted() {
                 if !crate::render::finds_with_rays() {
                     PROBES_16.is_not("ray tracing is off, and there our own estimate writes over this light");
-                } else if MIDDLES.iter().any(|&row| ((base + row) as *const [u32; 2]).read_unaligned() != THEIRS) {
+                } else if !middles_ok {
                     PROBES_16.is_not("the engine's own numbers for medium and high are others");
                 } else {
                     PROBES_16.is_there("at medium and high the light's probes are 16 pixels apart, one at a place");
+                }
+            }
+            if xiaohu_native_core::switch::on(TWO_LAYERS_SWITCH) {
+                if !crate::render::finds_with_rays() {
+                    tracing::info!("the engine: two-layer probes left out: ray tracing is off, and there our own estimate writes over this light ({TWO_LAYERS_SWITCH}=1)");
+                } else if !middles_ok {
+                    tracing::warn!("the engine: two-layer probes left out: the engine's own numbers for medium and high are others ({TWO_LAYERS_SWITCH}=1)");
+                } else {
+                    TWO_LAYERS_ON.store(true, Release);
+                    tracing::info!(
+                        "the engine: at medium and high from {TWO_LAYERS_FROM_WIDTH} drawn pixels wide on, the light's probes are 32 pixels apart, 2 at a place ({TWO_LAYERS_SWITCH}=0: not)"
+                    );
                 }
             }
             Ok(())
@@ -387,8 +601,11 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
 mod tests {
     use super::*;
 
+    static LEVEL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn textures_are_as_fine_as_the_engine_asks_less_what_the_player_leaves_out() {
+        let _guard = LEVEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let t = [100.0, 400.0, 1600.0];
         let levels = |scale| [0.0, 99.0, 100.0, 400.0, 1e9, f32::NAN].map(|d| level(d, t.as_ptr(), 3, scale));
         assert_eq!(levels(1.0), [3, 3, 2, 1, 0, 0]);
@@ -471,7 +688,6 @@ mod tests {
     #[test]
     fn closer_probes_need_no_more_places_than_the_engine_has() {
         use probes::*;
-        let places = |[by, deep]: [u32; 2], sides: [u32; 2]| sides.iter().map(|side| side.div_ceil(by)).product::<u32>() * deep;
         for sides in [[1112, 624], [1280, 720], [1488, 832], [1704, 960], [2560, 1440], [3840, 2160]] {
             assert_eq!((middle(true, sides), middle(false, sides)), (CLOSER, THEIRS), "{sides:?}");
             assert!(places(CLOSER, sides) <= places(THEIRS, sides), "{sides:?}");
@@ -481,6 +697,45 @@ mod tests {
         // The rows of the two in the middle: between the coarsest and the finest.
         assert_eq!(MIDDLES, [reflections::TABLE + 0x100, reflections::TABLE + 0x200]);
         assert_eq!(HOW_FAR, reflections::TABLE + 0x300);
+    }
+
+    #[test]
+    fn two_layer_probes_engage_from_2048_wide_and_report_probe_counts() {
+        use probes::*;
+        if std::env::var_os(TWO_LAYERS_SWITCH).is_none() {
+            assert!(!xiaohu_native_core::switch::on(TWO_LAYERS_SWITCH), "off by itself");
+        }
+        // Below 2048 drawn pixels wide: stock [32, 4] stays untouched.
+        for sides in [[0, 0], [1112, 624], [1280, 720], [1704, 960], [1920, 1080], [2047, 1152]] {
+            assert_eq!(middle_for(false, true, sides), THEIRS, "{sides:?}");
+            assert_eq!(middle_for(false, false, sides), THEIRS, "{sides:?}");
+        }
+        // From 2048 drawn pixels wide on: [32, 2] halves probe count while staying within 16-bit probe indices.
+        for (sides, want, stock) in [
+            ([2048, 1152], 4608, 9216),
+            ([2560, 1440], 7200, 14400),
+            ([3440, 1440], 9720, 19440),
+            ([3840, 2160], 16320, 32640),
+        ] {
+            assert_eq!(middle_for(false, true, sides), TWO_LAYERS, "{sides:?}");
+            assert_eq!(middle_for(false, false, sides), THEIRS, "{sides:?}");
+            assert_eq!((places(TWO_LAYERS, sides), places(THEIRS, sides)), (want, stock), "{sides:?}");
+            assert!(want <= (1 << 16), "{sides:?}");
+        }
+        // PROBES_16 takes precedence where it fits; falls back to [32, 2] at 8K where 16 px overflows 16 bits.
+        assert_eq!(middle_for(true, true, [2560, 1440]), CLOSER);
+        assert_eq!(middle_for(true, true, [3840, 2160]), CLOSER);
+        assert_eq!(middle_for(true, true, [7680, 4320]), TWO_LAYERS);
+        assert_eq!(places(TWO_LAYERS, [7680, 4320]), 64800);
+        // Log line states exact probe count (and stock count when reduced).
+        assert_eq!(
+            format_middle_line(TWO_LAYERS, [2560, 1440]),
+            "the engine: at medium and high the light's probes are 32 pixels apart, 2 at a place (7200 probes, stock 14400), for a picture of 2560 by 1440"
+        );
+        assert_eq!(
+            format_middle_line(THEIRS, [1704, 960]),
+            "the engine: at medium and high the light's probes are 32 pixels apart, 4 at a place (6480 probes), for a picture of 1704 by 960"
+        );
     }
 
     #[test]
@@ -577,5 +832,97 @@ mod tests {
         assert_eq!([0, 1, 2, 3].map(|b| band_drop(b, 0, 0, true, true)), [1, 1, 0, 0]);
         // Manual player texture reduction still applies to every band.
         assert_eq!([0, 1, 2, 3].map(|b| band_drop(b, 1, 1, true, true)), [2, 2, 2, 1]);
+    }
+
+    #[test]
+    fn texture_zone_parser_accepts_numbers_words_and_defaults() {
+        assert_eq!(parse_texture_zone(""), None);
+        assert_eq!(parse_texture_zone("as"), None);
+        assert_eq!(parse_texture_zone("default"), None);
+        assert_eq!(parse_texture_zone("as texture quality"), None);
+        assert_eq!(parse_texture_zone("0"), Some(0));
+        assert_eq!(parse_texture_zone(" Full "), Some(0));
+        assert_eq!(parse_texture_zone("1"), Some(1));
+        assert_eq!(parse_texture_zone("1 level down"), Some(1));
+        assert_eq!(parse_texture_zone("2"), Some(2));
+        assert_eq!(parse_texture_zone("2 levels down"), Some(2));
+        // Live choice setters round-trip and reset back to following environment.
+        let _guard = LEVEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_nearest_choice("0");
+        set_near_choice("1");
+        assert_eq!((nearest_override(), near_override()), (Some(0), Some(1)));
+        set_nearest_choice("");
+        set_near_choice("");
+        assert_eq!((nearest_override(), near_override()), (None, None));
+        NEAREST_COARSER.store(ZONE_FOLLOW_ENV, Relaxed);
+        NEAR_COARSER.store(ZONE_FOLLOW_ENV, Relaxed);
+    }
+
+    #[test]
+    fn texture_zone_overrides_clamp_to_texture_quality_and_stay_monotone() {
+        // Never coarser than Texture quality itself.
+        assert_eq!(effective_zone_drops(0, Some(2), Some(2)), (0, 0, 0));
+        assert_eq!(effective_zone_drops(1, Some(2), Some(2)), (1, 1, 1));
+        assert_eq!(effective_zone_drops(1, Some(0), Some(2)), (0, 1, 1));
+        // Keeping Nearest sharper while Near follows Texture quality (2 down).
+        assert_eq!(effective_zone_drops(2, Some(0), None), (0, 2, 2));
+        assert_eq!(effective_zone_drops(2, Some(0), Some(1)), (0, 1, 2));
+        // Nearest is never blurrier than Near (even if Near is raised while Nearest stays As Texture quality or 1 down).
+        assert_eq!(effective_zone_drops(2, None, Some(1)), (1, 1, 2));
+        assert_eq!(effective_zone_drops(2, Some(1), Some(0)), (0, 0, 2));
+        // Default: all zones match Texture quality.
+        assert_eq!(effective_zone_drops(2, None, None), (2, 2, 2));
+    }
+
+    #[test]
+    fn texture_zone_soft_step_drops_at_most_one_mip_level_per_boundary() {
+        let th = [100.0f32, 400.0, 1600.0];
+        let at = |d, manual, nearest, near| level_for(d, &th, manual, nearest, near, 0, false, false, |_| 0);
+
+        // Base=2, Nearest=Full(0), Near=As(2): l3=3 -> l2=0 across [100, 400) splits at 100*4^(1/3) (~158.7) and 100*4^(2/3) (~252.0).
+        let walk_gap3: Vec<u32> = [50.0, 100.0, 150.0, 170.0, 240.0, 260.0, 399.0, 500.0, 2000.0]
+            .into_iter()
+            .map(|d| at(d, 2, Some(0), None))
+            .collect();
+        assert_eq!(walk_gap3, [3, 2, 2, 1, 1, 0, 0, 0, 0]);
+        assert!(walk_gap3.windows(2).all(|w| w[0] >= w[1] && w[0] - w[1] <= 1));
+
+        // Base=2, Nearest=Full(0), Near=1 down: l3=3 -> l2=1 across [100, 400) splits at sqrt(100*400) = 200.
+        let walk_gap2: Vec<u32> = [50.0, 100.0, 199.0, 201.0, 399.0, 500.0, 2000.0]
+            .into_iter()
+            .map(|d| at(d, 2, Some(0), Some(1)))
+            .collect();
+        assert_eq!(walk_gap2, [3, 2, 2, 1, 1, 0, 0]);
+        assert!(walk_gap2.windows(2).all(|w| w[0] >= w[1] && w[0] - w[1] <= 1));
+
+        // Base=2, Nearest=Full(0), Near=Full(0): l3=3, l2=2, l1=0 across [400, 1600) splits at sqrt(400*1600) = 800.
+        let walk_near_full: Vec<u32> = [50.0, 150.0, 399.0, 400.0, 799.0, 801.0, 1599.0, 2000.0]
+            .into_iter()
+            .map(|d| at(d, 2, Some(0), Some(0)))
+            .collect();
+        assert_eq!(walk_near_full, [3, 2, 2, 1, 1, 0, 0, 0]);
+        assert!(walk_near_full.windows(2).all(|w| w[0] >= w[1] && w[0] - w[1] <= 1));
+
+        // Degenerate / non-finite thresholds fall back cleanly without NaN/panic.
+        assert_eq!(soft_step(3, 0, 150.0, 0.0, 400.0), 0);
+        assert_eq!(soft_step(3, 0, f32::NAN, 100.0, 400.0), 0);
+        assert_eq!(soft_step(3, 0, 150.0, 400.0, 100.0), 0);
+    }
+
+    #[test]
+    fn texture_zone_default_matches_plain_band_drop_and_respects_auto_and_pressure() {
+        let th = [100.0f32, 400.0, 1600.0];
+        for manual in 0..=2 {
+            for auto in 0..=2 {
+                for (d, band) in [(50.0, 3u32), (200.0, 2), (800.0, 1), (2000.0, 0)] {
+                    let expected = band.saturating_sub(band_drop(band, manual, auto, false, false));
+                    let got = level_for(d, &th, manual, None, None, auto, false, false, |_| 0);
+                    assert_eq!(got, expected, "manual={manual} auto={auto} band={band}");
+                }
+            }
+        }
+        // Under VRAM pressure or auto step-down, Nearest=Full still yields so the card stays safe.
+        assert_eq!(level_for(50.0, &th, 2, Some(0), None, 1, false, false, |_| 0), 2);
+        assert_eq!(level_for(50.0, &th, 2, Some(0), None, 0, false, false, |_| 2), 1);
     }
 }

@@ -43,6 +43,8 @@ pub struct KnownBuild {
     pub water_resolve: CodePatch,
     /// Per-frame glass-ray decimation parameters read via RIP-relative loads; redirecting them keeps all 4 rays while RR is active.
     pub glass_rays: &'static [ReadValue],
+    /// Per-frame non-wet RT reflection angle+roughness fadeout pairs (`cb5504_d(19)` in `f0c91b4d2578f5bf`, `[start, end]`); holding a floor of `[1.0, 2.0]` prevents flat glossy walls from dropping to 0% RT rays at high `N·V` under RR / `rr_raw`.
+    pub reflection_angle_curve: &'static [ReadPair],
 }
 
 /// A float value read once per frame by RIP-relative instructions; redirecting those reads lets us switch live
@@ -52,6 +54,16 @@ pub struct ReadValue {
     pub name: &'static str,
     pub rva: usize,
     pub raw: f32,
+    pub places: &'static [Place],
+}
+
+/// A pair of floats (`[f32; 2]`) read once per frame by RIP-relative `vmovsd` instructions; redirecting those reads
+/// lets us enforce a live minimum floor while Ray Reconstruction is active without mutating the title's static tables.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadPair {
+    pub name: &'static str,
+    pub rva: usize,
+    pub min: [f32; 2],
     pub places: &'static [Place],
 }
 
@@ -196,6 +208,32 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             places: &[Place { rva: 0x358_ee59, expect: &[0xc5, 0xfa, 0x5d, 0x05, 0x23, 0xb7, 0x5b, 0x07], address: 4 }],
         },
     ],
+    // Non-wet `eval_rt_stochastic` curve `cb5504_d(19)` (`0x358_dfb0` -> `f0c91b4d2578f5bf`):
+    // `vminps([0x6b4_df70], [0xab4_a5ac / 0xab4_a5b4])`. Below `[1.0, 2.0]`, glossy walls (`rough ~0.2`) cross
+    // `ndv + rough >= end` at straight-on views (`N·V -> 1`) and drop to 0% RT rays (cube/probe only).
+    reflection_angle_curve: &[
+        ReadPair {
+            name: "reflections: angle+roughness curve",
+            rva: 0x6b4_df70,
+            min: [1.0, 2.0],
+            // vmovsd xmm8, qword ptr [it]
+            places: &[Place { rva: 0x358_e8c4, expect: &[0xc5, 0x7b, 0x10, 0x05, 0xa4, 0xf6, 0x5b, 0x03], address: 4 }],
+        },
+        ReadPair {
+            name: "reflections: angle+roughness timecycle clamp (bit3)",
+            rva: 0xab4_a5ac,
+            min: [1.0, 2.0],
+            // vmovsd xmm4, qword ptr [it]
+            places: &[Place { rva: 0x358_e8cc, expect: &[0xc5, 0xfb, 0x10, 0x25, 0xd8, 0xbc, 0x5b, 0x07], address: 4 }],
+        },
+        ReadPair {
+            name: "reflections: angle+roughness timecycle clamp",
+            rva: 0xab4_a5b4,
+            min: [1.0, 2.0],
+            // vmovsd xmm10, qword ptr [it]
+            places: &[Place { rva: 0x358_e877, expect: &[0xc5, 0x7b, 0x10, 0x15, 0x35, 0xbd, 0x5b, 0x07], address: 4 }],
+        },
+    ],
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
@@ -259,6 +297,18 @@ mod tests {
                 assert_eq!((3.0 * (scale * angle + bias).clamp(0.0, 1.0)) as u32, 3);
             }
             assert!(share.min(slow) >= 1.0);
+            for (pair, p) in build.reflection_angle_curve.iter().flat_map(|v| v.places.iter().map(move |p| (v, p))) {
+                let way = i32::from_le_bytes(p.expect[p.address..p.address + 4].try_into().unwrap());
+                assert_eq!((p.rva + p.expect.len()).wrapping_add_signed(way as isize), pair.rva, "{} at {:#x}", pair.name, p.rva);
+                assert!(pair.rva.is_multiple_of(4), "{}", pair.name);
+                let [lo, hi] = pair.min;
+                assert!(hi > lo && lo >= 1.0 && hi >= 2.0);
+                // Glossy surface (`rough <= 0.30`) must never hit `t1 >= 1.0` even head-on (`ndv = 1.0`).
+                for ndv in [0.0f32, 0.5, 0.9, 1.0] {
+                    let t1 = ((ndv + 0.30 - lo) / (hi - lo)).clamp(0.0, 1.0);
+                    assert!(t1 < 1.0, "ndv={ndv} t1={t1}");
+                }
+            }
         }
     }
 }

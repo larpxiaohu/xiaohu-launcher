@@ -96,7 +96,7 @@ fn between(table: [f64; 3], out: (u32, u32)) -> f64 {
 /// What a wish takes of that which has a number, in MiB. `by_dlss`: DLSS generates the pictures.
 fn takes(wish: &Wish, by_dlss: bool) -> f64 {
     let generated = if by_dlss { wish.generated } else { 0 };
-    let known = Wish { reconstruction: false, sharper: false, farther: 0.0, generated, ..wish.clone() };
+    let known = Wish { reconstruction: false, sharper: false, coarser_nearest: None, coarser_near: None, farther: 0.0, generated, ..wish.clone() };
     let mut all = known.needs() as f64;
     if generated > 0 {
         // (Beyond 2560x1440 the reckoning has a part of it elsewhere, which does not go with it: NVIDIA's number is the larger one there.)
@@ -207,6 +207,8 @@ mod tests {
             generated: 0,
             sharper: true,
             coarser: 0,
+            coarser_nearest: None,
+            coarser_near: None,
             farther: 1.0,
             hdr: false,
             upscaled: true,

@@ -169,9 +169,15 @@ pub fn packets_yielded() -> u64 {
     PACKETS_YIELDED.swap(0, Relaxed)
 }
 
-/// Whether Opus packets are decoded on threads of their own at a lower priority: on by itself with twelve counted processors or fewer (`few::counted`), not on Wine.
+/// Whether Opus packets are decoded on threads of their own at a lower priority: on by itself with twelve counted processors or fewer (`few::counted`,
+/// not on Wine), or on hybrid CPUs when hybrid placement is active (explicit `XIAOHU_NATIVE_SOUND_APART=0` still disables it).
+fn apart_with(explicit: Option<bool>, twelve_or_fewer: bool, hybrid: bool) -> bool {
+    explicit.unwrap_or(twelve_or_fewer || hybrid)
+}
+
 fn apart_here() -> bool {
-    few::on_twelve_or_fewer(APART)
+    let explicit = std::env::var_os(APART).is_some().then(|| xiaohu_native_core::switch::on(APART));
+    apart_with(explicit, few::twelve_or_fewer(), xiaohu_native_core::processors::hybrid_cores_on())
 }
 
 /// How many threads decode where the game may use so many processors.
@@ -242,6 +248,11 @@ impl Sound {
 
     fn run(&self, packets: bool) {
         let (crew, priority) = if packets { (&self.packets, THREAD_PRIORITY_ABOVE_NORMAL) } else { (&self.crew, THREAD_PRIORITY_TIME_CRITICAL) };
+        let hybrid_packets = packets && xiaohu_native_core::processors::hybrid_cores_on();
+        let mut on_slow = hybrid_packets;
+        if on_slow {
+            xiaohu_native_core::processors::prefer_current_thread(xiaohu_native_core::processors::hybrid_slow_ones());
+        }
         // SAFETY: the thread's own handle and a priority there is.
         if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), priority) } {
             tracing::warn!("sound: a decoding thread keeps the usual priority: {e}");
@@ -262,6 +273,17 @@ impl Sound {
                     crew.wait()
                 }
             };
+            if hybrid_packets {
+                let want_slow = packets_want_slow(true, behind, on_slow);
+                if want_slow != on_slow {
+                    on_slow = want_slow;
+                    if on_slow {
+                        xiaohu_native_core::processors::prefer_current_thread(xiaohu_native_core::processors::hybrid_slow_ones());
+                    } else {
+                        xiaohu_native_core::processors::clear_current_thread_preference();
+                    }
+                }
+            }
             let yield_now = PACKETS_YIELD.load(Relaxed);
             if let Some(wish) = priority_for(priority, gentle, stands, job, behind, yield_now) {
                 // SAFETY: as above. (Refused: it stays where it is, and is asked again.)
@@ -306,6 +328,22 @@ fn stand(stands: THREAD_PRIORITY, behind: usize) -> Option<THREAD_PRIORITY> {
     (wish != stands).then_some(wish)
 }
 
+/// Desired slow-core wish for a sound decoder thread under hybrid placement: dedicated Opus packet threads
+/// stay on slow cores when caught up (`behind == 0`), and clear the wish to run on any core once packets back up
+/// (`behind > BEHIND`) so saturated slow cores cannot starve audio.
+fn packets_want_slow(packets: bool, behind: usize, on_slow: bool) -> bool {
+    if !packets {
+        return false;
+    }
+    if behind > BEHIND {
+        false
+    } else if behind == 0 {
+        true
+    } else {
+        on_slow
+    }
+}
+
 /// Desired thread priority for `job` given `base`, `gentle`, current `stands`, `behind`, and `packets_yield`.
 /// Shared `TIME_CRITICAL` workers (reverb/voice/packet pool when `!apart`) never drop below `TIME_CRITICAL` so
 /// arriving 5 ms reverb blocks are never trapped behind a preempted packet decode; dedicated packet workers drop
@@ -342,8 +380,19 @@ mod tests {
     fn a_game_held_to_few_processors_has_fewer_threads() {
         assert_eq!([1, 4, 7, 8, 32].map(threads_with), [2, 2, 2, 3, 3]);
         if std::env::var_os(APART).is_none() {
-            assert_eq!(apart_here(), few::twelve_or_fewer());
+            assert_eq!(apart_here(), few::twelve_or_fewer() || xiaohu_native_core::processors::hybrid_cores_on());
         }
+        // Hybrid mode separates Opus packet decoding unless explicitly turned off.
+        assert!(apart_with(None, false, true));
+        assert!(!apart_with(Some(false), false, true));
+        assert!(!apart_with(None, false, false));
+        assert!(apart_with(Some(true), false, false));
+        // Dedicated packet threads release slow cores when backed up and return once caught up.
+        assert!(packets_want_slow(true, 0, false));
+        assert!(!packets_want_slow(true, BEHIND + 1, true));
+        assert!(!packets_want_slow(true, BEHIND, false));
+        assert!(packets_want_slow(true, BEHIND, true));
+        assert!(!packets_want_slow(false, 0, true));
         // Made-up processors: 6P+8E no-HT (14), 8P+16E (24), 8P+12E (20), 6P-HT+4E (16), Ryzen 16 alike, 8 alike.
         let pcs = [(14, 6), (24, 8), (20, 8), (16, 12), (16, 16), (8, 8)];
         let apart = |by_fast: bool| pcs.map(|(u, f)| few::on_twelve_with(None, few::counted_with(u, f, by_fast), false));

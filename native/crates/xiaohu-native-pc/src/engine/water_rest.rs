@@ -135,7 +135,7 @@ const FAR_EXTRA_CODE: [(usize, &[u8]); 1] = [
 
 /// The console's frame, in microseconds, and how early a run may come: a frame rate just above 30 is not to lose every second one.
 pub(super) const PERIOD_US: u64 = 33_333;
-const EARLY_US: u64 = 1_500;
+pub(super) const EARLY_US: u64 = 1_500;
 /// How long `water_calm` keeps phase 17 at full rate after water ceases to be calm (`0.25 s`).
 const CALM_HOLD_US: u64 = 250_000;
 

@@ -33,7 +33,16 @@ pub(crate) fn is(row: &str) -> bool {
         || dualsense::is(row)
         || matches!(
             row,
-            "generic_pads" | "hid_pads" | "hdr_paper_white" | "picture_contrast" | "picture_saturation" | "picture_highlights" | "picture_shadows"
+            "generic_pads"
+                | "hid_pads"
+                | "hdr_paper_white"
+                | "picture_contrast"
+                | "picture_saturation"
+                | "picture_highlights"
+                | "picture_shadows"
+                | "fine_hair"
+                | "texture_nearest"
+                | "texture_near"
         )
 }
 
@@ -71,6 +80,9 @@ pub(crate) fn set(row: &str, value: &str) -> bool {
         "picture_saturation" => crate::render::laid::set_saturation(value),
         "picture_highlights" => crate::render::laid::set_highlights(value),
         "picture_shadows" => crate::render::laid::set_shadows(value),
+        "fine_hair" => crate::render::hair::set(value != "0"),
+        "texture_nearest" => crate::engine::set_nearest_choice(value),
+        "texture_near" => crate::engine::set_near_choice(value),
         _ if of_the_mouse(row) => {
             let on = value != "0";
             if let Err(why) = if row == "native_mouse" { mnk::set_native_aim(on) } else { mnk::set_menu_mouse(on) } {

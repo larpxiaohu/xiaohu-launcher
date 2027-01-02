@@ -25,6 +25,7 @@ $WishRows = [ordered]@{
     preset  = @{ Key = 'XIAOHU_PERFORMANCE_PRESET'; Names = @('XIAOHU_PERFORMANCE_PRESET', 'VICTORY_PERFORMANCE_PRESET'); Ini = @('performance_preset'); Label = 'look.start.graphics_preset.label'; English = 'Performance preset' }
     texture = @{ Key = 'XIAOHU_TEXTURE_DETAIL'; Names = @('XIAOHU_TEXTURE_DETAIL', 'VICTORY_TEXTURE_DETAIL'); Ini = @('texture_detail'); Label = 'setting.texture_detail.label'; English = 'Texture Detail' }
     card6   = @{ Key = 'XIAOHU_CARD6_PROFILE'; Names = @('XIAOHU_CARD6_PROFILE', 'VICTORY_CARD6_PROFILE'); Ini = @(); Label = ''; English = '6 GB' }
+    extra   = @{ Key = 'XIAOHU_EXTRA_FPS'; Names = @('XIAOHU_EXTRA_FPS', 'XIAOHU_NATIVE_EXTRA_FPS'); Ini = @('extra_fps'); Label = 'setting.extra_fps.label'; English = 'Extra fps (Native)' }
 }
 # More of the player's choices that say this is no first start.
 $WishOtherNames = 'VICTORY_UPSCALER', 'XIAOHU_UPSCALER', 'VICTORY_PC_FSR', 'VICTORY_MENU_RES', 'XIAOHU_RESOLUTION', 'VICTORY_RESOLUTION', 'XIAOHU_NATIVE_SIZE', 'VICTORY_NATIVE_SIZE', 'XIAOHU_NATIVE_OUTPUT', 'VICTORY_NATIVE_OUTPUT'
@@ -78,6 +79,7 @@ $WishEnglish = @{
     o_weak_stutter  = 'Make distant things and water a little simpler? That takes work off the processor. It may run calmer then, but we cannot promise it.'
     p_cap           = 'up to {0} drawn frames a second'
     p_card6         = 'the profile for 6 GB cards'
+    p_extra         = 'Extra fps on Fastest (trees and buildings simpler from nearer by)'
     p_fg            = 'about twice as many pictures by frame generation'
     p_fg_off        = 'no frame generation'
     p_mode          = 'mode {0}'
@@ -101,7 +103,7 @@ $WishEnglish = @{
     stay_off_both   = 'Turn both off'
     stay_off_fg     = 'Turn frame generation off'
     stay_off_rr     = 'Turn Ray Reconstruction off'
-    stay_rr         = 'Ray Reconstruction stays on and costs real frames.'
+    stay_rr         = 'Ray Reconstruction stays on and takes a lot of the graphics card (about 4 ms a frame on an RTX 4070 at 1440p): if the game runs slowly, turn it off first.'
     stutter         = 'It stuttered'
     thanks          = 'Good. Then everything stays as it is.'
     title           = 'What matters more to you?'
@@ -357,6 +359,7 @@ function Get-WishPlan([string]$Wish, $Pc, $St) {
             if ($Pc.Rt -and (-not $Pc.RtByItself -or $Pc.NoRays) -and $mode -ne '16') { $want['rt'] = '1' }
         }
     }
+    if ($Wish -eq 'fps' -and $Pc.Native) { $want['extra'] = '2' }
     if ($Wish -ne 'picture') {
         # (Fewer pixels take nothing off the processor: only a softer picture would come of it.)
         if ($Pc.CpuHeld) { $want.Remove('scale') }
@@ -377,6 +380,7 @@ function Get-WishPlan([string]$Wish, $Pc, $St) {
     if ($set.Contains('scale')) { $parts += @{ Key = $(if ($Wish -eq 'fps') { 'p_scale_fast' } else { 'p_scale_sharp' }) } }
     if ($set.Contains('rt')) { $parts += @{ Key = $(if ($set['rt'] -eq '1') { 'p_rt_on' } else { 'p_rt_off' }) } }
     if ($set.Contains('cap')) { $parts += @{ Key = 'p_cap'; With = @($set['cap']) } }
+    if ($set.Contains('extra')) { $parts += @{ Key = 'p_extra' } }
     if ($weakSets -and $weakSets.Set.Count) { $parts += @{ Key = 'p_weak' } }
 
     $gpu = if ($Pc.Gpu) { $Pc.Gpu } else { '?' }
@@ -392,7 +396,7 @@ function Get-WishPlan([string]$Wish, $Pc, $St) {
 # The rows an answer would have otherwise, had the player not chosen them: of the mode, the render scale, frame generation, ray tracing and the limit.
 # (Held against how the game would start with the whole of that answer: a row that says the same already is not named.)
 function Get-WishStays([string]$Wish, $Pc, $St) {
-    $rows = 'mode', 'scale', 'fg', 'rt', 'cap'
+    $rows = 'mode', 'scale', 'fg', 'rt', 'cap', 'extra'
     $free = @{ Map = [ordered]@{}; Ini = $St.Ini.Clone(); Rows = @{}; Own = [ordered]@{}; ModeByHand = $false }
     $names = @($rows | ForEach-Object { $WishRows[$_].Names }); $inis = @($rows | ForEach-Object { $WishRows[$_].Ini }) + 'upscaler'
     foreach ($k in $St.Map.Keys) { if ($names -notcontains $k) { $free.Map[$k] = $St.Map[$k] } }
@@ -409,6 +413,7 @@ function Get-WishStays([string]$Wish, $Pc, $St) {
             $other = switch ($row) {
                 'mode' { "$($is.Mode)" -ne "$($to.Mode)" } 'scale' { $Pc.Scales -and [Math]::Abs([double]$is.Scale - [double]$to.Scale) -gt 0.01 } 'fg' { [bool]$is.Fg -ne [bool]$to.Fg } 'rt' { [bool]$is.Rt -ne [bool]$to.Rt }
                 'cap' { $plan.Set.Contains('cap') -and "$($s.Value)" -ne "$($plan.Set['cap'])" }
+                'extra' { $plan.Set.Contains('extra') -and "$($s.Value)".Trim().ToLowerInvariant() -notin '2', 'fastest' }
             }
             if ($other) { $row }
         })

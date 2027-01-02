@@ -47,6 +47,13 @@ const GRADE_PCT: &[(&str, &str)] = &[
 const EXTRA_FPS: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.extra_faster"), ("2", "menu.choice.extra_fastest")];
 /// The two sets of `settings/optimised.rs`.
 const OPTIMISED: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.optimised_all"), ("2", "menu.choice.optimised_small")];
+/// Nearest / near texture overrides (`crate::engine::small`): follow Texture quality, or keep close bands sharper.
+const TEXTURE_ZONE: &[(&str, &str)] = &[
+    ("", "menu.choice.as_texture_quality"),
+    ("0", "menu.choice.full"),
+    ("1", "menu.choice.1_level_down"),
+    ("2", "menu.choice.2_levels_down"),
+];
 
 /// The preload's worker counts the menu offers, auto first.
 pub const PRELOAD_WORKERS: &[(&str, &str)] = &[
@@ -312,6 +319,12 @@ pub(super) const STARTS: &[Start] = &[
         key: "gas_rise",
         store: Store::Controls,
         values: &[("0", "menu.choice.off"), ("250", "0.25 s"), ("500", "0.5 s"), ("750", "0.75 s"), ("1000", "1 s"), ("1500", "1.5 s"), ("2000", "2 s")],
+        first: None,
+    },
+    Start {
+        key: "fly_keys",
+        store: Store::Controls,
+        values: &[("numpad", "look.start.fly_keys.numpad"), ("arrows", "look.start.fly_keys.arrows")],
         first: None,
     },
     Start {
@@ -700,6 +713,10 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "leave_out", store: Store::Menu, values: super::lighting::LEAVE_OUT, first: Some("XIAOHU_NATIVE_LEAVE_OUT") },
     // Finer sun shadow maps, farther cascade reach, every-pixel CSM, low soft-shadow filter, and narrower sun edges (`crate::engine::crisp_shadows`).
     Start { key: "crisp_shadows", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_CRISP_SHADOWS") },
+    // Keep moving vehicles in sun-shadow cascades 2 and 3 (`crate::engine::mends::FAR_CAR_SHADOWS`, off by default).
+    Start { key: "far_car_shadows", store: Store::Menu, values: OFF_ON, first: Some(crate::engine::mends::FAR_CAR_SHADOWS) },
+    // Strands one drawn pixel wide and no close-up blur on NVIDIA with DLSS (`render/hair.rs`, live, on by default).
+    Start { key: "fine_hair", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_FINE_HAIR") },
     Start { key: "distant_rt_shadows", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_DISTANT_RT_SHADOWS") },
     Start { key: "repainted_textures", store: Store::Menu, values: super::lighting::REPAINTED, first: None },
     Start { key: "chroma_scrub", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_AMBIENT_CHROMA_SCRUB") },
@@ -938,6 +955,10 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "rayless_light", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_RAYLESS_LIGHT") },
     // For cards whose memory runs full (`crate::render::limit`, `MODE`): two switches together, for players to try.
     Start { key: "eight_gb", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_EIGHT_GB_MODE") },
+    // Keep the nearest streamed textures (ground, people, player car) sharper than Texture quality (`crate::engine::small`, live).
+    Start { key: "texture_nearest", store: Store::Menu, values: TEXTURE_ZONE, first: Some(crate::engine::TEXTURE_NEAREST_SWITCH) },
+    // Keep nearby streamed textures (signs, walls, close cars) sharper than Texture quality (`crate::engine::small`, live).
+    Start { key: "texture_near", store: Store::Menu, values: TEXTURE_ZONE, first: Some(crate::engine::TEXTURE_NEAR_SWITCH) },
     // Sharper roads/roadside textures above 100 km/h and smooth near/tree fade-in (`crate::engine::at_speed`, `BUNDLE`).
     Start { key: "sharp_at_speed", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_SHARP_AT_SPEED") },
     // Finer trees, things and people farther out, and softer changes between their models (`crate::engine::far_detail`, `BUNDLE`). It goes off after a bad end,
@@ -946,17 +967,18 @@ pub(super) const STARTS: &[Start] = &[
     // Three things that make drawing the world's objects leaner, together (`crate::render`'s `leaner_objects.rs`). NVIDIA's cards alone.
     Start { key: "leaner_objects", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_LEANER_OBJECTS") },
     // Its model (`XIAOHU_NATIVE_RR_PRESET`): NGX's own pick by default, shown as F (what it picks on a
-    // current driver; E on one older than 580), or the transformer presets D and E.
+    // current driver; E on one older than 580), `lighter` (tries Preset A, falling back to D then auto),
+    // or the transformer presets D and E.
     Start {
         key: "rr_preset",
         store: Store::Menu,
-        values: &[("", "Auto (F)"), ("d", "D"), ("e", "E")],
+        values: &[("", "Auto (F)"), ("lighter", "Lighter"), ("d", "D"), ("e", "E")],
         first: Some("XIAOHU_NATIVE_RR_PRESET"),
     },
     // Its raw reflections (`XIAOHU_NATIVE_RR_RAW`): off by default, at the next start.
     Start { key: "rr_raw", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_RR_RAW") },
-    // What water mirrors gathered from its rays (`crate::render::smooth`): off by default, at once.
-    Start { key: "water_filter", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_WATER_FILTER") },
+    // What water mirrors gathered from its rays (`crate::render::smooth`): on by default (skipped under RR), at once.
+    Start { key: "water_filter", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_WATER_FILTER") },
     Start {
         key: "weather",
         store: Store::Menu,
@@ -1086,6 +1108,7 @@ pub(super) fn current(s: &State, i: usize) -> usize {
             "invert_y" => return usize::from(mouse::look_invert_y()),
             "lt_strength" | "rt_strength" | "strength_step" => return nearest(o, strength_now(o.key)),
             "gas_rise" => return nearest(o, f32::from(mouse::gas_rise())),
+            "fly_keys" => Some(mouse::fly_keys().to_owned()),
             key if key.starts_with("vibration_") || key == "trigger_vibration_strength" => {
                 return vibration_now(o, key);
             }
@@ -1223,6 +1246,7 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
         // NGX's default (0) is the row's Auto; an unknown preset also asks the default.
         "XIAOHU_NATIVE_RR_PRESET" => match crate::panels::f1::base::gpu::dlss::rr_preset_of(Some(v)).unwrap_or(0) {
             0 => Some(String::new()),
+            crate::render::rr::LIGHTER => Some("lighter".to_owned()),
             4 => Some("d".to_owned()),
             5 => Some("e".to_owned()),
             _ => None,
@@ -1235,7 +1259,13 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
             _ => Some("auto".to_owned()),
         },
         super::base::extra_fps::SWITCH => Some(super::base::extra_fps::token(v).to_owned()),
-        "XIAOHU_NATIVE_DEBAND" | "XIAOHU_NATIVE_FG_KEEP_FULL" | "XIAOHU_NATIVE_FG_ROOM" | "XIAOHU_NATIVE_FPS60" | "XIAOHU_NATIVE_OPTIMISED" | crate::render::reflex::TIMING => match v.to_ascii_lowercase().as_str() {
+        crate::engine::TEXTURE_NEAREST_SWITCH | crate::engine::TEXTURE_NEAR_SWITCH => Some(match crate::engine::parse_texture_zone(v) {
+            Some(0) => "0".to_owned(),
+            Some(1) => "1".to_owned(),
+            Some(2) => "2".to_owned(),
+            _ => String::new(),
+        }),
+        "XIAOHU_NATIVE_DEBAND" | crate::engine::mends::FAR_CAR_SHADOWS | "XIAOHU_NATIVE_FG_KEEP_FULL" | "XIAOHU_NATIVE_FG_ROOM" | "XIAOHU_NATIVE_FPS60" | "XIAOHU_NATIVE_OPTIMISED" | crate::render::reflex::TIMING => match v.to_ascii_lowercase().as_str() {
             "2" if o.key == "optimised" => Some("2".to_owned()),
             // (Both sets together, which only "60 fps" says: the row shows the one that lowers more.)
             "3" if o.key == "optimised" => Some("1".to_owned()),
@@ -1243,7 +1273,7 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
             _ => Some("0".to_owned()),
         },
         // (As `switch::on` reads them: an Off in another word must not show as the On that these may have by themselves.)
-        "XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE" | "XIAOHU_NATIVE_FASTER_RAYS" | "XIAOHU_NATIVE_PC_RENDER_RELATIVES" => match v.to_ascii_lowercase().as_str() {
+        "XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE" | "XIAOHU_NATIVE_FASTER_RAYS" | "XIAOHU_NATIVE_PC_RENDER_RELATIVES" | "XIAOHU_NATIVE_FINE_HAIR" => match v.to_ascii_lowercase().as_str() {
             "" | "0" | "off" | "false" | "no" => Some("0".to_owned()),
             _ => Some("1".to_owned()),
         },
@@ -1373,7 +1403,7 @@ pub(super) fn from_next_start(key: &str) -> bool {
         || matches!(
             key,
             "display_mode" | "fps_line" | "what_limits_fps" | "map_key_speed" | "perf_overlay" | "lt_strength" | "rt_strength" | "strength_step" | "sensitivity"
-                | "invert_y" | "vehicle_auto_center" | "gas_rise" | "wheel_invert" | "lmb_melee" | "mouse_linear_look" | "trigger_vibration_strength"
+                | "invert_y" | "vehicle_auto_center" | "gas_rise" | "fly_keys" | "wheel_invert" | "lmb_melee" | "mouse_linear_look" | "trigger_vibration_strength"
         )
         || ["panel_", "stats_", "vibration_"].iter().any(|of| key.starts_with(of))
         || (key == "ds_haptics" && crate::panels::f1::base::modules::gameinput::dualsense_haptics_live());
@@ -1572,6 +1602,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                 key if xiaohu_native_input::sticks::is(key) => mouse::set_stick_option(key, value),
                 "lmb_melee" => mouse::set_lmb_melee(mouse::LmbMelee::parse(value).unwrap_or_default()),
                 "gas_rise" => mouse::set_gas_rise(value.parse().unwrap_or(0)),
+                "fly_keys" => mouse::set_fly_keys(value),
                 "vehicle_auto_center" => mouse::set_vehicle_auto_center_mode(
                     mouse::AutoCenterMode::parse(value).unwrap_or(mouse::AutoCenterMode::On)),
                 _ => return,

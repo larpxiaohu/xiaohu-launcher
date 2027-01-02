@@ -69,10 +69,9 @@ pub(super) struct From<'a> {
     pub(super) hits: u64,
 }
 
-/// Records it into `to`, which programs write now; what is read is at home. `before`: the camera of the picture right before this one.
-pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, from: &From, now: &View, before: Option<&View>, scale: [f32; 2], to: &ID3D12Resource, render: [u32; 2]) -> Result<(), String> {
-    clock::part("how things moved");
-    let pairs = objects::pair(device, list, now.eye, before.map(|b| b.eye))?;
+/// Records `rr_motion.hlsl` using precomputed `pairs` (for `rr_own_lean` wave scheduling).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_with_pairs(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, from: &From, now: &View, before: Option<&View>, scale: [f32; 2], pairs: &objects::Pairs, to: &ID3D12Resource, render: [u32; 2]) -> Result<(), String> {
     clock::part("how mirrored light moves");
     // (Without a picture before nothing moved, whatever its instances say.)
     let hits = if before.is_some() { from.hits } else { 0 };
@@ -86,6 +85,13 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     let buffers = [if hits == 0 { pairs.at } else { hits }, pairs.at];
     pass.as_mut().ok_or("no program")?.run_with(device, list, &words, &reads, &[(to, FORMAT)], &buffers, render.map(|s| s.div_ceil(8)));
     Ok(())
+}
+
+/// Records it into `to`, which programs write now; what is read is at home. `before`: the camera of the picture right before this one.
+pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, from: &From, now: &View, before: Option<&View>, scale: [f32; 2], to: &ID3D12Resource, render: [u32; 2]) -> Result<(), String> {
+    clock::part("how things moved");
+    let pairs = objects::pair(device, list, now.eye, before.map(|b| b.eye))?;
+    record_with_pairs(device, list, from, now, before, scale, &pairs, to, render)
 }
 
 #[cfg(test)]

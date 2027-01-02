@@ -83,7 +83,7 @@ Classic", and `own` means the game's (or ours) whatever Classic has. Words nobod
 | `XIAOHU_NATIVE_CLASSIC_PLAY` | `row=word;row=word` in Classic's names: what only the launcher's Play page knows |
 Most options are fields of the engine's own settings, for which the console's version has no menu. They go into every block of settings the engine is
 about to make current, the first one included. Some are ours: `frame_rate`, the engine's own too, also sets how long a frame takes from then on (`render/frames.rs`), `display_mode` the
-window, `texture_detail`, `sharper_textures`, `first_person` (F7), the people and cars in the streets, `reflex`, `hdr` (from the next start), frame generation, and the four effects of the screen that the engine has no setting
+window, `texture_detail` (with live per-zone overrides `texture_nearest` / `XIAOHU_NATIVE_TEXTURE_NEAREST` and `texture_near` / `XIAOHU_NATIVE_TEXTURE_NEAR` in `engine/small.rs`), `sharper_textures`, `first_person` (F7), the people and cars in the streets, `reflex`, `hdr` (from the next start), frame generation, and the four effects of the screen that the engine has no setting
 for. The log names those that are set and that this program has nothing for yet.
 
 **While the game runs** the player changes them in the menu (F1 or F10, `src/panels/`). Ours change by themselves. For the engine's own, the function its
@@ -396,7 +396,7 @@ Slow cores beside fast ones do not count for that, but they do for how many thre
 | `shadow_sharpness` | `XIAOHU_NATIVE_SHADOW_SHARPNESS` | off | **is seen**: the sun's shadows near the eye have sharper edges, for nothing (`engine/shadow_sharpness.rs`; `5` to `50` for how much; also enabled at 30 by `XIAOHU_NATIVE_CRISP_SHADOWS=1` unless set by hand, and carried over from Classic `shadow_sharpness`) |
 | (does not turn) | `XIAOHU_NATIVE_CRISP_SHADOWS` | off | **is seen**: F1 > Shadows > "Crisp shadows" (`engine/crisp_shadows.rs`, `settings/mod.rs`): coordinates High-tier sun shadow map size (2048 / 3072 / 4096 by card memory and headroom, capped at 2048 under 10 GB or when `rt_directional_shadows` > Low), cascade reach lambda (0.78 / 0.74 / 0.70), full-res maps, every-pixel CSM (`+0x97EDE9`), no cascade-0 near bubble (`+0x98142E`), `shadow_soft_shadows = low` unless chosen by hand, near edge sharpness, and 4th cascade with ray tracing off |
 | (does not turn) | `XIAOHU_NATIVE_SUN_BIAS_HIGH` | off | **is seen**: against rings of shadow on cloth and round things in low sun with sun maps wider than 2048 points ("Sun shadow quality" Ultra, or Crisp shadows' 3072 and 4096): the title multiplies the maps' depth bias (slope and clamp) and what the lighting holds a surface off its map by with 1024 / the maps' width, so the first map's slope is 0.91 of a point at 2048, 0.60 at 3072 and 0.45 at 4096; with this, wider maps count as 2048 for that one number (the call at title+0x5ad0aae; `engine/sun_bias.rs`). Maps of 2048 and less are as before, and the pipelines are the ones the list has for High. Not measured, not compared yet |
-| `fine_hair` | `XIAOHU_NATIVE_FINE_HAIR` | off | **is seen**, NVIDIA with DLSS alone: strands of hair one drawn pixel wide, as dense as before, and no blur over them close by (`render/hair.rs`) |
+| `fine_hair` | `XIAOHU_NATIVE_FINE_HAIR` | on | **is seen**, NVIDIA (pack 9+) with DLSS alone (F1 > Picture > Detail > "Finer hair", live; `=0` off): strands of hair one drawn pixel wide, as dense as before, and no blur over them close by (`render/hair.rs`) |
 | `calm_reflections` | `XIAOHU_NATIVE_CALM_REFLECTIONS` | off | **is seen**, with ray tracing alone: what surfaces and windows mirror does not crawl or sparkle (`render/smooth/mirrored.rs`) |
 | `report_apart` | `XIAOHU_NATIVE_PC_REPORT_APART` | off | moves periodic renderer reports (`State::say` and `State::limits`) off `frame_ends` onto the `pc-report` thread so the frame-ending thread does not stall on logging locks or disk I/O (`render/hooks.rs`) |
 | `contiguous_tiles` | `XIAOHU_NATIVE_PC_CONTIGUOUS_TILES` | off | allocates contiguous tiles inside one heap for multi-granule buffers (reducing `WRITES_THROUGH` `in pieces` fallbacks and splitting fewer `UpdateTileMappings` runs) and coalesces contiguous `Space::write` copies (`render/space.rs`) |
@@ -895,7 +895,7 @@ queue was given, and where every thread is, a line to each stack (`xiaohu_native
 
 `XIAOHU_NATIVE_SAFE_START=1` (off by itself; `safe_start.rs`). `last-start.txt` beside `settings.ini` says that the game runs, and a good end takes it
 away. After two runs in a row of one version that did not end well the next start asks whether to go once without ray tracing, Ray Reconstruction, frame
-generation, Neural Rendering, mods, the second queue, more detail far away, "60 fps", the four betas that are on by themselves (`docs/F1_MENU.md`) and the switches for memory that are off by themselves. Nothing of that is written into the player's
+generation, Neural Rendering, the water reflections filter, finer hair, mods, the second queue, more detail far away, "60 fps", the four betas that are on by themselves (`docs/F1_MENU.md`) and the switches for memory that are off by themselves. Nothing of that is written into the player's
 files: the start after it, and a restart from the menu, are as before. What the card was lost with (`lost-with.txt`, and `lost-sixty.txt` for "60 fps") is turned off at that next start, not in
 the safe one. F1 still shows Neural Rendering as the player has it, though it is off for this run. After "No", and after a safe start that ended badly
 too, the count begins anew.
@@ -962,6 +962,30 @@ have Windows prefer the cores with the higher clock).
 `XIAOHU_NATIVE_PC_BEHIND_ELSEWHERE=1` (off by itself; nobody has measured it): the threads that make pipelines and read files keep to the pieces that are not
 the game's, where without it they may be anywhere, the game's piece too. Meant beside the row `cores`. A wish like the row's: where Windows rests those
 pieces it puts the threads elsewhere. The log says "threads: what works behind the game .. keeps to the N processors that are not of the game's piece".
+
+`XIAOHU_NATIVE_HYBRID_CORES` (Windows only, requires at least 6 fast physical cores and 4 slow threads): soft `SetThreadSelectedCpuSets`
+placement for hybrid processors (2-tier P+E and 3-tier P+E+LPE). Keeps the game's main tick thread, draw thread, list-submission threads (`runs`,
+`pc-landed`, `pc-mapping`), scribes, and long recording jobs (`>= 3 ms`, unless `XIAOHU_NATIVE_PC_FAST_CORES=0`) on the fast cores, while steering
+background file reading/decompression, texture staging, background pipeline compilation/prefetch, D3D background compiler threads (unless
+`XIAOHU_NATIVE_DRIVER_THREADS=0`), and separated Opus packet decoding (unless `XIAOHU_NATIVE_SOUND_APART=0`) to the slow cores. Foreground waits
+(`Turn::Now` and `Turn::LeftOut` pipelines, plus `render/lend.rs`) clear the slow-core wish until the wait ends; short recording jobs and the engine's
+job workers stay free across all cores.
+
+`XIAOHU_NATIVE_INTEL_TRY`: unset = **on by itself** on Windows Intel hybrid processors (`GenuineIntel` with fast and slow cores, `fast < usable`,
+not on Wine/Proton), off everywhere else (AMD, Intel with all-alike cores such as i5-12400 or i9-10850K, Wine/Proton); `=0` turns all pieces off;
+`=1` turns it on anywhere. Turns on `XIAOHU_NATIVE_HYBRID_CORES` and `XIAOHU_NATIVE_SUBRENDER_BY_FAST` together (`XIAOHU_NATIVE_DRIVER_EFFICIENCY` is now on by itself on all Windows PCs, off on Wine)
+(any individual switch set to `=0` overrides that piece; `XIAOHU_NATIVE_FEW_BY_FAST` stays opt-in alone because dividing fast threads by 2 cuts 8-P-core
+Arrow Lake recording threads from 8 to 6 and forces `SLEEP_AT_ONCE` despite E-cores). Protected by `safe_start` (`WITHOUT`) and a 5-minute probation
+safety net (`runs-beside.txt` / `lost-intel.txt`): if a run ends badly, hangs, or loses the card within its first 5 minutes, it stays off for this
+version and logs/notifies in F1.
+
+`XIAOHU_NATIVE_SECOND_QUEUE_SIX_CORES` (unset/`1`/`all`: any processor with 6+ fast physical cores and 12+ usable threads, such as i5-12400/13400F/14600K,
+Core Ultra 5 245K, Core Ultra 7 285H, Ryzen 5 5600/7600; `hybrid`: 6+ fast cores with slow cores beside alone; `0`: off): lets six-fast-core processors use the
+title's async compute queue (`engine/parts.rs`).
+
+`XIAOHU_NATIVE_SECOND_QUEUE_CPU_GUARD` (unset: on by itself only for processors admitted by `XIAOHU_NATIVE_SECOND_QUEUE_SIX_CORES`, leaving 8+ fast-core
+processors untouched; `0`: off; `1`: force on): live CPU-limit guard in `engine/threads_async.rs` that steps async compute back to the graphics queue when
+recording finishes late, with widened hysteresis (`5.0 ms` Reflex hold / `7.0 ms` rest) and latching after repeated re-trips.
 
 ## The network
 

@@ -137,25 +137,39 @@ unsafe extern "system" fn create(
 /// As [`draws`]; `start` gives a thread's handle, or null.
 unsafe fn started(base: usize, routine: usize, own: usize, read_before: bool, start: impl FnOnce() -> HANDLE) -> HANDLE {
     let holds = HOLDS.load(Relaxed);
+    let hybrid = super::cores::hybrid_on();
     // SAFETY: by contract.
     let draws_before = read_before && holds && base != 0 && unsafe { draws(base, routine, own) };
+    // SAFETY: by contract.
+    let main_draw_before = read_before && hybrid && base != 0 && unsafe { is_draw_thread(base, routine, own) };
     let thread = start();
-    if holds && !thread.is_null() {
-        // SAFETY: by contract (`read_before=false` keeps the legacy post-start read).
-        let is_draw = if read_before { draws_before } else { base != 0 && unsafe { draws(base, routine, own) } };
-        // SAFETY: the thread just made.
-        let which = unsafe { GetThreadId(thread) };
-        let mut held = lock(&HELD);
-        let held = held.get_or_insert_default();
-        // (A number that was another thread's before is no longer that one's.)
-        if is_draw && held.insert(which) {
-            crate::engine::order::rank_changed();
+    if !thread.is_null() {
+        if holds {
+            // SAFETY: by contract (`read_before=false` keeps the legacy post-start read).
+            let is_draw = if read_before { draws_before } else { base != 0 && unsafe { draws(base, routine, own) } };
             // SAFETY: the thread just made.
-            unsafe { SetThreadPriority(thread, at_most(THREAD_PRIORITY_HIGHEST, processors())) };
-            crate::engine::order::rank_changed();
-            tracing::info!("threads: one that draws ({which}) stands as high as the game's other workers");
-        } else if !is_draw {
-            held.remove(&which);
+            let which = unsafe { GetThreadId(thread) };
+            let mut held = lock(&HELD);
+            let held = held.get_or_insert_default();
+            // (A number that was another thread's before is no longer that one's.)
+            if is_draw && held.insert(which) {
+                crate::engine::order::rank_changed();
+                // SAFETY: the thread just made.
+                unsafe { SetThreadPriority(thread, at_most(THREAD_PRIORITY_HIGHEST, processors())) };
+                crate::engine::order::rank_changed();
+                tracing::info!("threads: one that draws ({which}) stands as high as the game's other workers");
+            } else if !is_draw {
+                held.remove(&which);
+            }
+        }
+        if hybrid {
+            // SAFETY: by contract.
+            let is_main_draw = if read_before { main_draw_before } else { base != 0 && unsafe { is_draw_thread(base, routine, own) } };
+            if is_main_draw && super::cores::prefer_thread_fast(thread) {
+                // SAFETY: the thread just made.
+                let which = unsafe { GetThreadId(thread) };
+                tracing::info!("threads: the engine's drawing thread ({which}) prefers the fast cores (hybrid placement)");
+            }
         }
     }
     thread
@@ -223,6 +237,15 @@ pub(crate) fn hold_render_threads(on: bool) {
 unsafe fn draws(base: usize, routine: usize, own: usize) -> bool {
     // SAFETY: by contract; what begins there reads the same word.
     routine == base + BEGINS && own != 0 && [DRAWS, RECORDS].contains(&unsafe { (own as *const usize).read_unaligned() }.wrapping_sub(base))
+}
+
+/// Whether a thread is specifically the single render/draw thread (`DRAWS`), not one of the parallel recording threads (`RECORDS`).
+///
+/// # Safety
+/// As [`draws`].
+unsafe fn is_draw_thread(base: usize, routine: usize, own: usize) -> bool {
+    // SAFETY: by contract; what begins there reads the same word.
+    routine == base + BEGINS && own != 0 && unsafe { (own as *const usize).read_unaligned() }.wrapping_sub(base) == DRAWS
 }
 
 /// The fast ones: beside slow cores the driver's threads are as short of them as without.
@@ -381,6 +404,13 @@ mod tests {
         };
         assert!(of(0x221_5EA0, 0x23C_EFB0) && of(0x221_5EA0, 0x43C_4140));
         assert!(!of(0x221_5EA0, 0x221_C1F0) && !of(0x1234, 0x23C_EFB0));
+        // Only the render/draw thread (not the parallel recording workers) matches `is_draw_thread`.
+        let draw_only = |begins: usize, what: usize| {
+            let own = [BASE + what, 0];
+            // SAFETY: a block of the test's.
+            unsafe { is_draw_thread(BASE, BASE + begins, own.as_ptr() as usize) }
+        };
+        assert!(draw_only(BEGINS, DRAWS) && !draw_only(BEGINS, RECORDS) && !draw_only(BEGINS, WORKS));
         // The same for the log. One that begins elsewhere goes by where it begins, and its block is not read.
         let is = |begins: usize, what: usize| {
             let own = [BASE + what, 0];

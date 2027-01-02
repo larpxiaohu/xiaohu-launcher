@@ -32,10 +32,15 @@ impl Mode {
         }
     }
 
-    /// Whether a picture that is narrower than 16:9 (16:10, 4:3) gets an interface of its own shape: only if somebody asks for it. The engine's own
-    /// is squeezed into it.
-    fn applies_to_narrow(self, width: u32, height: u32) -> bool {
-        self == Self::Enabled && width != 0 && u64::from(width) * 9 * 101 < u64::from(height) * 16 * 100
+    /// Whether a picture that is more than 1 % narrower than 16:9 (16:10, 3:2, 4:3) gets an interface of its own shape instead of squeezing the
+    /// engine's 16:9 one into it. Auto does so too unless `XIAOHU_NATIVE_NARROW_INTERFACE=0` restores the old rule.
+    fn applies_to_narrow(self, width: u32, height: u32, auto_narrow: bool) -> bool {
+        let active = match self {
+            Self::Auto => auto_narrow,
+            Self::Enabled => true,
+            Self::Disabled => false,
+        };
+        active && width != 0 && u64::from(width) * 9 * 101 < u64::from(height) * 16 * 100
     }
 }
 
@@ -61,7 +66,11 @@ impl Layout {
     }
 
     fn plane(self, width: u32, height: u32) -> (u32, u32) {
-        if self.mode.applies_to_narrow(width, height) {
+        self.plane_with(width, height, narrow_auto_effective(narrow_auto(), HUD_CUSTOM.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    fn plane_with(self, width: u32, height: u32, auto_narrow: bool) -> (u32, u32) {
+        if self.mode.applies_to_narrow(width, height, auto_narrow) {
             // As wide as the engine's own, so that a menu made for all of its width has room; what is taller is there above and below.
             let w = width.max(384_000 / self.percent);
             let h = (u64::from(height) * u64::from(w) + u64::from(width / 2)) / u64::from(width);
@@ -82,6 +91,17 @@ static LAYOUT: std::sync::OnceLock<Layout> = std::sync::OnceLock::new();
 static WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The interface's size if it is narrower than 16:9, its width in the upper half.
 static NARROW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whether the player changed `hud_scale` or `hud_placement` from its default (`settings::load`, before [`fit`]).
+/// While so, Auto leaves narrow outputs on the 16:9 interface so those two keep working; Enabled still reshapes it.
+static HUD_CUSTOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn keep_hud_custom(custom: bool) {
+    HUD_CUSTOM.store(custom, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn narrow_auto_effective(env_on: bool, hud_custom: bool) -> bool {
+    env_on && !hud_custom
+}
 
 /// F1 persists changes for the next process. The engine allocates the buffers only once.
 pub(crate) fn configure(mode: Option<&str>, scale: Option<&str>) {
@@ -105,6 +125,25 @@ pub(crate) fn interface_size(width: u32, height: u32) -> (u32, u32) {
 
 /// The size the block was made for.
 static FITS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// `XIAOHU_NATIVE_NARROW_INTERFACE=0` keeps Auto from giving narrow outputs (16:10, 3:2, 4:3) an interface of their own shape, as before;
+/// `Enabled` still does.
+const NARROW_SWITCH: &str = "XIAOHU_NATIVE_NARROW_INTERFACE";
+
+fn narrow_auto_of(said: Option<&str>) -> bool {
+    !said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn narrow_auto() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = narrow_auto_of(std::env::var(NARROW_SWITCH).ok().as_deref());
+        if !on {
+            tracing::info!("the engine: {NARROW_SWITCH}=0 keeps Auto from reshaping narrow interfaces (Enabled still does)");
+        }
+        on
+    })
+}
 
 /// Whether the interface has a plane of its own at an output of 3840x2160 too, for which the engine by itself draws it into the picture. Generated
 /// pictures and Frame Warp would move it with the scene there; and in another project an RX 6700 XT stopped at that size in 28 of 28 runs with one
@@ -139,6 +178,14 @@ pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
     let sites = super::known(super::places()?.capacities.as_ref(), "the back buffers' block")?.backbuffer_budget;
     let ui = interface_size(width, height);
     let bytes = bytes_for(width, height, ui, apart()).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
+    if ui == INTERFACE
+        && HUD_CUSTOM.load(std::sync::atomic::Ordering::Relaxed)
+        && narrow_auto()
+        && LAYOUT.get().copied().unwrap_or_else(|| Layout::from_menu(None, None)).mode == Mode::Auto
+        && Mode::Auto.applies_to_narrow(width, height, true)
+    {
+        tracing::info!("the engine: Auto kept the 16:9 interface for {width}x{height} because hud_scale or hud_placement was changed (Enabled overrides)");
+    }
     if ui != INTERFACE {
         tracing::info!("Ultrawide: planned interface {}x{} for {width}x{height}", ui.0, ui.1);
     }
@@ -169,7 +216,7 @@ mod tests {
     }
 
     fn plane(w: u32, h: u32, mode: Mode) -> (u32, u32) {
-        Layout { mode, percent: 100 }.plane(w, h)
+        Layout { mode, percent: 100 }.plane_with(w, h, true)
     }
 
     #[test]
@@ -182,25 +229,51 @@ mod tests {
         assert!(!Mode::Auto.applies(1616, 900));
         assert!(Mode::Auto.applies(1617, 900));
         assert!(!Mode::Auto.applies(u32::MAX, u32::MAX));
-        assert_eq!(Layout::from_menu(Some("disabled"), Some("80")).plane(5120, 1440), INTERFACE);
-        assert_eq!(Layout::from_menu(None, None).plane(5120, 1440), (7680, 2160));
-        assert_eq!(Layout::from_menu(Some("enabled"), Some("80")).plane(5120, 1440), (9600, 2700));
-        assert_eq!(Layout::from_menu(Some("auto"), Some("120")).plane(5120, 1440), (6400, 1800));
-        assert_eq!(Layout::from_menu(Some("?"), Some("0")).plane(1366, 768), INTERFACE);
+        assert_eq!(Layout::from_menu(Some("disabled"), Some("80")).plane_with(5120, 1440, true), INTERFACE);
+        assert_eq!(Layout::from_menu(None, None).plane_with(5120, 1440, true), (7680, 2160));
+        assert_eq!(Layout::from_menu(Some("enabled"), Some("80")).plane_with(5120, 1440, true), (9600, 2700));
+        assert_eq!(Layout::from_menu(Some("auto"), Some("120")).plane_with(5120, 1440, true), (6400, 1800));
+        assert_eq!(Layout::from_menu(Some("?"), Some("0")).plane_with(1366, 768, true), INTERFACE);
     }
 
     #[test]
-    fn a_narrow_picture_has_an_interface_of_its_shape_if_it_is_asked_for() {
-        for (w, h, expected) in [(2560, 1600, (3840, 2400)), (1920, 1200, (3840, 2400)), (1920, 1440, (3840, 2880)), (1280, 1024, (3840, 3072))] {
-            assert_eq!(plane(w, h, Mode::Enabled), expected);
-            assert!([Mode::Auto, Mode::Disabled].iter().all(|&mode| plane(w, h, mode) == INTERFACE));
+    fn a_narrow_picture_has_an_interface_of_its_shape_by_default() {
+        for (w, h, expected, mib) in [
+            (1280, 800, (3840, 2400), 80),
+            (1920, 1200, (3840, 2400), 90),
+            (2304, 1440, (3840, 2400), 100),
+            (2560, 1600, (3840, 2400), 104),
+            (2256, 1504, (3840, 2560), 102),
+            (1600, 1200, (3840, 2880), 104),
+            (1920, 1440, (3840, 2880), 110),
+            (1280, 1024, (3840, 3072), 100),
+        ] {
+            assert_eq!(plane(w, h, Mode::Auto), expected, "{w}x{h} auto");
+            assert_eq!(plane(w, h, Mode::Enabled), expected, "{w}x{h} enabled");
+            assert_eq!(plane(w, h, Mode::Disabled), INTERFACE, "{w}x{h} disabled");
+            // With XIAOHU_NATIVE_NARROW_INTERFACE=0 Auto keeps the old squeezed 16:9 plane while Enabled still reshapes it.
+            assert_eq!(Layout { mode: Mode::Auto, percent: 100 }.plane_with(w, h, false), INTERFACE, "{w}x{h} auto off");
+            assert_eq!(Layout { mode: Mode::Enabled, percent: 100 }.plane_with(w, h, false), expected, "{w}x{h} enabled off");
+            assert_eq!(bytes_for(w, h, expected, true), Some(mib << 20), "{w}x{h} bytes");
             assert!(bytes_for(w, h, expected, true) > bytes(w, h));
         }
-        assert_eq!(Layout::from_menu(Some("enabled"), Some("80")).plane(2560, 1600), (4800, 3000));
-        assert_eq!(Layout::from_menu(Some("enabled"), Some("120")).plane(2560, 1600), (3200, 2000));
-        // A rounded 16:9 is none, and neither is a wide one, or nothing at all.
-        for (w, h) in [(1360, 768), (3840, 2160), (0, 0), (0, 1600), (1, u32::MAX)] {
-            assert_eq!(plane(w, h, Mode::Enabled), INTERFACE, "{w}x{h}");
+        assert!(Mode::Auto.applies_to_narrow(1584, 900, true));
+        assert!(!Mode::Auto.applies_to_narrow(1585, 900, true));
+        assert!([None, Some(""), Some("1"), Some("on")].into_iter().all(narrow_auto_of));
+        assert!([Some("0"), Some("off"), Some("FALSE"), Some(" no ")].into_iter().all(|v| !narrow_auto_of(v)));
+        // Custom hud_scale or hud_placement keeps Auto on the 16:9 interface for narrow outputs, while Enabled and ultrawide still reshape.
+        assert!(narrow_auto_effective(true, false));
+        assert!(!narrow_auto_effective(true, true) && !narrow_auto_effective(false, false) && !narrow_auto_effective(false, true));
+        assert_eq!(Layout { mode: Mode::Auto, percent: 100 }.plane_with(1920, 1200, narrow_auto_effective(true, true)), INTERFACE);
+        assert_eq!(Layout { mode: Mode::Enabled, percent: 100 }.plane_with(1920, 1200, narrow_auto_effective(true, true)), (3840, 2400));
+        assert_eq!(Layout { mode: Mode::Auto, percent: 100 }.plane_with(3440, 1440, narrow_auto_effective(true, true)), (5160, 2160));
+        assert_eq!(Layout::from_menu(None, Some("80")).plane_with(2560, 1600, true), (4800, 3000));
+        assert_eq!(Layout::from_menu(None, Some("120")).plane_with(2560, 1600, true), (3200, 2000));
+        // A rounded or exact 16:9 is none (a 16:10 monitor running at 16:9 stays untouched), and neither is a wide one, or nothing at all.
+        for (w, h) in [(1360, 768), (1366, 768), (1920, 1080), (2560, 1440), (3840, 2160), (0, 0), (0, 1600), (1, u32::MAX)] {
+            assert_eq!(plane(w, h, Mode::Auto), INTERFACE, "{w}x{h}");
+            // (One point wide counts as narrow, but no plane of that shape can be made: the size above is the engine's own.)
+            assert!(h == u32::MAX || !Mode::Enabled.applies_to_narrow(w, h, true), "{w}x{h}");
         }
         assert_eq!(plane(5120, 1440, Mode::Enabled), (7680, 2160));
     }
@@ -212,7 +285,7 @@ mod tests {
             assert_eq!(ui, (expected, 2160));
             assert_eq!(bytes_for(w, h, ui, true), Some(mib << 20));
         }
-        for (w, h) in [(3840, 2160), (1920, 1080), (1280, 1024)] {
+        for (w, h) in [(3840, 2160), (2560, 1440), (1920, 1080), (1360, 768)] {
             assert_eq!(plane(w, h, Mode::Auto), INTERFACE);
             assert_eq!(bytes_for(w, h, plane(w, h, Mode::Auto), false), bytes(w, h));
         }

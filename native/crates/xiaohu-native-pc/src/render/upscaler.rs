@@ -289,7 +289,7 @@ pub(crate) fn who() -> Who {
 }
 
 /// Whether that is DLSS; before the engine asks: whether it would be.
-pub(super) fn is_dlss() -> bool {
+pub(crate) fn is_dlss() -> bool {
     let taken = *held(&TAKEN);
     taken.unwrap_or_else(asked).who == Who::Dlss
 }

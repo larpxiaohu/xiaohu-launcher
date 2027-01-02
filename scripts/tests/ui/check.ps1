@@ -60,7 +60,7 @@ $script:Xaml = $gui.Substring($from, $to - $from + 9)
 $oldNames = @{}
 # (From the whole file, not the window alone: the rows of This PC and their buttons are made in code, before the window.)
 foreach ($m in [regex]::Matches($gui, 'x:Name="([A-Za-z0-9_]+)"')) { $oldNames[$m.Groups[1].Value] = $true }
-foreach ($need in 'PrebuildOverlay', 'StatusText', 'RootBorder', 'PlayBtn') { & $check ($oldNames.ContainsKey($need)) "today's window has $need, which the frame uses" }
+foreach ($need in 'PrebuildOverlay', 'StatusText', 'RootBorder', 'PlayBtn', 'UpdateBanner') { & $check ($oldNames.ContainsKey($need)) "today's window has $need, which the frame uses" }
 
 # ---- The frame and the pages, loaded as launcher-gui.ps1 loads them -------------------------------------------------
 if ($Tests) {
@@ -227,9 +227,15 @@ if ($Tests -and $face) {
     else {
         # What every page may take for granted of today's launcher, as stand-ins; the rest is fenced.
         # Today's window, as much of it as the frame itself uses: its status text, its question over the page, its PLAY.
-        $ui = @{ StatusText = (New-Object Windows.Controls.TextBlock); PrebuildOverlay = (New-Object Windows.Controls.Border); PlayBtn = (New-Object Windows.Controls.Button) }
-        $ui.PrebuildOverlay.Visibility = 'Collapsed'
-        $oldRoot = New-Object Windows.Controls.Grid; foreach ($part in $ui.Values) { [void]$oldRoot.Children.Add($part) }
+        $ui = @{
+            StatusText = (New-Object Windows.Controls.TextBlock); PrebuildOverlay = (New-Object Windows.Controls.Border); PlayBtn = (New-Object Windows.Controls.Button)
+            UpdateBanner = (New-Object Windows.Controls.Border); UpdateBannerTitle = (New-Object Windows.Controls.TextBlock); UpdateBannerSub = (New-Object Windows.Controls.TextBlock)
+            UpdateProgressBar = (New-Object Windows.Controls.ProgressBar); UpdateNowBtn = (New-Object Windows.Controls.Button); UpdateLaterBtn = (New-Object Windows.Controls.Button)
+        }
+        $ui.PrebuildOverlay.Visibility = 'Collapsed'; $ui.UpdateBanner.Visibility = 'Collapsed'; $ui.UpdateProgressBar.Visibility = 'Collapsed'
+        $updHost = New-Object Windows.Controls.StackPanel; foreach ($k in 'UpdateBannerTitle', 'UpdateBannerSub', 'UpdateProgressBar', 'UpdateNowBtn', 'UpdateLaterBtn') { [void]$updHost.Children.Add($ui[$k]) }
+        $ui.UpdateBanner.Child = $updHost
+        $oldRoot = New-Object Windows.Controls.Grid; foreach ($k in 'StatusText', 'PrebuildOverlay', 'PlayBtn', 'UpdateBanner') { [void]$oldRoot.Children.Add($ui[$k]) }
         $SupportedLocales = @('en', 'de')
         function Get-PadOpenList($At) { }
         function Invoke-PadPress([string]$Press, $Room) { return ($Press -in 'Up', 'Down', 'Left', 'Right', 'Choose') }
@@ -263,14 +269,76 @@ if ($Tests -and $face) {
                     Write-Host "  page $p at $($size -join 'x'): $(if ($fails.Count -eq $before) { 'its test holds' } else { "$($fails.Count - $before) FAILED" })$(if ($NuFencedCalls.Count) { "; reached the fence $($NuFencedCalls.Count) times ($((@($NuFencedCalls | Select-Object -Unique -First 6)) -join '; '))" })"
                 }
             }
+            function Find-NuBrokenWords($Root) {
+                $bad = New-Object System.Collections.ArrayList
+                $stack = New-Object System.Collections.Stack
+                $stack.Push($Root)
+                while ($stack.Count -gt 0) {
+                    $el = $stack.Pop()
+                    if (-not $el) { continue }
+                    if ($el -is [Windows.UIElement] -and $el.Visibility -ne [Windows.Visibility]::Visible) { continue }
+                    if ($el -is [Windows.Controls.Primitives.TextBoxBase] -or $el -is [Windows.Controls.ComboBox]) { continue }
+                    if ($el -is [Windows.Controls.TextBlock]) {
+                        $txt = [string]$el.Text
+                        $avail = [double]$el.ActualWidth - [double]$el.Padding.Left - [double]$el.Padding.Right
+                        if ($txt -and $avail -gt 0 -and $el.TextWrapping -ne [Windows.TextWrapping]::NoWrap -and $el.TextTrimming -eq [Windows.TextTrimming]::None) {
+                            $tf = New-Object Windows.Media.Typeface($el.FontFamily, $el.FontStyle, $el.FontWeight, $el.FontStretch)
+                            foreach ($tok in ($txt -split '[\s-]+')) {
+                                $w = $tok.Trim('.,:;!?()[]''"')
+                                if ($w.Length -lt 2 -or $w -match '[_/\\:]') { continue }
+                                $ft = New-Object Windows.Media.FormattedText($w, [Globalization.CultureInfo]::InvariantCulture, [Windows.FlowDirection]::LeftToRight, $tf, $el.FontSize, [Windows.Media.Brushes]::Black)
+                                if ($ft.Width -gt ($avail + 1.5)) {
+                                    $nm = if ($el.Name) { $el.Name } else { 'TextBlock' }
+                                    [void]$bad.Add("$nm='$w' ($([Math]::Round($ft.Width))px>$([Math]::Round($avail))px)")
+                                    break
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    $n = [Windows.Media.VisualTreeHelper]::GetChildrenCount($el)
+                    for ($i = 0; $i -lt $n; $i++) { $stack.Push([Windows.Media.VisualTreeHelper]::GetChild($el, $i)) }
+                }
+                return @($bad)
+            }
             foreach ($p in $pages) {
                 if (-not (Get-Command "Get-Nu${p}Shots" -ErrorAction SilentlyContinue)) { continue }
                 $state = (Get-Variable -Scope Script -Name "Nu${p}State").Value
                 foreach ($shot in @(& "Get-Nu${p}Shots")) {
                     $wasFacts = $state['Facts']
-                    try { Show-NuPage $p; if ($shot.Set) { & $shot.Set }; Update-NuPage $p; Set-NuLayout 1200 800; & $check (-not $script:NuState.Errors.ContainsKey($p)) "page ${p}: the state '$($shot.Name)' can be drawn ($($script:NuState.Errors[$p]))" }
+                    try {
+                        Show-NuPage $p; if ($shot.Set) { & $shot.Set }; Update-NuPage $p; Set-NuLayout 1200 800
+                        & $check (-not $script:NuState.Errors.ContainsKey($p)) "page ${p}: the state '$($shot.Name)' can be drawn ($($script:NuState.Errors[$p]))"
+                        $broken = @(Find-NuBrokenWords $script:NuRoot)
+                        & $check (-not $broken.Count) "page ${p}: the state '$($shot.Name)' breaks no word in half ($($broken -join '; '))"
+                    }
                     catch { & $check $false "page ${p}: the state '$($shot.Name)' can be drawn ($($_.Exception.Message))" }
-                    finally { $state['Facts'] = $wasFacts; $script:NuState.Errors = @{}; try { Hide-NuAsk } catch { } }
+                    finally { $state['Facts'] = $wasFacts; $script:NuState.ForceAdvanced = $false; $script:NuMode = 'simple'; $script:NuState.ModeStamp = ''; try { Sync-NuModeUi } catch { }; $script:NuState.Errors = @{}; try { Hide-NuAsk } catch { } }
+                }
+            }
+            # Long German and Russian names on Advanced Play quick controls must never break inside a word (1200x800 and 960x520).
+            if ($nu.NuPlayAdvScaleName -and $nu.NuPlayAdvRaysName -and $nu.NuPlayAdvFgName -and $nu.NuPlayAdvCapName) {
+                $wasN = @($nu.NuPlayAdvScaleName.Text, $nu.NuPlayAdvRaysName.Text, $nu.NuPlayAdvFgName.Text, $nu.NuPlayAdvCapName.Text)
+                try {
+                    Show-NuPage 'Play'
+                    $script:NuState.ForceAdvanced = $true; $script:NuMode = 'advanced'; $script:NuState.ModeStamp = ''; Sync-NuModeUi
+                    Update-NuPage 'Play'
+                    $longDeRu = @(
+                        @("Sch$([char]0xE4)rfe", 'Raytracing', "Zus$([char]0xE4)tzliche Bilder", 'FPS-Limit'),
+                        @("$([char]0x041C)$([char]0x0430)$([char]0x0441)$([char]0x0448)$([char]0x0442)$([char]0x0430)$([char]0x0431)$([char]0x0438)$([char]0x0440)$([char]0x043E)$([char]0x0432)$([char]0x0430)$([char]0x043D)$([char]0x0438)$([char]0x0435)", "$([char]0x0422)$([char]0x0440)$([char]0x0430)$([char]0x0441)$([char]0x0441)$([char]0x0438)$([char]0x0440)$([char]0x043E)$([char]0x0432)$([char]0x043A)$([char]0x0430) $([char]0x043B)$([char]0x0443)$([char]0x0447)$([char]0x0435)$([char]0x0439)", "$([char]0x0414)$([char]0x043E)$([char]0x043F)$([char]0x043E)$([char]0x043B)$([char]0x043D)$([char]0x0438)$([char]0x0442)$([char]0x0435)$([char]0x043B)$([char]0x044C)$([char]0x043D)$([char]0x044B)$([char]0x0435) $([char]0x043A)$([char]0x0430)$([char]0x0434)$([char]0x0440)$([char]0x044B)", "$([char]0x041E)$([char]0x0433)$([char]0x0440)$([char]0x0430)$([char]0x043D)$([char]0x0438)$([char]0x0447)$([char]0x0435)$([char]0x043D)$([char]0x0438)$([char]0x0435) $([char]0x043A)$([char]0x0430)$([char]0x0434)$([char]0x0440)$([char]0x043E)$([char]0x0432)")
+                    )
+                    $longBad = @()
+                    foreach ($set in $longDeRu) {
+                        $nu.NuPlayAdvScaleName.Text = $set[0]; $nu.NuPlayAdvRaysName.Text = $set[1]; $nu.NuPlayAdvFgName.Text = $set[2]; $nu.NuPlayAdvCapName.Text = $set[3]
+                        foreach ($sz in @(1200, 800), @(960, 520)) {
+                            Set-NuLayout $sz[0] $sz[1]
+                            $longBad += @(Find-NuBrokenWords $nu.NuPlayAdvQuickGrid)
+                        }
+                    }
+                    & $check (-not $longBad.Count) "page Play (Advanced): long German and Russian quick-control names break no word in half ($($longBad -join '; '))"
+                } finally {
+                    $nu.NuPlayAdvScaleName.Text = $wasN[0]; $nu.NuPlayAdvRaysName.Text = $wasN[1]; $nu.NuPlayAdvFgName.Text = $wasN[2]; $nu.NuPlayAdvCapName.Text = $wasN[3]
+                    $script:NuState.ForceAdvanced = $false; $script:NuMode = 'simple'; $script:NuState.ModeStamp = ''; try { Sync-NuModeUi } catch { }
                 }
             }
         } catch { & $check $false "the tests ran to their end ($($_.Exception.Message), line $($_.InvocationInfo.ScriptLineNumber))" }
@@ -305,7 +373,7 @@ if ($Pictures -and $face) {
         foreach ($shot in @(if (Get-Command "Get-Nu${p}Shots" -ErrorAction SilentlyContinue) { & "Get-Nu${p}Shots" })) {
             try { Show-NuPage $p; if ($shot.Set) { & $shot.Set }; Update-NuPage $p; Set-NuLayout $Width $Height; Save-VisualToPng $script:NuRoot $Width $Height 1 (Join-Path $Pictures "$($p.ToLowerInvariant())-$($shot.Name).png") }
             catch { & $check $false "page ${p}: the picture '$($shot.Name)' ($($_.Exception.Message))" }
-            finally { $state['Facts'] = $null; try { Hide-NuAsk } catch { } }
+            finally { $state['Facts'] = $null; $script:NuState.ForceAdvanced = $false; $script:NuMode = 'simple'; $script:NuState.ModeStamp = ''; try { Sync-NuModeUi } catch { }; try { Hide-NuAsk } catch { } }
         }
     }
 }

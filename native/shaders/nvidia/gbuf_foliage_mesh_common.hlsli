@@ -24,6 +24,10 @@
 #include "host_forms.hlsli"
 #include "list_words.hlsli"
 
+#if defined(XIAOHU_TRUNK_FAR_WIND) && !defined(XIAOHU_GROUP_VOTE)
+#define XIAOHU_TRUNK_FAR_WIND_ACTIVE 1
+#endif
+
 XIAOHU_USER_DATA(ud, 5)
 
 XIAOHU_TABLE_LISTS(table_lists)
@@ -874,33 +878,129 @@ float3 eval_foliage_displacement(
     float  baseV,
     uint   rand2Bits,
     float  fadeStart,
-    float  fadeInvRange)
+    float  fadeInvRange
+#ifdef XIAOHU_TRUNK_FAR_WIND_ACTIVE
+    , bool farWindOn
+    , uint instIdx
+#endif
+)
 {
+    float fade     = eval_distance_fade(ctx, instRelTrans, fadeStart, fadeInvRange);
+#ifdef XIAOHU_TRUNK_FAR_WIND_ACTIVE
+    // When fade == 0.0f, the final blend `mad(disp - trunkDisp, 0.0f, trunkDisp)` discards the
+    // entire branch hierarchy and vertex rig bend (for finite `disp`), so only root trunk sway
+    // (`worldWind2`) contributes. Also deduplicate wave-uniform wind-field and mask-tile samples.
+    bool trunkOnly   = farWindOn && (fade == 0.0f);
+    bool uniformInst = farWindOn && WaveActiveAllEqual(instIdx) && WaveActiveAllEqual(usePrev ? 1u : 0u);
+    float windMask   = 0.0f;
+    if (!trunkOnly)
+    {
+        if (uniformInst)
+        {
+            if (WaveIsFirstLane())
+            {
+                windMask = sample_wind_mask_tile(ctx, instRelTrans.xy);
+            }
+            windMask = WaveReadLaneFirst(windMask);
+        }
+        else
+        {
+            windMask = sample_wind_mask_tile(ctx, instRelTrans.xy);
+        }
+    }
+    float invMask  = 1.0f - windMask;
+#else
     float windMask = sample_wind_mask_tile(ctx, instRelTrans.xy);
     float invMask  = 1.0f - windMask;
-    float fade     = eval_distance_fade(ctx, instRelTrans, fadeStart, fadeInvRange);
+#endif
 
     float rootH08 = mad(ctx.rootRigHeight, 0.8f, 0.0f);
     float3 samplePos1 = mad(rootH08, instRowZ, instRelTrans) - ctx.windOrigin;
     float3 samplePos2 = mad(ctx.rootRigHeight, instRowZ, instRelTrans) - ctx.windOrigin;
     float3 worldWind1 = float3(0.0f, 0.0f, 0.0f);
     float3 worldWind2 = float3(0.0f, 0.0f, 0.0f);
-    uint numWindEvals = (fade < 1.0f) ? 2u : 1u;
-    [loop]
-    for (uint wi = 0u; wi < numWindEvals; ++wi)
+#ifdef XIAOHU_TRUNK_FAR_WIND_ACTIVE
+    if (uniformInst)
     {
-        bool evalPrev = (wi == 0u) && usePrev;
-        float3 sPos   = (wi == 0u) ? samplePos1 : samplePos2;
-        float3 wVec   = eval_wind_field(ctx, sPos, evalPrev);
-        float  wScale = raw_f1(ctx.windStateBuf, (evalPrev ? 0x2a8u : 0x0u) + 0x118u);
-        wVec = lmul3(wVec, float3(wScale, wScale, wScale));
-        if (wi == 0u)
+        if (trunkOnly)
         {
-            worldWind1 = wVec;
+            float3 w2 = float3(0.0f, 0.0f, 0.0f);
+            if (WaveIsFirstLane())
+            {
+                float3 wVec   = eval_wind_field(ctx, samplePos2, false);
+                float  wScale = raw_f1(ctx.windStateBuf, 0x118u);
+                w2 = lmul3(wVec, float3(wScale, wScale, wScale));
+            }
+            worldWind2 = WaveReadLaneFirst(w2);
+        }
+        else if (fade < 1.0f)
+        {
+            // Evaluate samplePos1 and samplePos2 in parallel on two active lanes and broadcast.
+            uint lane       = WaveGetLaneIndex();
+            uint firstLane  = WaveReadLaneFirst(lane);
+            uint secondLane = WaveActiveMin((lane > firstLane) ? lane : 64u);
+            if (secondLane < 64u)
+            {
+                float3 wVec = float3(0.0f, 0.0f, 0.0f);
+                if (lane == firstLane || lane == secondLane)
+                {
+                    bool   evalPrev = (lane == firstLane) && usePrev;
+                    float3 sPos     = (lane == firstLane) ? samplePos1 : samplePos2;
+                    wVec            = eval_wind_field(ctx, sPos, evalPrev);
+                    float  wScale   = raw_f1(ctx.windStateBuf, (evalPrev ? 0x2a8u : 0x0u) + 0x118u);
+                    wVec            = lmul3(wVec, float3(wScale, wScale, wScale));
+                }
+                worldWind1 = WaveReadLaneAt(wVec, firstLane);
+                worldWind2 = WaveReadLaneAt(wVec, secondLane);
+            }
+            else
+            {
+                float3 wVec1   = eval_wind_field(ctx, samplePos1, usePrev);
+                float  wScale1 = raw_f1(ctx.windStateBuf, (usePrev ? 0x2a8u : 0x0u) + 0x118u);
+                worldWind1     = lmul3(wVec1, float3(wScale1, wScale1, wScale1));
+                float3 wVec2   = eval_wind_field(ctx, samplePos2, false);
+                float  wScale2 = raw_f1(ctx.windStateBuf, 0x118u);
+                worldWind2     = lmul3(wVec2, float3(wScale2, wScale2, wScale2));
+            }
         }
         else
         {
-            worldWind2 = wVec;
+            float3 w1 = float3(0.0f, 0.0f, 0.0f);
+            if (WaveIsFirstLane())
+            {
+                float3 wVec   = eval_wind_field(ctx, samplePos1, usePrev);
+                float  wScale = raw_f1(ctx.windStateBuf, (usePrev ? 0x2a8u : 0x0u) + 0x118u);
+                w1 = lmul3(wVec, float3(wScale, wScale, wScale));
+            }
+            worldWind1 = WaveReadLaneFirst(w1);
+        }
+    }
+    else if (trunkOnly)
+    {
+        float3 wVec   = eval_wind_field(ctx, samplePos2, false);
+        float  wScale = raw_f1(ctx.windStateBuf, 0x118u);
+        worldWind2 = lmul3(wVec, float3(wScale, wScale, wScale));
+    }
+    else
+#endif
+    {
+        uint numWindEvals = (fade < 1.0f) ? 2u : 1u;
+        [loop]
+        for (uint wi = 0u; wi < numWindEvals; ++wi)
+        {
+            bool evalPrev = (wi == 0u) && usePrev;
+            float3 sPos   = (wi == 0u) ? samplePos1 : samplePos2;
+            float3 wVec   = eval_wind_field(ctx, sPos, evalPrev);
+            float  wScale = raw_f1(ctx.windStateBuf, (evalPrev ? 0x2a8u : 0x0u) + 0x118u);
+            wVec = lmul3(wVec, float3(wScale, wScale, wScale));
+            if (wi == 0u)
+            {
+                worldWind1 = wVec;
+            }
+            else
+            {
+                worldWind2 = wVec;
+            }
         }
     }
 
@@ -910,153 +1010,159 @@ float3 eval_foliage_displacement(
     float invX = select(lenSqX > 0.0f, rsqrt(lenSqX), 0.0f);
     float invY = select(lenSqY > 0.0f, rsqrt(lenSqY), 0.0f);
     float invZ = select(lenSqZ > 0.0f, rsqrt(lenSqZ), 0.0f);
-    float3 localWind1 = float3(
-        select(lenSqX > 0.0f, lmul(dot3_xyz(worldWind1, instRowX), invX), 0.0f),
-        select(lenSqY > 0.0f, lmul(dot3_xyz(worldWind1, instRowY), invY), 0.0f),
-        select(lenSqZ > 0.0f, lmul(dot3_xyz(worldWind1, instRowZ), invZ), 0.0f)
-    );
-
-    float rigT = saturate(dot3_yxz(localPos - rigOrig, rigAxis));
-    uint levelCount = rigW0 & 0xffu;
-
-    float w1LenSq = dot3_xyz(localWind1, localWind1);
-    float w1Len   = sqrt(w1LenSq);
-    float invW1   = rsqrt(w1LenSq);
-    float3 w1Dir  = (w1Len > EPS_SMALL) ? lmul3(localWind1, float3(invW1, invW1, invW1)) : float3(0.0f, 0.0f, 0.0f);
-
-    float3 R0 = float3(1.0f, 0.0f, 0.0f);
-    float3 R1 = float3(0.0f, 1.0f, 0.0f);
-    float3 R2 = float3(0.0f, 0.0f, 1.0f);
     float3 disp = float3(0.0f, 0.0f, 0.0f);
-    uint curSeed = rand2Bits;
-
-    float timeCycles = lmul(usePrev ? ctx.prevTime : ctx.currTime, INV_2PI);
-    Texture1D<float4> tex1d = ResourceDescriptorHeap[ctx.tex1dCurve];
     Texture2D<float4> tex2dN = ResourceDescriptorHeap[ctx.tex2dNoise];
-    SamplerState smp65 = SamplerDescriptorHeap[65];
     SamplerState smp67 = SamplerDescriptorHeap[67];
 
-    // 1. Hierarchical branch bending loop (0..levelCount-1)
-    if (levelCount != 0u)
+#ifdef XIAOHU_TRUNK_FAR_WIND_ACTIVE
+    if (!trunkOnly)
+#endif
     {
-        float leafRigT0 = f16tof32(rigW12 & 0xffffu);
+        float3 localWind1 = float3(
+            select(lenSqX > 0.0f, lmul(dot3_xyz(worldWind1, instRowX), invX), 0.0f),
+            select(lenSqY > 0.0f, lmul(dot3_xyz(worldWind1, instRowY), invY), 0.0f),
+            select(lenSqZ > 0.0f, lmul(dot3_xyz(worldWind1, instRowZ), invZ), 0.0f)
+        );
 
-        [loop]
-        for (uint lvl = 0u; lvl < levelCount; ++lvl)
+        float rigT = saturate(dot3_yxz(localPos - rigOrig, rigAxis));
+        uint levelCount = rigW0 & 0xffu;
+
+        float w1LenSq = dot3_xyz(localWind1, localWind1);
+        float w1Len   = sqrt(w1LenSq);
+        float invW1   = rsqrt(w1LenSq);
+        float3 w1Dir  = (w1Len > EPS_SMALL) ? lmul3(localWind1, float3(invW1, invW1, invW1)) : float3(0.0f, 0.0f, 0.0f);
+
+        float3 R0 = float3(1.0f, 0.0f, 0.0f);
+        float3 R1 = float3(0.0f, 1.0f, 0.0f);
+        float3 R2 = float3(0.0f, 0.0f, 1.0f);
+        uint curSeed = rand2Bits;
+
+        float timeCycles = lmul(usePrev ? ctx.prevTime : ctx.currTime, INV_2PI);
+        Texture1D<float4> tex1d = ResourceDescriptorHeap[ctx.tex1dCurve];
+        SamplerState smp65 = SamplerDescriptorHeap[65];
+
+        // 1. Hierarchical branch bending loop (0..levelCount-1)
+        if (levelCount != 0u)
         {
-            uint bIdx = get_rig_byte(parentRigs, lvl);
-            uint bOff = bIdx * 80u;
-            uint4  bHdr0 = raw_u4(ctx.rigBuf, bOff + 0u);  // bW0, _, _, bW12
-            uint4  bHdr1 = raw_u4(ctx.rigBuf, bOff + 16u); // bW16, bW20, bW24, bW28
-            float4 bAx0  = raw_f4(ctx.rigBuf, bOff + 32u); // bAxA.xyz, bAxB.x
-            float2 bAx1  = raw_f2(ctx.rigBuf, bOff + 48u); // bAxB.yz
+            float leafRigT0 = f16tof32(rigW12 & 0xffffu);
 
-            uint   bW0  = bHdr0.x;
-            uint   bW12 = bHdr0.w;
-            uint   bW16 = bHdr1.x;
-            uint   bW20 = bHdr1.y;
-            uint   bW24 = bHdr1.z;
-            float  bW28 = asfloat(bHdr1.w);
-            float3 bAxA = bAx0.xyz;
-            float3 bAxB = float3(bAx0.w, bAx1);
-
-            float tVal = leafRigT0;
-            if (lvl + 1u < levelCount)
+            [loop]
+            for (uint lvl = 0u; lvl < levelCount; ++lvl)
             {
-                uint nextIdx = get_rig_byte(parentRigs, lvl + 1u);
-                tVal = f16tof32(raw_u1(ctx.rigBuf, nextIdx * 80u + 12u) & 0xffffu);
+                uint bIdx = get_rig_byte(parentRigs, lvl);
+                uint bOff = bIdx * 80u;
+                uint4  bHdr0 = raw_u4(ctx.rigBuf, bOff + 0u);  // bW0, _, _, bW12
+                uint4  bHdr1 = raw_u4(ctx.rigBuf, bOff + 16u); // bW16, bW20, bW24, bW28
+                float4 bAx0  = raw_f4(ctx.rigBuf, bOff + 32u); // bAxA.xyz, bAxB.x
+                float2 bAx1  = raw_f2(ctx.rigBuf, bOff + 48u); // bAxB.yz
+
+                uint   bW0  = bHdr0.x;
+                uint   bW12 = bHdr0.w;
+                uint   bW16 = bHdr1.x;
+                uint   bW20 = bHdr1.y;
+                uint   bW24 = bHdr1.z;
+                float  bW28 = asfloat(bHdr1.w);
+                float3 bAxA = bAx0.xyz;
+                float3 bAxB = float3(bAx0.w, bAx1);
+
+                float tVal = leafRigT0;
+                if (lvl + 1u < levelCount)
+                {
+                    uint nextIdx = get_rig_byte(parentRigs, lvl + 1u);
+                    tVal = f16tof32(raw_u1(ctx.rigBuf, nextIdx * 80u + 12u) & 0xffffu);
+                }
+
+                float bLen    = max(f16tof32(bW0 >> 16u), EPS_SMALL);
+                uint curveIdx = (bW0 >> 8u) & 7u;
+                float fadeAmt = mad(f16tof32(bW12 >> 16u), fade, 0.0f);
+                float lvlMask = (lvl == 0u) ? invMask : 1.0f;
+
+                float spdLo = f16tof32(bW16 & 0xffffu);
+                float spdHi = f16tof32(bW16 >> 16u);
+                float spdSpan = spdHi - spdLo;
+                float spdU = saturate(lmul(w1Len - spdLo, ieee_rcp(spdSpan)));
+                float curveR = tex1d.SampleLevel(smp65, spdU, 0.0f).x;
+                float amp = lmul(fadeAmt, curveR);
+
+                float turbLo = f16tof32(bW24 & 0xffffu);
+                float turbHi = f16tof32(bW24 >> 16u);
+                float turbAmp = mad(amp, turbHi - turbLo, turbLo);
+                float windAmp = lmul(amp, bW28);
+
+                float freq0 = lmul(mad(f16tof32(bW20 & 0xffffu), CENTI, 0.0f), timeCycles);
+                float freq1 = lmul(mad(f16tof32(bW20 >> 16u), CENTI, 0.0f), timeCycles);
+
+                float2 uvB, rDir;
+                prng_branch_uv(curSeed + bIdx, baseU, baseV, uvB, rDir, curSeed);
+                float2 n1 = tex2dN.SampleLevel(smp67, mad(freq0, rDir, uvB), 0.0f).xy;
+                float2 n0 = tex2dN.SampleLevel(smp67, mad(freq1, rDir, uvB), 0.0f).xy;
+
+                float3 A = float3(dot3_xyz(R0, bAxA), dot3_xyz(R1, bAxA), dot3_xyz(R2, bAxA));
+                float3 B = float3(dot3_xyz(R0, bAxB), dot3_xyz(R1, bAxB), dot3_xyz(R2, bAxB));
+                float3 C = cross_exact(A, B);
+
+                float swayA = mad(dot3_yxz(A, w1Dir), windAmp, lmul(mad((n0.x - n1.x) * 2.0f, amp, mad(n1.x, 2.0f, -1.0f)), turbAmp));
+                float swayB = mad(dot3_yxz(B, w1Dir), windAmp, lmul(mad((n0.y - n1.y) * 2.0f, amp, mad(n1.y, 2.0f, -1.0f)), turbAmp));
+
+                float sA, sB;
+                float3 bDisp = eval_cantilever_disp(A, B, C, tVal, bLen, curveIdx, swayA, swayB, sA, sB);
+                disp = mad(bDisp, lvlMask, disp);
+
+                // Rotate accumulated frame R for child levels
+                float3 rawNA = mad(-sA, C, A);
+                float3 rawNB = mad(-sB, C, B);
+                float3 rawNC = mad(sB, B, mad(sA, A, C));
+                float invNA = rsqrt(dot3_yxz(rawNA, rawNA));
+                float invNB = rsqrt(dot3_yxz(rawNB, rawNB));
+                float invNC = rsqrt(dot3_yxz(rawNC, rawNC));
+                float3 nA = lmul3(rawNA, float3(invNA, invNA, invNA));
+                float3 nB = lmul3(rawNB, float3(invNB, invNB, invNB));
+                float3 nC = lmul3(rawNC, float3(invNC, invNC, invNC));
+                R0 = float3(nA.x, nB.x, nC.x);
+                R1 = float3(nA.y, nB.y, nC.y);
+                R2 = float3(nA.z, nB.z, nC.z);
             }
+        }
 
-            float bLen    = max(f16tof32(bW0 >> 16u), EPS_SMALL);
-            uint curveIdx = (bW0 >> 8u) & 7u;
-            float fadeAmt = mad(f16tof32(bW12 >> 16u), fade, 0.0f);
-            float lvlMask = (lvl == 0u) ? invMask : 1.0f;
+        // 2. Vertex's own rig level bend (accumulated frame R and rigT)
+        {
+            float leafMask = (levelCount == 0u) ? invMask : 1.0f;
+            float rLen     = max(f16tof32(rigW0 >> 16u), EPS_SMALL);
+            uint  curveIdx = (rigW0 >> 8u) & 7u;
+            float fadeAmt  = mad(f16tof32(rigW12 >> 16u), fade, 0.0f);
 
-            float spdLo = f16tof32(bW16 & 0xffffu);
-            float spdHi = f16tof32(bW16 >> 16u);
+            float spdLo = f16tof32(rigW16 & 0xffffu);
+            float spdHi = f16tof32(rigW16 >> 16u);
             float spdSpan = spdHi - spdLo;
             float spdU = saturate(lmul(w1Len - spdLo, ieee_rcp(spdSpan)));
             float curveR = tex1d.SampleLevel(smp65, spdU, 0.0f).x;
             float amp = lmul(fadeAmt, curveR);
 
-            float turbLo = f16tof32(bW24 & 0xffffu);
-            float turbHi = f16tof32(bW24 >> 16u);
+            float turbLo = f16tof32(rigW24 & 0xffffu);
+            float turbHi = f16tof32(rigW24 >> 16u);
             float turbAmp = mad(amp, turbHi - turbLo, turbLo);
-            float windAmp = lmul(amp, bW28);
+            float windAmp = lmul(amp, rigW28);
 
-            float freq0 = lmul(mad(f16tof32(bW20 & 0xffffu), CENTI, 0.0f), timeCycles);
-            float freq1 = lmul(mad(f16tof32(bW20 >> 16u), CENTI, 0.0f), timeCycles);
+            float freq0 = lmul(mad(f16tof32(rigW20 & 0xffffu), CENTI, 0.0f), timeCycles);
+            float freq1 = lmul(mad(f16tof32(rigW20 >> 16u), CENTI, 0.0f), timeCycles);
 
             float2 uvB, rDir;
-            prng_branch_uv(curSeed + bIdx, baseU, baseV, uvB, rDir, curSeed);
-            float2 n1 = tex2dN.SampleLevel(smp67, mad(freq0, rDir, uvB), 0.0f).xy;
-            float2 n0 = tex2dN.SampleLevel(smp67, mad(freq1, rDir, uvB), 0.0f).xy;
+            uint unusedSeed;
+            prng_branch_uv(curSeed + rigIdx, baseU, baseV, uvB, rDir, unusedSeed);
+            float2 n0 = tex2dN.SampleLevel(smp67, mad(freq0, rDir, uvB), 0.0f).xy;
+            float2 n1 = tex2dN.SampleLevel(smp67, mad(freq1, rDir, uvB), 0.0f).xy;
 
-            float3 A = float3(dot3_xyz(R0, bAxA), dot3_xyz(R1, bAxA), dot3_xyz(R2, bAxA));
-            float3 B = float3(dot3_xyz(R0, bAxB), dot3_xyz(R1, bAxB), dot3_xyz(R2, bAxB));
+            float3 A = float3(dot3_xyz(R0, rigAxA), dot3_xyz(R1, rigAxA), dot3_xyz(R2, rigAxA));
+            float3 B = float3(dot3_xyz(R0, rigAxB), dot3_xyz(R1, rigAxB), dot3_xyz(R2, rigAxB));
             float3 C = cross_exact(A, B);
 
-            float swayA = mad(dot3_yxz(A, w1Dir), windAmp, lmul(mad((n0.x - n1.x) * 2.0f, amp, mad(n1.x, 2.0f, -1.0f)), turbAmp));
-            float swayB = mad(dot3_yxz(B, w1Dir), windAmp, lmul(mad((n0.y - n1.y) * 2.0f, amp, mad(n1.y, 2.0f, -1.0f)), turbAmp));
+            float swayA = mad(dot3_yxz(A, w1Dir), windAmp, lmul(mad((n1.x - n0.x) * 2.0f, amp, mad(n0.x, 2.0f, -1.0f)), turbAmp));
+            float swayB = mad(dot3_yxz(B, w1Dir), windAmp, lmul(mad((n1.y - n0.y) * 2.0f, amp, mad(n0.y, 2.0f, -1.0f)), turbAmp));
 
             float sA, sB;
-            float3 bDisp = eval_cantilever_disp(A, B, C, tVal, bLen, curveIdx, swayA, swayB, sA, sB);
-            disp = mad(bDisp, lvlMask, disp);
-
-            // Rotate accumulated frame R for child levels
-            float3 rawNA = mad(-sA, C, A);
-            float3 rawNB = mad(-sB, C, B);
-            float3 rawNC = mad(sB, B, mad(sA, A, C));
-            float invNA = rsqrt(dot3_yxz(rawNA, rawNA));
-            float invNB = rsqrt(dot3_yxz(rawNB, rawNB));
-            float invNC = rsqrt(dot3_yxz(rawNC, rawNC));
-            float3 nA = lmul3(rawNA, float3(invNA, invNA, invNA));
-            float3 nB = lmul3(rawNB, float3(invNB, invNB, invNB));
-            float3 nC = lmul3(rawNC, float3(invNC, invNC, invNC));
-            R0 = float3(nA.x, nB.x, nC.x);
-            R1 = float3(nA.y, nB.y, nC.y);
-            R2 = float3(nA.z, nB.z, nC.z);
+            float3 rDisp = eval_cantilever_disp(A, B, C, rigT, rLen, curveIdx, swayA, swayB, sA, sB);
+            disp = mad(rDisp, leafMask, disp);
         }
-    }
-
-    // 2. Vertex's own rig level bend (accumulated frame R and rigT)
-    {
-        float leafMask = (levelCount == 0u) ? invMask : 1.0f;
-        float rLen     = max(f16tof32(rigW0 >> 16u), EPS_SMALL);
-        uint  curveIdx = (rigW0 >> 8u) & 7u;
-        float fadeAmt  = mad(f16tof32(rigW12 >> 16u), fade, 0.0f);
-
-        float spdLo = f16tof32(rigW16 & 0xffffu);
-        float spdHi = f16tof32(rigW16 >> 16u);
-        float spdSpan = spdHi - spdLo;
-        float spdU = saturate(lmul(w1Len - spdLo, ieee_rcp(spdSpan)));
-        float curveR = tex1d.SampleLevel(smp65, spdU, 0.0f).x;
-        float amp = lmul(fadeAmt, curveR);
-
-        float turbLo = f16tof32(rigW24 & 0xffffu);
-        float turbHi = f16tof32(rigW24 >> 16u);
-        float turbAmp = mad(amp, turbHi - turbLo, turbLo);
-        float windAmp = lmul(amp, rigW28);
-
-        float freq0 = lmul(mad(f16tof32(rigW20 & 0xffffu), CENTI, 0.0f), timeCycles);
-        float freq1 = lmul(mad(f16tof32(rigW20 >> 16u), CENTI, 0.0f), timeCycles);
-
-        float2 uvB, rDir;
-        uint unusedSeed;
-        prng_branch_uv(curSeed + rigIdx, baseU, baseV, uvB, rDir, unusedSeed);
-        float2 n0 = tex2dN.SampleLevel(smp67, mad(freq0, rDir, uvB), 0.0f).xy;
-        float2 n1 = tex2dN.SampleLevel(smp67, mad(freq1, rDir, uvB), 0.0f).xy;
-
-        float3 A = float3(dot3_xyz(R0, rigAxA), dot3_xyz(R1, rigAxA), dot3_xyz(R2, rigAxA));
-        float3 B = float3(dot3_xyz(R0, rigAxB), dot3_xyz(R1, rigAxB), dot3_xyz(R2, rigAxB));
-        float3 C = cross_exact(A, B);
-
-        float swayA = mad(dot3_yxz(A, w1Dir), windAmp, lmul(mad((n1.x - n0.x) * 2.0f, amp, mad(n0.x, 2.0f, -1.0f)), turbAmp));
-        float swayB = mad(dot3_yxz(B, w1Dir), windAmp, lmul(mad((n1.y - n0.y) * 2.0f, amp, mad(n0.y, 2.0f, -1.0f)), turbAmp));
-
-        float sA, sB;
-        float3 rDisp = eval_cantilever_disp(A, B, C, rigT, rLen, curveIdx, swayA, swayB, sA, sB);
-        disp = mad(rDisp, leafMask, disp);
     }
 
     // 3. Distance LOD fallback: blend with single-level root trunk sway when fade < 1.0
@@ -1139,7 +1245,11 @@ float3 eval_foliage_displacement(
         float sA, sB;
         float3 trunkDisp = eval_cantilever_disp(rAxA, rAxB, C, rootT, rLen, curveIdx, swayA, swayB, sA, sB);
 
+#ifdef XIAOHU_TRUNK_FAR_WIND_ACTIVE
+        disp = trunkOnly ? trunkDisp : mad(disp - trunkDisp, fade, trunkDisp);
+#else
         disp = mad(disp - trunkDisp, fade, trunkDisp);
+#endif
     }
 
     return disp;
@@ -1240,7 +1350,13 @@ void main(
 {
     uint gid = gid3.x;
 #ifndef FOLIAGE_VOTE
+#ifdef XIAOHU_TRUNK_FAR_WIND_ACTIVE
+    uint trunkWindWord = ud[4].y;
+    bool trunkFarWindOn = (trunkWindWord & 1u) != 0u;
+    uint udShift = XIAOHU_HOST_ZERO(trunkWindWord >> 1u);
+#else
     uint udShift = XIAOHU_HOST_ZERO(ud[4].y);
+#endif
 #else
     uint udShift = XIAOHU_VOTE_ZERO(ud[4].y);
 #endif
@@ -1929,7 +2045,24 @@ void main(
             float3 rigAxis = r4.yzw;
 
             // Rolled 1- or 2-pass loop (Pass 0 = current frame, Pass 1 = previous frame if enabled)
+#ifdef XIAOHU_TRUNK_FAR_WIND_ACTIVE
+            // When farWindOn && currFade == 0.0f and prev/curr instance transforms match bit-for-bit,
+            // Pass 1 evaluates root trunk sway with identical currTime, evalPrev=false, unskinned
+            // localPos, and transform inputs, so prevDisp == currDisp bit-for-bit.
+            bool reusePrevTrunk = false;
+            if (trunkFarWindOn && doPrevPass)
+            {
+                float currFadeCheck = eval_distance_fade(wctx, currRelTrans, fadeStart, fadeInvRange);
+                reusePrevTrunk = (currFadeCheck == 0.0f)
+                    && all(asuint(prevRelTrans) == asuint(currRelTrans))
+                    && all(asuint(pM0.xyz) == asuint(cM0.xyz))
+                    && all(asuint(pM1.xyz) == asuint(cM1.xyz))
+                    && all(asuint(pM2.xyz) == asuint(cM2.xyz));
+            }
+            uint passCount = (doPrevPass && !reusePrevTrunk) ? 2u : 1u;
+#else
             uint passCount = doPrevPass ? 2u : 1u;
+#endif
             [loop]
             for (uint passIdx = 0u; passIdx < passCount; ++passIdx)
             {
@@ -1948,6 +2081,10 @@ void main(
                     rigAxA, rigAxB, rigOrig, rigAxis, parentR,
                     baseU, baseV, rand2Bits,
                     fadeStart, fadeInvRange
+#ifdef XIAOHU_TRUNK_FAR_WIND_ACTIVE
+                    , trunkFarWindOn
+                    , instIdx
+#endif
                 );
                 if (isPrev)
                 {
@@ -1958,6 +2095,12 @@ void main(
                     currDisp = pDisp;
                 }
             }
+#ifdef XIAOHU_TRUNK_FAR_WIND_ACTIVE
+            if (reusePrevTrunk)
+            {
+                prevDisp = currDisp;
+            }
+#endif
         }
 
         precise float3 defCurrLocal = currBasePos + currDisp;

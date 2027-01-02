@@ -180,6 +180,39 @@ pub(super) fn at_the_start(settings: &Path, sixty: bool) {
     if sets.widest {
         widest_ones(s.generates).for_each(|variable| give_once(variable, "1", WIDER_WHY));
     }
+    let vars_1440p = full_card_1440p_vars(
+        xiaohu_native_core::switch::on(FULL_CARD_1440P),
+        s.generates,
+        fills_the_card_1440p(card, limited, there.output, there.scale, there.rays),
+        sixty,
+        s.pack,
+        s.set,
+    );
+    if !vars_1440p.is_empty() {
+        tracing::info!(
+            "menu: 1440p full-card zero-loss memory savings on ({FULL_CARD_1440P}=1) on {} ({} MiB): {} switches",
+            card.unwrap_or("unknown card"),
+            limited >> 20,
+            vars_1440p.len(),
+        );
+        vars_1440p.into_iter().for_each(|variable| give_once(variable, "1", FULL_CARD_1440P_WHY));
+    }
+}
+
+/// Zero-visual-loss memory savers plus DLSS residency priority for 10–12 GB NVIDIA cards at >= 2560x1440 native with rays (`FULL_CARD_1440P=1`).
+fn full_card_1440p_vars(enabled: bool, generates: bool, fills_1440p: bool, sixty: bool, pack: Option<bool>, set: Option<bool>) -> Vec<&'static str> {
+    if !enabled || !fills_1440p || sixty || pack == Some(false) || set == Some(false) {
+        return Vec::new();
+    }
+    let mut vars: Vec<&'static str> = FULL_CARD_LOSSLESS
+        .into_iter()
+        .chain(SMALL_ONES)
+        .chain(["XIAOHU_NATIVE_SPARSE_FRAMES_COPY", "XIAOHU_NATIVE_SPACE_AHEAD_GO_BACK"])
+        .chain((!generates).then_some("XIAOHU_NATIVE_SHOWN_IN_ONE"))
+        .chain([NGX_PRIORITY])
+        .collect();
+    vars.dedup();
+    vars
 }
 
 /// The same as [`give`], but nothing where the variable has a value already, whoever gave it: no set says a second time what another one said.
@@ -288,5 +321,36 @@ mod tests {
         assert_eq!(May::of(2, |_| None), May { newest: true, ..ALL });
         assert_eq!(May::of(1, |switch| (switch == WITH_SIXTY).then_some(false)), May { sixty: false, ..ALL });
         assert_eq!(May::of(0, |switch| (switch == TEN).then_some(true)), May { ten: true, ..May::default() });
+    }
+
+    #[test]
+    fn full_card_1440p_reclaims_zero_loss_memory_and_protects_dlss_on_12gb_native_rt() {
+        let rtx = Some("NVIDIA GeForce RTX 4070");
+        let amd = Some("AMD Radeon RX 7700 XT");
+        let twelve = 12_010 * MIB;
+        assert!(fills_the_card_1440p(rtx, twelve, Some((2560, 1440)), Some(1.0), true));
+        assert!(!fills_the_card_1440p(rtx, twelve, Some((2560, 1440)), Some(0.667), true), "1440p Quality stays off");
+        assert!(!fills_the_card_1440p(rtx, twelve, Some((1920, 1080)), Some(1.0), true), "1080p native stays off");
+        assert!(!fills_the_card_1440p(rtx, twelve, Some((2560, 1440)), Some(1.0), false), "rayless stays off");
+        assert!(!fills_the_card_1440p(rtx, 16_303 * MIB, Some((2560, 1440)), Some(1.0), true), "16 GB stays off");
+        assert!(!fills_the_card_1440p(amd, twelve, Some((2560, 1440)), Some(1.0), true), "non-NVIDIA stays off");
+        // Off by default, and respects explicit opt-outs.
+        assert!(full_card_1440p_vars(false, false, true, false, None, None).is_empty());
+        assert!(full_card_1440p_vars(true, false, true, true, None, None).is_empty());
+        assert!(full_card_1440p_vars(true, false, true, false, Some(false), None).is_empty());
+        assert!(full_card_1440p_vars(true, false, true, false, None, Some(false)).is_empty());
+        let vars = full_card_1440p_vars(true, false, true, false, None, None);
+        assert!(vars.contains(&"XIAOHU_NATIVE_CARD_SET"));
+        assert!(vars.contains(&"XIAOHU_NATIVE_KEPT_BY_ROOM"));
+        assert!(vars.contains(&"XIAOHU_NATIVE_FREE_DEAD_PROACTIVE"));
+        assert!(vars.contains(&"XIAOHU_NATIVE_SHOWN_IN_ONE"));
+        assert!(vars.contains(&"XIAOHU_NATIVE_NGX_PRIORITY"));
+        // Omits switches that can lower texture mip detail early.
+        for lossy in ["XIAOHU_NATIVE_VRAM_HEADROOM", "XIAOHU_NATIVE_CARD_LINE", "XIAOHU_NATIVE_VRAM_PRESSURE"] {
+            assert!(!vars.contains(&lossy), "{lossy}");
+        }
+        // Frame generation drops `SHOWN_IN_ONE` while keeping the rest.
+        let fg = full_card_1440p_vars(true, true, true, false, None, None);
+        assert!(!fg.contains(&"XIAOHU_NATIVE_SHOWN_IN_ONE") && fg.contains(&"XIAOHU_NATIVE_NGX_PRIORITY"));
     }
 }

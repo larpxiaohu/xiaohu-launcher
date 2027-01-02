@@ -30,6 +30,8 @@ const VERSION: &str = include_str!("../../../../VERSION");
 const WITHOUT: &[(&str, &str)] = &[
     ("XIAOHU_NATIVE_RAY_TRACING", "off"),
     ("XIAOHU_NATIVE_RR", "0"),
+    ("XIAOHU_NATIVE_WATER_FILTER", "0"),
+    ("XIAOHU_NATIVE_FINE_HAIR", "0"),
     ("XIAOHU_NATIVE_FRAME_GENERATION", "off"),
     ("XIAOHU_NATIVE_NO_MODS", "1"),
     ("XIAOHU_NATIVE_SECOND_QUEUE", "0"),
@@ -51,6 +53,10 @@ const WITHOUT: &[(&str, &str)] = &[
     ("XIAOHU_NATIVE_RAYLESS_LEAN", "0"),
     ("XIAOHU_NATIVE_ESTIMATE_QUICK", "0"),
     (crate::engine::parts::SAVINGS_SWITCH, "0"),
+    (crate::engine::crisp_shadows::SWITCH, "0"),
+    ("XIAOHU_NATIVE_LAMPS_BY_SETTING", "0"),
+    ("XIAOHU_NATIVE_LAMP_STRUCTURES", "0"),
+    (xiaohu_native_core::processors::INTEL_TRY_SWITCH, "0"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +326,16 @@ mod tests {
         }
         // (A row of the menu, which sets several more: the variable goes before it, `panels/f1/base/begin.rs`.)
         assert!(WITHOUT.contains(&("XIAOHU_NATIVE_FPS60", "0")));
+        assert!(WITHOUT.contains(&("XIAOHU_NATIVE_WATER_FILTER", "0")));
+        assert!(WITHOUT.contains(&("XIAOHU_NATIVE_FINE_HAIR", "0")));
+        for name in [
+            crate::engine::crisp_shadows::SWITCH,
+            "XIAOHU_NATIVE_LAMPS_BY_SETTING",
+            "XIAOHU_NATIVE_LAMP_STRUCTURES",
+            xiaohu_native_core::processors::INTEL_TRY_SWITCH,
+        ] {
+            assert!(WITHOUT.contains(&(name, "0")), "{name}");
+        }
         // What is on without a word of the player's is left out, too.
         // (But "Simpler far things": without it the card has more to do and to keep, which is no help here.)
         for row in crate::panels::ON_BY_THEMSELVES.into_iter().filter(|row| *row != "optimised") {

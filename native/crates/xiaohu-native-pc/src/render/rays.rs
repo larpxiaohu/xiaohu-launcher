@@ -35,7 +35,7 @@ use super::mapper::Mapper;
 use super::space::buffer_desc;
 use super::views::Mapped;
 use crate::d3d::err;
-use crate::engine::parts::{RAY_BUILDS_FAST, RAY_FAR_BEAT, RAY_STILL_TRACE};
+use crate::engine::parts::{RAY_BUILDS_FAST, RAY_FAR_BEAT, RAY_REFIT_CULL, RAY_STILL_TRACE};
 use crate::title::get;
 
 /// Addresses for structures; and for what is kept beside them, which programs reach by 32 bits.
@@ -498,9 +498,10 @@ impl Inputs {
     }
 
     /// The flags for the card's builder. Rays go through the structures of instances many times a frame, and they are small: they are built to
-    /// be traced fast, not to be built fast ([`Tops`]).
+    /// be traced fast, not to be built fast ([`Tops`]). Static BLAS promotion requires [`ROOMY`] free card memory so 6-8 GB cards stay compact.
     pub(super) fn wanted(&self) -> u32 {
-        promote_still_flags(self.kind, self.wanted_raw(), still_trace_on())
+        let promote = room_for_still_trace().is_some_and(|room| room >= ROOMY);
+        promote_still_flags(self.kind, self.wanted_raw(), promote)
     }
 
     /// The same for a structure that can be made smaller. (Not one that is brought up to date: on some cards it must not be both.)
@@ -1471,6 +1472,8 @@ pub(crate) struct Rays {
     turns: Turns,
     /// Which updates of far things are left out.
     beat: Beat,
+    /// Distance-, behind-camera-, and angular-size-aware BLAS refit culling (`RAY_REFIT_CULL`).
+    refit_cull: RefitCull,
     pub(super) signature: ID3D12RootSignature,
     programs: [ID3D12PipelineState; 5],
     /// Normals are kept beside structures and not corners ([`wants_normals`]).
@@ -1795,7 +1798,14 @@ impl Rays {
         if fast_builds {
             RAY_BUILDS_FAST.is_there("ray-structure builds use narrow waits, shared unpacks, and cached sizes/refits");
         }
-        let ib_cache = if on && (refit_cache_static || fast_builds) {
+        if on && RAY_STILL_TRACE.wanted() {
+            RAY_STILL_TRACE.is_there("static ray structures are built for fast tracing without MINIMIZE_MEMORY while the card has room");
+        }
+        if on && RAY_REFIT_CULL.wanted() {
+            RAY_REFIT_CULL.is_there("dynamic ray structures that are far, behind the camera or tiny are refitted every 2nd to 4th frame");
+        }
+        let effective_vram = super::limit::of(super::card::get().map_or_else(super::card::memory_of_the_first, |c| c.memory));
+        let ib_cache = if on && ib_cache_wanted(refit_cache_static, fast_builds, effective_vram) {
             tracing::info!("PC renderer: caching dynamic BLAS refit scratch and unpacked index buffers ({REFIT_CACHE}=1 or XIAOHU_NATIVE_PC_RAY_BUILDS_FAST=1)");
             Some(Field::new(device, mapper, 128 << 20, false)?)
         } else {
@@ -1878,6 +1888,7 @@ impl Rays {
             dealt: Mutex::default(),
             turns: Turns::new(new_ones_wait()),
             beat: Beat::new(),
+            refit_cull: RefitCull::new(),
             signature,
             programs,
             normals: normals_are_kept(),
@@ -1896,14 +1907,24 @@ impl Rays {
         self.on
     }
 
+    /// Virtual address span of the ray-structure field in bytes.
+    pub(super) fn structures_span(&self) -> u64 {
+        self.structures.span
+    }
+
     /// Whether the persistent IB cache field was allocated.
     pub(super) fn has_ib_cache(&self) -> bool {
         self.ib_cache.is_some()
     }
 
-    /// Whether dynamic BLAS refit scratch and unpacked IB caching is active just now.
+    /// Whether dynamic BLAS `update_scratch` caching is active just now (zero VRAM; active even when `ib_cache` is omitted on 8 GB cards).
+    pub(super) fn scratch_cache(&self) -> bool {
+        self.refit_cache_static || RAY_BUILDS_FAST.on()
+    }
+
+    /// Whether persistent unpacked IB caching is active just now.
     pub(super) fn refit_cache(&self) -> bool {
-        self.ib_cache.is_some() && (self.refit_cache_static || RAY_BUILDS_FAST.on())
+        self.ib_cache.is_some() && self.scratch_cache()
     }
 
     /// Effective barrier scope for ray-structure builds right now, honoring both `XIAOHU_NATIVE_STRUCTURE_WAITS`
@@ -3068,7 +3089,7 @@ impl Rays {
     /// Whether a new structure of a file the engine is about to take into the frame waits for a later one ([`turns`]). `most`: the bytes there is room
     /// for in the engine's books.
     pub(super) fn waits(&self, most: u64) -> bool {
-        self.on && self.turns.waits(most, super::card::short())
+        self.on && self.turns.waits(most)
     }
 
     /// One that did not wait was counted with so many bytes.
@@ -3084,7 +3105,7 @@ impl Rays {
         c.files_full.fetch_add(u64::from(files[0] != 0 && files[0] >= files[1]), Relaxed);
         c.counted.fetch_max(bytes[0], Relaxed);
         c.allowed.store(bytes[1], Relaxed);
-        let waited = self.turns.ended(bytes[0], bytes[1], super::card::short());
+        let waited = self.turns.ended(bytes[0]);
         c.waited.fetch_add(waited, Relaxed);
         c.waited_most.fetch_max(waited, Relaxed);
     }
@@ -3108,10 +3129,38 @@ impl Rays {
         self.beat.anew(address);
     }
 
+    /// Slice of `count` TLAS instances for [`RAY_REFIT_CULL`].
+    pub(super) fn cull_window(&self, count: u32) -> Option<(u32, usize)> {
+        self.refit_cull.window(self.frame.load(Relaxed), count)
+    }
+
+    pub(super) fn cull_seen(&self, count: u32, instances: &[[u32; 16]]) {
+        self.refit_cull.sees(count, instances, crate::engine::camera_place::stance_now());
+    }
+
+    /// Whether a BLAS refit at `address` is skipped by [`RAY_REFIT_CULL`].
+    pub(super) fn cull_rests(&self, address: u64) -> bool {
+        self.refit_cull.rests(address, self.frame.load(Relaxed))
+    }
+
+    /// A BLAS is built anew at `address` (`RAY_REFIT_CULL`).
+    pub(super) fn cull_anew(&self, address: u64) {
+        self.refit_cull.anew(address);
+    }
+
+    /// Periodic log line for [`RAY_REFIT_CULL`].
+    pub(crate) fn cull_line(&self) -> Option<String> {
+        self.refit_cull.line()
+    }
+
     pub(super) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         if RAY_FAR_BEAT.is_in_place() {
             self.beat.frame(now);
+        }
+        if RAY_REFIT_CULL.is_in_place() {
+            self.refit_cull.note_camera(crate::engine::camera_place::stance_now());
+            self.refit_cull.frame(now);
         }
         // (Before the memory is anybody's again. Where something was built since, the entry is that one's.)
         {
@@ -3423,9 +3472,17 @@ fn effective_waits_of(configured: Waits, radeon: Option<Radeon>, fast: bool) -> 
     }
 }
 
-/// Whether new structures of files wait while the engine's room is full and the card is short of memory (`XIAOHU_NATIVE_RAYS_WAIT=1`, off by default).
+/// Minimum effective card memory (11 GiB) for auto-allocating the persistent dynamic BLAS `ib_cache` under
+/// `RAY_BUILDS_FAST`; 6/8/10 GB cards keep zero-VRAM `update_scratch` caching unless `XIAOHU_NATIVE_BLAS_REFIT_CACHE=1`.
+const IB_CACHE_MIN_VRAM: u64 = 11 << 30;
+
+fn ib_cache_wanted(explicit: bool, fast_builds: bool, effective_vram: u64) -> bool {
+    explicit || (fast_builds && effective_vram >= IB_CACHE_MIN_VRAM)
+}
+
+/// Whether new structures of files wait once the engine's room is full (`XIAOHU_NATIVE_RAYS_WAIT=0` turns it off).
 pub(super) fn new_ones_wait() -> bool {
-    xiaohu_native_core::switch::on("XIAOHU_NATIVE_RAYS_WAIT")
+    crate::system::ram::on("XIAOHU_NATIVE_RAYS_WAIT")
 }
 
 #[path = "rays_ready.rs"]
@@ -3437,8 +3494,8 @@ use far::Far;
 
 #[path = "rays_beat.rs"]
 mod beat;
-use beat::Beat;
-pub(super) use beat::PIECE as FAR_PIECE;
+use beat::{Beat, RefitCull};
+pub(super) use beat::{CULL_PIECE as FAR_CULL_PIECE, PIECE as FAR_PIECE};
 
 #[path = "rays_turns.rs"]
 mod turns;

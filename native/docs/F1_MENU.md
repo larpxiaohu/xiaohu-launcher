@@ -62,12 +62,12 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
-| Presets | menu `picture_preset` | nat-menu; "Like a PS5 Pro" also raises `global_illumination_quality` and `reflection_quality` to high where it turns rays on, and `bvh_quality` to ultra on the cards that draw the most (`picture.rs`); another preset or Custom takes these back. "Photographic" (`photo`) matches `Max` under 10 GB and from 10 GB on adds `aniso` 16, `sharper_textures`, `crisp_shadows`, and where rays stay on `global_illumination_quality` and `reflection_quality` at high (`bvh_quality` at ultra from 20 GB); like `veryhigh`/`max`/`pro`, it leaves automatic `extra_fps` and `optimised` off unless chosen by hand; another preset or Custom takes all of these back |
+| Presets | menu `picture_preset` | nat-menu; "Max" and "Like a PS5 Pro" also turn `sharper_textures` on from 10 GB on (`picture.rs`), and "Like a PS5 Pro" raises `global_illumination_quality` and `reflection_quality` to high where it turns rays on, and `bvh_quality` to ultra on the cards that draw the most; another preset or Custom takes these back (sharpening, sharpener, LOD bias and 16x filtering stay with the player). "Photographic" (`photo`) matches `Max` under 10 GB and from 10 GB on adds `aniso` 16, `sharper_textures`, `crisp_shadows`, and where rays stay on `global_illumination_quality` and `reflection_quality` at high (`bvh_quality` at ultra from 20 GB); like `veryhigh`/`max`/`pro`, it leaves automatic `extra_fps` and `optimised` off unless chosen by hand; another preset or Custom takes all of these back |
 | 60 fps | menu `fps60` | next start (`base/begin.rs`; by the card and the picture, on every RTX and as a beta on a Radeon RX 6000, 7000 and 9000: `base/sixty.rs`; `XIAOHU_NATIVE_FPS60_CLEVER=0`: not). Who goes first stands in `base/who.rs`, for this row and for "Extra fps"; the rows the player changed himself while it is on are kept in one line (`fps60_mine`: `rays`, `reconstruction`, `scale`, `model`, `far`, `lead`, between commas; the launcher writes it too). Each such row says in one line that "60 fps" sets it, or that it is the player's own; a click on "60 fps" itself takes the line out. Ray tracing on a Radeon alone does not give way |
-| Extra fps | menu `extra_fps` | next start (`base/extra_fps.rs`: one table of the parts; "Fastest" by itself since 4.3.1, by `BY_ITSELF`, and told once at the start, `extra_fps_told`; who goes first stands in `base/who.rs`: a variable, the player's hand, "60 fps", the player's files, then this). While "60 fps" is on the same row stands under it as well, set in: one line in the menu's file, one value in both places. Where the two ask for the same thing, the DLSS model and the far things, the one that gives more frames counts (`beside_sixty`) |
-| Simpler far things | menu `optimised` | next start; "Small things sooner" where nobody chose |
+| Extra fps | menu `extra_fps` | next start (`base/extra_fps.rs`: one table of the parts; "Faster" by itself since 4.3.3 on NVIDIA's cards, "Fastest" until 4.3.2, by `BY_ITSELF` and `ITS_STEP`, and told once at the start, `extra_fps_told`; off by itself on Radeon and Intel where "Faster" does nothing; who goes first stands in `base/who.rs`: a variable, the player's hand, "60 fps", the player's files, then this). While "60 fps" is on the same row stands under it as well, set in: one line in the menu's file, one value in both places. Where the two ask for the same thing, the DLSS model and the far things, the one that gives more frames counts (`beside_sixty`) |
+| Simpler far things | menu `optimised` | next start; "Small things sooner" where nobody chose (keeps the console's full detail distance and leaves only small things out sooner; "Trees and fog too" also shortens detail distance to 75 % and lowers trees and fog) |
 | Reflex timing | menu `reflex_own_lead` | next start; "More fps" by itself with NVIDIA's cards, "NVIDIA's own" is the driver's sleep (`render/reflex.rs`, `TIMING`). It counts with Reflex "On" alone. Until 4.3.0 it was "Our own lead (Reflex)", whose Off left no line in the file and is "More fps" now |
-| Light beside drawing (second queue) | menu `second_queue` | next start; a beta, on by itself with an RTX 40 of 10 GB or more, more than twelve fast processors, rays, no generated pictures and no mods, else off: `XIAOHU_NATIVE_SECOND_QUEUE`, and beside it `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON`; after a run with it that was cut short it goes off until it is turned on again |
+| Light beside drawing (second queue) | menu `second_queue` | next start; a beta, on by itself with an RTX 30, 40 or 50 of 10 GB or more (`XIAOHU_NATIVE_SECOND_QUEUE_RTX30=0`, `XIAOHU_NATIVE_SECOND_QUEUE_RTX50=0`: not), more than twelve fast processors, eight fast cores beside slow ones (`XIAOHU_NATIVE_SECOND_QUEUE_BY_CORES=0`: not), or six fast cores with twelve usable threads or more (`XIAOHU_NATIVE_SECOND_QUEUE_SIX_CORES=0`: not; guarded by `XIAOHU_NATIVE_SECOND_QUEUE_CPU_GUARD`), and rays — including with generated pictures (`XIAOHU_NATIVE_SECOND_QUEUE_GENERATED=0`: not) and mods (`XIAOHU_NATIVE_SECOND_QUEUE_MODS=0`: not), else off: `XIAOHU_NATIVE_SECOND_QUEUE`, and beside it `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON`; after a run with it that was cut short it goes off until it is turned on again |
 
 ### Output
 
@@ -76,8 +76,8 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Resolution | `resolution` | works |
 | Console | `console` | works, from the next start (`XIAOHU_NATIVE_CONSOLE`; `xiaohu-native run … --console` goes before it). With no choice made a card of 8 GB or less is a Series S, any other a Series X |
 | Aspect ratio | menu `aspect_ratio` | works, from the next start: 2304x1440, 3440x1440, 5120x1440, 2160x1440 or 1920x1440 in place of 2560x1440 (`engine/shapes.rs`) |
-| Ultrawide compatibility | menu `ultrawide` | works, from the next start (`engine/budget.rs`, `engine/wide_interface.rs`): the interface's picture is as wide as the output. "Auto" is for outputs more than 1 % wider than 16:9; "Enabled" also gives narrower ones (16:10, 4:3) an interface of their shape |
-| Ultrawide UI scale | menu `ultrawide_scale` | works, from the next start: the height of that picture, 2160 at 100 %. There only while the interface is that wide; HUD placement and HUD scale are not there then |
+| Ultrawide compatibility | menu `ultrawide` | works, from the next start (`engine/budget.rs`, `engine/wide_interface.rs`): gives non-16:9 outputs an interface of their own shape. "Auto" activates when the output is more than 1 % wider or narrower than 16:9 (ultrawide as well as 16:10, 3:2 and 4:3, unless `hud_scale` or `hud_placement` was changed by the player; `XIAOHU_NATIVE_NARROW_INTERFACE=0` restores the old rule where only "Enabled" reshapes narrow outputs); "Enabled" also covers any slightly wider output; "Disabled" keeps the original 16:9 interface |
+| Ultrawide UI scale | menu `ultrawide_scale` | works, from the next start: scales the reshaped interface (height 2160 at 100 % on wide outputs, width 3840 at 100 % on narrow ones). Shown only while the interface is reshaped; HUD placement and HUD scale are hidden then |
 | Supersampling | menu `supersampling` | works, from the next start: 3840x2160 (2560x1440 on Series S) brought down to the Resolution, or nothing, as in Xiaohu Native (`settings/shape.rs`) |
 | Stretch to the window | menu `stretch` | works |
 | Bars beside the pause menu and map | menu `pause_bars` | works |
@@ -111,6 +111,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Draw distance | `draw_distance` | works |
 | Car detail distance | `car_detail_distance` | works (`engine/car_detail.rs`) |
 | More detail far away (beta) | menu `far_detail` | next start (`XIAOHU_NATIVE_FAR_DETAIL`, `engine/far_detail.rs`, which names the parts; `docs/PC_SYSTEM.md` has their switches); off by itself, and after a run with it that was cut short off until it is turned on again. It costs some of the card, nobody has measured how much. On a card with less than 7 GiB, beside "60 fps" or "Simpler far things", or with "Draw distance" or "Object detail distance" above 100 %, only the softer changes |
+| Finer hair | menu `fine_hair` | works (`at_once::set`, at once, on by itself; `XIAOHU_NATIVE_FINE_HAIR=0` off): `render/hair.rs`; on NVIDIA (pack 9+) with DLSS (incl. DLAA) draws strands 1 drawn pixel wide instead of 2 and skips the close-up hair blur. Dimmed on non-NVIDIA cards or without DLSS |
 | Leaner drawing of objects on NVIDIA (beta) | menu `leaner_objects` | next start (`XIAOHU_NATIVE_LEANER_OBJECTS`, `render/leaner_objects.rs`, which names the three switches: `XIAOHU_NATIVE_PAIR_PACK=1`, `XIAOHU_NATIVE_MESH_TRIM=1`, `XIAOHU_NATIVE_WIDE_PAIRS=1`; what one of them says itself goes first); off by itself. For NVIDIA's cards alone: with another the row is dim and says so. Compiles the affected mesh pipelines once at the next start |
 
 ### World
@@ -131,7 +132,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Ray Reconstruction (DLSS) | menu `ray_reconstruction` | works; says what it does now, or why nothing |
 | Ray Reconstruction preset | menu `rr_preset` | works |
 | Raw reflections (Beer RR) | menu `rr_raw` | works, from the next start, with Ray Reconstruction on; says what becomes of it now. The start before it, or a start that finds it missing (`render/rr/made.rs`), makes `render.raw.pack` (the raw forms of the programs behind the reflections and the light), beside `render.pack`, which stays as it is |
-| Water reflections filter | menu `water_filter` | works (`rows::set`, at once): `XIAOHU_NATIVE_WATER_FILTER`, `render/smooth/water.rs`; nothing while Ray Reconstruction makes the pictures |
+| Water reflections filter | menu `water_filter` | works (`rows::set`, at once): on by itself (`XIAOHU_NATIVE_WATER_FILTER=0` off), `render/smooth/water.rs` (a little softer; ~0.26 ms / ~1 fps where much water is in view); nothing while Ray Reconstruction makes the pictures |
 | Reflection quality | `reflection_quality` | works |
 | RT build (hardware) | menu `hw_rt_host` | works (one choice: there is one way) |
 | RT hit triangles (HW) | menu `hw_rt_positions` | works (one choice: there is one way) |
@@ -264,6 +265,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Crisp shadows | menu `crisp_shadows` | next start (`XIAOHU_NATIVE_CRISP_SHADOWS`, `engine/crisp_shadows.rs`, `settings/mod.rs`); off by default, visible outside Expert too. Coordinates High sun shadow map size by free card memory (4096 on 16 GB+, 3072 on 10–12 GB, capped at 2048 under 10 GB / UMA / 8 GB mode / tight VRAM / `rt_directional_shadows` > Low, title's own on <= 6 GB), cascade reach lambda, full-res every-pixel CSM, no cascade-0 bubble, `shadow_soft_shadows = low` unless chosen by hand, near edge sharpness, and 4th cascade with rays off |
+| Shadows under far cars | menu `far_car_shadows` | next start (`XIAOHU_NATIVE_FAR_CAR_SHADOWS`, `engine/mends/far_car_shadows.rs`); off by default, visible outside Expert too. Keeps moving vehicles in sun-shadow cascades 2 and 3 past ~12 m instead of letting the game drop them while in motion; adds depth-only vehicle shadow draws in busy traffic |
 
 ### Ray-traced shadows
 
@@ -322,6 +324,8 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Texture quality | `texture_detail` | works |
+| Nearest textures | menu `texture_nearest` | works (`at_once::set`, at once, As Texture quality by default): `XIAOHU_NATIVE_TEXTURE_NEAREST`, `engine/small.rs`; keeps the closest streamed band (`band 3`: ground underfoot, people, player vehicle) sharper than `texture_detail` (`full`, `1`, `2`), never coarser than `texture_detail`, with geometric soft stepping across the boundary so nothing pops while walking |
+| Near textures | menu `texture_near` | works (`at_once::set`, at once, As Texture quality by default): `XIAOHU_NATIVE_TEXTURE_NEAR`, `engine/small.rs`; keeps the nearby streamed band (`band 2`: signs, walls, close cars) sharper than `texture_detail` (`full`, `1`, `2`), never coarser than `texture_detail`, stepping down at most one mip level per boundary |
 | Sharper textures | `sharper_textures` | works; not in Classic |
 | Sharper while driving fast (beta) | menu `sharp_at_speed` | next start (`XIAOHU_NATIVE_SHARP_AT_SPEED`, `engine/at_speed.rs`, `world_fade.rs`, `mends/tree_fade.rs`); off by itself. On a card with less than 7 GiB the textures stay nearly as the game has them; nothing for speed while "Sharper textures" is on |
 | Texture pass budget | menu `texture_pass_budget` | nothing to change: there is no pass over the textures once a frame; a thread of their own brings them |
@@ -532,6 +536,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | --- | --- | --- |
 | Keyboard driving | controls.ini | works (bindings.ini) |
 | Gradual gas on keyboard | menu `gas_rise` | works at once (truekeys.ini `gas_rise_ms`, or bindings.ini `GasRiseMs`) |
+| Fly planes and helicopters with | menu `fly_keys` | works at once (`truekeys.ini` `[options]` `fly_keys = numpad \| arrows`; Numpad default, Arrow keys adds Up/Down/Left/Right in `[heli]`/`[plane]` while keeping numpad working and resting arrow D-pad jobs only while flying as driver; TrueKeys only — Xiaohu Native's own controls already fly without a numpad) |
 | Hold radio wheel while driving | menu `wheel_hold` | nat-keys (to be asked) |
 
 ### Binding options

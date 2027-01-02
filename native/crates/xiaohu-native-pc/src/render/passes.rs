@@ -29,10 +29,9 @@ impl Is {
     }
 }
 
-/// All of a texture goes from one to the other.
-pub(super) fn turn(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, from: Is, to: Is) {
+fn texture_barrier(texture: &ID3D12Resource, from: Is, to: Is) -> D3D12_TEXTURE_BARRIER {
     let ((sync, access, layout), after) = (from.uses(), to.uses());
-    let barrier = D3D12_TEXTURE_BARRIER {
+    D3D12_TEXTURE_BARRIER {
         SyncBefore: sync,
         SyncAfter: after.0,
         AccessBefore: access,
@@ -43,10 +42,59 @@ pub(super) fn turn(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, 
         pResource: unsafe { std::mem::transmute_copy(texture) },
         Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
         Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
-    };
+    }
+}
+
+fn buffer_barrier(buffer: &ID3D12Resource) -> D3D12_BUFFER_BARRIER {
+    D3D12_BUFFER_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        // SAFETY: the buffer is there for the call; nobody counts it.
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
+        Offset: 0,
+        Size: u64::MAX,
+    }
+}
+
+/// All of a texture goes from one to the other.
+pub(super) fn turn(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, from: Is, to: Is) {
+    let barrier = texture_barrier(texture, from, to);
     let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &barrier } };
     // SAFETY: an open list of ours; everything named is there for the call.
     unsafe { list.Barrier(&[group]) };
+}
+
+/// Transitions a batch of textures and/or compute-written buffers in a single `Barrier` call.
+pub(super) fn barriers(list: &ID3D12GraphicsCommandList7, textures: &[(&ID3D12Resource, Is, Is)], buffers: &[&ID3D12Resource]) {
+    if textures.is_empty() && buffers.is_empty() {
+        return;
+    }
+    let tex: Vec<D3D12_TEXTURE_BARRIER> = textures.iter().map(|&(t, from, to)| texture_barrier(t, from, to)).collect();
+    let buf: Vec<D3D12_BUFFER_BARRIER> = buffers.iter().map(|b| buffer_barrier(b)).collect();
+    let mut groups = Vec::with_capacity(2);
+    if !tex.is_empty() {
+        groups.push(D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: tex.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: tex.as_ptr() },
+        });
+    }
+    if !buf.is_empty() {
+        groups.push(D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buf.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buf.as_ptr() },
+        });
+    }
+    // SAFETY: an open list of ours; `tex` and `buf` live for the call.
+    unsafe { list.Barrier(&groups) };
+}
+
+/// Targeted compute-shading UAV->UAV|SRV barrier for one or more buffers (avoids global `SYNC_ALL + RT_AS` flushes).
+pub(super) fn buffer_uav(list: &ID3D12GraphicsCommandList7, buffers: &[&ID3D12Resource]) {
+    barriers(list, &[], buffers);
 }
 
 /// All that programs wrote until here is there for the next program, which reads it or writes there too.

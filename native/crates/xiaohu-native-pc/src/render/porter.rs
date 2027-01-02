@@ -128,8 +128,11 @@ fn begin() -> std::io::Result<()> {
     let mut begun = BEGUN.lock().unwrap_or_else(PoisonError::into_inner);
     if !*begun {
         std::thread::Builder::new().name("pc-porter".into()).spawn(|| {
-            // SAFETY: this thread's own.
-            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            crate::system::cores::prefer_slow();
+            if !xiaohu_native_core::few::twelve_or_fewer() {
+                // SAFETY: this thread's own.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            }
             let mut row = row();
             loop {
                 row = match row.next(|_| true) {

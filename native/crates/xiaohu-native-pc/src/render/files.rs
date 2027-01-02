@@ -148,10 +148,24 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `XIAOHU_NATIVE_PC_FILES_HEAP_MEND=1` (off by default): account for the compaction hole floor when trimming kept textures and release the heap lock across `CreateHeap`.
+/// Account for the compaction hole floor when trimming kept textures and release the heap lock across `CreateHeap`.
+/// On by itself; `XIAOHU_NATIVE_PC_FILES_HEAP_MEND=0` turns it off.
 pub(super) fn heap_mend() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_FILES_HEAP_MEND"))
+    *ON.get_or_init(|| {
+        let on = crate::system::ram::on("XIAOHU_NATIVE_PC_FILES_HEAP_MEND");
+        if !on {
+            tracing::info!("PC renderer: texture heap compaction-floor slack and unlocked CreateHeap disabled (XIAOHU_NATIVE_PC_FILES_HEAP_MEND=0)");
+        }
+        on
+    })
+}
+
+/// Whether `trim_limit_for` adds compaction-floor slack for this card budget: off on Wine (where `keep_heaps` disables
+/// compaction) and off for `heap_mend` alone on `< 9 GiB` budgets (6/8/10 GB cards and shrunk budgets), so tight cards
+/// do not wipe `files.later` to 0 at 850–1,050 MiB free or trip `Aim` with uncounted compaction holes.
+fn heap_mend_slack(mend: bool, tight: bool, fg_active: bool, on_wine: bool, budget: Option<u64>) -> bool {
+    !on_wine && (tight || fg_active || (mend && budget.is_some_and(|room| room >= TIGHT_CARD)))
 }
 
 /// Whether nobody who has the books waits for a texture that is being made, nor for the card's heaps, which are held while Windows makes a new one (up to a
@@ -324,6 +338,31 @@ fn trim_limit_for(budget: u64, used: u64, heaps: u64, spare: u64, kept: u64, eas
     // (Two may ask for room: a card Windows moves things out of, and pictures that wait to be generated again. The one that asks for more has it.)
     let need = reserve_for(budget, fg_room).saturating_add(eased).saturating_add(slack).max(want.saturating_add(holes));
     budget.saturating_sub(need).saturating_sub(others).saturating_sub(beside)
+}
+
+/// Maximum cold-texture reduction per trim tick (250 ms) while non-urgent headroom remains above [`PACED_TRIM_FLOOR`].
+const PACED_TRIM_STEP: u64 = 64 << 20;
+const PACED_TRIM_FLOOR: u64 = 384 << 20;
+
+/// `XIAOHU_NATIVE_FILES_PACED_TRIM=1` (off by default): smooths non-urgent cold-texture trims to at most [`PACED_TRIM_STEP`] per 250 ms tick above [`PACED_TRIM_FLOOR`].
+fn paced_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FILES_PACED_TRIM");
+        if on {
+            tracing::info!("PC renderer: paced cold-texture trim active ({} MiB/tick above {} MiB free; XIAOHU_NATIVE_FILES_PACED_TRIM=1)", PACED_TRIM_STEP >> 20, PACED_TRIM_FLOOR >> 20);
+        }
+        on
+    })
+}
+
+/// Smooths non-urgent cold-texture trims to at most [`PACED_TRIM_STEP`] per tick; unthrottled on urgent trims or below [`PACED_TRIM_FLOOR`].
+fn paced_trim_most(most: u64, kept: u64, free: u64, urgent: bool) -> u64 {
+    if urgent || free < PACED_TRIM_FLOOR {
+        most
+    } else {
+        most.max(kept.saturating_sub(PACED_TRIM_STEP))
+    }
 }
 
 /// `XIAOHU_NATIVE_FG_ROOM_TAKEN=1` (off by itself: no run has shown it yet): with "Keep room for frame generation" an eighth of the heaps stays free besides
@@ -2462,9 +2501,11 @@ impl Files {
         let want = self.want_free.load(Relaxed);
         let tight = kept_tight();
         let limit = |mend| budget.map_or(UNTOLD, |(budget, used)| trim_limit_for(budget, used, heaps, spare, kept, eased, want, beside, mend, fg_unallocated));
-        let most = limit(heap_mend() || tight || fg_active);
+        let room = budget.map(|(room, _)| room);
+        let mend_for_room = heap_mend() && !crate::panels::on_wine() && room.is_some_and(|r| r >= TIGHT_CARD);
+        let most = limit(heap_mend_slack(heap_mend(), tight, fg_active, crate::panels::on_wine(), room));
         // (Frame generation has what the room was held for, and nobody else asks for any: `fg_room_taken`.)
-        let taken = fg_active && fg_unallocated == 0 && !heap_mend() && !tight && want == 0 && eased == 0 && beside == 0 && fg_room_taken();
+        let taken = fg_active && fg_unallocated == 0 && !mend_for_room && !tight && want == 0 && eased == 0 && beside == 0 && fg_room_taken();
         let most = if taken {
             let more = taken_most(most, limit(false));
             static TOLD: Once = Once::new();
@@ -2503,6 +2544,11 @@ impl Files {
             (most, pressure)
         } else {
             (most, pressure)
+        };
+        let urgent = want > 0 || eased > 0 || for_windows || promise::is_in_doubt();
+        let most = match budget {
+            Some((room, used)) if paced_trim() && !super::guard::soft_headroom() => paced_trim_most(most, kept, room.saturating_sub(used), urgent),
+            _ => most,
         };
         // (What came back stays only where nobody asks for room, Windows has moved nothing out for want of it and still promises memory.)
         let floor = if books.store.comes_back && want == 0 && eased == 0 && !promise::is_in_doubt() { BACK_FLOOR.min(commit_limit) } else { 0 };

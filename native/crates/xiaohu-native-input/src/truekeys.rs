@@ -107,7 +107,11 @@ fn lines_of(text: &str) -> BTreeMap<(String, String), String> {
         let line = line.split('#').next().unwrap_or("").trim();
         if let Some(name) = line.strip_prefix('[') {
             section = name.split(']').next().unwrap_or("").trim().to_ascii_lowercase();
-        } else if let Some((name, what)) = line.split_once('=').filter(|(name, _)| section != "mouse" && !name.trim().eq_ignore_ascii_case(key_places::KEY)) {
+        } else if let Some((name, what)) = line.split_once('=').filter(|(name, _)| {
+            section != "mouse"
+                && !name.trim().eq_ignore_ascii_case(key_places::KEY)
+                && !(section == "options" && name.trim().eq_ignore_ascii_case("fly_keys"))
+        }) {
             let what = what.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
             // (A key may have several lines: on foot, in a car, in the menus.)
             let all: &mut String = lines.entry((section.clone(), name.trim().to_ascii_lowercase())).or_default();
@@ -401,13 +405,13 @@ pub(crate) fn map_open() -> bool {
     BEGAN.load(Relaxed) && pad::map_open()
 }
 
-/// `text` with `value` for a name of its section `[mouse]`.
-fn with(text: &str, name: &str, value: &str) -> String {
+/// `text` with `value` for a name of its `section` (e.g. `"[mouse]"` or `"[options]"`).
+fn with_in(text: &str, section: &str, name: &str, value: &str) -> String {
     let head = |line: &str| line.trim().starts_with('[');
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let line = format!("{name} = {value}");
-    let Some(begin) = lines.iter().position(|line| line.trim().eq_ignore_ascii_case("[mouse]")) else {
-        lines.extend(["[mouse]".to_owned(), line]);
+    let Some(begin) = lines.iter().position(|line| line.trim().eq_ignore_ascii_case(section)) else {
+        lines.extend([section.to_owned(), line]);
         return lines.join("\n") + "\n";
     };
     let end = lines[begin + 1..].iter().position(|line| head(line)).map_or(lines.len(), |n| begin + 1 + n);
@@ -418,31 +422,38 @@ fn with(text: &str, name: &str, value: &str) -> String {
     lines.join("\n") + "\n"
 }
 
+/// `text` with `value` for a name of its section `[mouse]`.
+fn with(text: &str, name: &str, value: &str) -> String {
+    with_in(text, "[mouse]", name, value)
+}
+
 fn named<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let (its, value) = line.split_once('=')?;
     its.trim().eq_ignore_ascii_case(name).then(|| value.split('#').next().unwrap_or("").trim())
 }
 
-fn value<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    let within = text.lines().skip_while(|line| !line.trim().eq_ignore_ascii_case("[mouse]")).skip(1);
+fn value_in<'a>(text: &'a str, section: &str, name: &str) -> Option<&'a str> {
+    let within = text.lines().skip_while(|line| !line.trim().eq_ignore_ascii_case(section)).skip(1);
     within.take_while(|line| !line.trim().starts_with('[')).find_map(|line| named(line, name))
+}
+
+fn value<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    value_in(text, "[mouse]", name)
 }
 
 static READ: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
 
-/// A line of the file's section about the mouse, as the menu shows it.
-pub fn mouse(name: &str) -> Option<String> {
+fn read_in(section: &str, name: &str) -> Option<String> {
     // (The menu asks in every frame while it is open.)
     let mut read = READ.lock().unwrap_or_else(PoisonError::into_inner);
     if read.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_millis(500)) {
         *read = Some((Instant::now(), file().and_then(|file| text_of(&file).ok())));
     }
     let text = read.as_ref().and_then(|(_, text)| text.as_deref());
-    value(text.unwrap_or(USUAL), name).or_else(|| value(USUAL, name)).map(str::to_owned)
+    value_in(text.unwrap_or(USUAL), section, name).or_else(|| value_in(USUAL, section, name)).map(str::to_owned)
 }
 
-/// Changes such a line; the game has it within a second.
-pub fn set_mouse(name: &str, value: &str) -> Result<PathBuf, String> {
+fn write_in(section: &str, name: &str, value: &str) -> Result<PathBuf, String> {
     let file = file().ok_or("there is no folder for truekeys.ini")?;
     let text = match text_of(&file) {
         Ok(text) => text,
@@ -451,8 +462,28 @@ pub fn set_mouse(name: &str, value: &str) -> Result<PathBuf, String> {
         Err(e) => return Err(format!("{}: {e}", file.display())),
     };
     *READ.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    crate::mnk::save_atomic(&file, &with(&text, name, value)).map_err(|e| format!("{}: {e}", file.display()))?;
+    crate::mnk::save_atomic(&file, &with_in(&text, section, name, value)).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(file)
+}
+
+/// A line of the file's section about the mouse, as the menu shows it.
+pub fn mouse(name: &str) -> Option<String> {
+    read_in("[mouse]", name)
+}
+
+/// Changes such a line; the game has it within a second.
+pub fn set_mouse(name: &str, value: &str) -> Result<PathBuf, String> {
+    write_in("[mouse]", name, value)
+}
+
+/// A line of the file's `[options]` section, as the menu shows it.
+pub fn option(name: &str) -> Option<String> {
+    read_in("[options]", name)
+}
+
+/// Changes a line of `[options]`; the game has it within a second.
+pub fn set_option(name: &str, value: &str) -> Result<PathBuf, String> {
+    write_in("[options]", name, value)
 }
 
 /// The usual keys and options again; what the player had is kept beside the file.
@@ -617,6 +648,24 @@ mod tests {
         assert_eq!(leaning("[vehicle]\nNum8 = pad:LS_UP\n"), None);
         let new = leaning(&format!("{groups}[motorbike : vehicle]\nnum8 = PAD:LS_UP\n")).unwrap();
         assert!(new.ends_with("[motorbike : vehicle]\nNum8 = @LEAN_FORWARD\n"), "{new}");
+    }
+
+    #[test]
+    fn fly_keys_option_switches_only_its_options_line_and_leaves_the_file_usual() {
+        assert_eq!(value_in(USUAL, "[options]", "fly_keys"), Some("numpad"));
+        let switched = with_in(USUAL, "[options]", "fly_keys", "arrows");
+        assert_eq!(value_in(&switched, "[options]", "fly_keys"), Some("arrows"));
+        let differ: Vec<_> = USUAL.lines().zip(switched.lines()).filter(|(a, b)| a != b).collect();
+        assert_eq!(differ, [("fly_keys = numpad", "fly_keys = arrows")]);
+        assert_eq!(unlike(&switched), None);
+        // An older file without fly_keys is still usual and gets the line inserted under [options].
+        let older: String = USUAL.lines().filter(|l| !l.starts_with("fly_keys =")).map(|l| format!("{l}\n")).collect();
+        assert_eq!(unlike(&older), None);
+        let upgraded = with_in(&older, "[options]", "fly_keys", "arrows");
+        assert_eq!(value_in(&upgraded, "[options]", "fly_keys"), Some("arrows"));
+        assert_eq!(unlike(&upgraded), None);
+        let back = with_in(&upgraded, "[options]", "fly_keys", "numpad");
+        assert_eq!(value_in(&back, "[options]", "fly_keys"), Some("numpad"));
     }
 
     #[test]

@@ -184,8 +184,12 @@ impl Recorder {
             let mut done = Err("there is no list".to_owned());
             let all = [samples.clone(), material.clone(), exposure.clone(), rays.clone(), lit.clone()];
             let l = Lit { samples: &samples, rays: &rays, material: (&material, format), exposure: &exposure, lit: &lit, scales: at, words };
+            let lean = crate::engine::parts::RR_OWN_LEAN.on();
             self.aside(&all, |list| {
-                rays::barrier(list);
+                // `aside()` already closed the engine's list to `Home` (`SYNC_ALL`) and `record()` emits `Home -> Written` (`SYNC_ALL`) on `lit`.
+                if !lean {
+                    rays::barrier(list);
+                }
                 done = record(&r.device, list, &l);
             });
             done

@@ -30,18 +30,64 @@ pub(super) const FRAMES: u64 = 6;
 /// Frames a block keeps its memory with nothing in it, if that is not too long ([`card::is_done_with`]). (Whoever drives through a town comes for it
 /// again at once.)
 const KEPT: u64 = 300;
+/// Cards with at least this much effective dedicated memory keep empty ray-structure blocks mapped by default (`RT_STAYS_MAPPED`).
+const ROOMY_CARD: u64 = 10 << 30;
+/// Minimum DXGI budget headroom below which roomy non-Radeon cards reclaim empty ray-structure heaps (4K / OBS / second start).
+const RECLAIM_BELOW: u64 = 384 << 20;
+/// Maximum empty blocks unmapped and completed heaps released per frame when [`paced_free`] is active (ignored on `promise::is_in_doubt`).
+const PACED_UNMAP: usize = 4;
+const PACED_DROP: usize = 1;
 
-/// Whether no memory is taken from behind a field while it lives. Three of four runs on an RX 9060 XT ended with the card stopped where another
-/// project took it from structures nothing used any more, and none of four where it stayed, for some 40 MB. Our classic engine leaves it there on
-/// these cards, too. `XIAOHU_NATIVE_RT_STAYS_MAPPED`: `1` on every card, `0` on none.
-fn keeps() -> bool {
+/// `XIAOHU_NATIVE_FIELD_PACED_FREE=1` (off by default): caps empty ray-structure block unmaps (`<= 4`) and heap drops (`<= 1`) per frame outside `Field::books`.
+fn paced_free() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FIELD_PACED_FREE");
+        if on {
+            tracing::info!("PC renderer: paced ray-structure heap release active (<= {PACED_UNMAP} unmaps, <= {PACED_DROP} drop/frame; XIAOHU_NATIVE_FIELD_PACED_FREE=1)");
+        }
+        on
+    })
+}
+
+fn paced_limits(paced: bool, in_doubt: bool) -> (usize, usize) {
+    if paced && !in_doubt { (PACED_UNMAP, PACED_DROP) } else { (usize::MAX, usize::MAX) }
+}
+
+fn asked_keeps() -> Option<bool> {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("XIAOHU_NATIVE_RT_STAYS_MAPPED").ok()?.trim() {
+    *ASKED.get_or_init(|| match std::env::var("XIAOHU_NATIVE_RT_STAYS_MAPPED").ok()?.trim() {
         "0" => Some(false),
         "1" => Some(true),
         _ => None,
-    });
-    asked.unwrap_or_else(|| card::radeon().is_some() && !crate::panels::on_wine())
+    })
+}
+
+fn keeps_always_for(asked: Option<bool>, radeon: bool, on_wine: bool) -> bool {
+    asked.unwrap_or(radeon && !on_wine)
+}
+
+fn keeps_for(asked: Option<bool>, radeon: bool, on_wine: bool, effective_memory: u64) -> bool {
+    asked.unwrap_or_else(|| (radeon && !on_wine) || effective_memory >= ROOMY_CARD)
+}
+
+/// Whether empty ray-structure blocks stay mapped in this frame: always on Radeon (`!on_wine`) or explicit `=1`;
+/// on roomy (`>= 10 GiB`) non-Radeon cards only while memory is neither refused nor below [`RECLAIM_BELOW`].
+fn stays_mapped_now(keeps: bool, keeps_always: bool, in_doubt: bool, budget_free: Option<u64>) -> bool {
+    keeps && (keeps_always || (!in_doubt && budget_free.is_none_or(|free| free >= RECLAIM_BELOW)))
+}
+
+/// Whether no memory is taken from behind a field while it lives. Three of four runs on an RX 9060 XT ended with the card stopped where another
+/// project took it from structures nothing used any more, and none of four where it stayed, for some 40 MB. Our classic engine leaves it there on
+/// these cards, too; cards with >= 10 GiB effective memory also keep blocks mapped by default (`rp-soakfix`: 0 freezes in 10 min).
+/// `XIAOHU_NATIVE_RT_STAYS_MAPPED`: `1` on every card, `0` on none.
+fn keeps() -> bool {
+    let effective_memory = card::get().map_or(0, |c| super::limit::of(c.memory));
+    keeps_for(asked_keeps(), card::radeon().is_some(), crate::panels::on_wine(), effective_memory)
+}
+
+fn keeps_always() -> bool {
+    keeps_always_for(asked_keeps(), card::radeon().is_some(), crate::panels::on_wine())
 }
 
 /// `XIAOHU_NATIVE_RAY_BLOCK_KB=512` (or 256, 1024; off by itself): smaller blocks, of which fewer stay half empty between structures that come and go. Each
@@ -74,6 +120,8 @@ pub(super) struct Field {
     device: ID3D12Device,
     /// [`keeps`].
     keeps: bool,
+    /// [`keeps_always`]: true on Radeon (`!on_wine`) or explicit `=1`, where empty blocks must never unmap.
+    keeps_always: bool,
     mapper: Arc<Mapper>,
     /// Present when the entire field lives in one placed buffer (`XIAOHU_NATIVE_RT_PLACED`) instead of a reserved tiled resource.
     placed_heap: Option<ID3D12Heap>,
@@ -209,6 +257,7 @@ impl Field {
             Ok(Field {
                 device: device.clone(),
                 keeps: keeps(),
+                keeps_always: keeps_always(),
                 mapper: mapper.clone(),
                 placed_heap: None,
                 va: resource.GetGPUVirtualAddress(),
@@ -255,6 +304,7 @@ impl Field {
             Ok(Field {
                 device: device.clone(),
                 keeps: true,
+                keeps_always: true,
                 mapper: mapper.clone(),
                 placed_heap: Some(heap),
                 va: resource.GetGPUVirtualAddress(),
@@ -375,50 +425,78 @@ impl Field {
     }
 
     pub(super) fn frame(&self, now: u64) {
-        let mut b = self.lock();
-        b.now = now;
-        let block = b.block;
-        while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
-            let (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
-            if of.memory && self.placed_heap.is_none() {
-                for n in blocks_of(block, at, bytes) {
-                    b.blocks[n].pieces -= 1;
-                    if b.blocks[n].pieces == 0 {
-                        b.empty.push_back((now, n as u32, Instant::now()));
+        let in_doubt = promise::is_in_doubt();
+        let stays = stays_mapped_now(self.keeps, self.keeps_always, in_doubt, card::budget_free());
+        let emergency = self.keeps && !stays;
+        let (unmap_limit, drop_limit) = paced_limits(paced_free() || emergency, in_doubt);
+        let mut dropped = Vec::new();
+        {
+            let mut b = self.lock();
+            b.now = now;
+            let block = b.block;
+            while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
+                let (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
+                if of.memory && self.placed_heap.is_none() {
+                    for n in blocks_of(block, at, bytes) {
+                        b.blocks[n].pieces -= 1;
+                        if b.blocks[n].pieces == 0 {
+                            b.empty.push_back((now, n as u32, Instant::now()));
+                        }
+                    }
+                }
+                if of.addresses {
+                    b.join(at, bytes);
+                }
+            }
+            if self.placed_heap.is_some() {
+                return;
+            }
+            if stays {
+                b.empty.clear();
+            }
+            let mut freed = Vec::new();
+            if emergency {
+                let count = b.blocks.len();
+                for n in 0..count {
+                    if freed.len() >= unmap_limit {
+                        break;
+                    }
+                    if b.blocks[n].pieces == 0
+                        && let Some(heap) = b.blocks[n].heap.take()
+                    {
+                        self.map(block, n, None);
+                        b.backed -= 1;
+                        freed.push(heap);
+                    }
+                }
+                b.empty.clear();
+            } else {
+                while freed.len() < unmap_limit && b.empty.front().is_some_and(|&(since, _, at)| since + KEPT <= now || card::is_done_with(at)) {
+                    let (since, n, _) = b.empty.pop_front().expect("just seen");
+                    // (Used again since: if it ran empty again, that is written down behind this one.)
+                    let again = b.empty.iter().any(|&(later, m, _)| m == n && later > since);
+                    if b.blocks[n as usize].pieces == 0
+                        && !again
+                        && let Some(heap) = b.blocks[n as usize].heap.take()
+                    {
+                        self.map(block, n as usize, None);
+                        b.backed -= 1;
+                        freed.push(heap);
                     }
                 }
             }
-            if of.addresses {
-                b.join(at, bytes);
+            if !freed.is_empty() {
+                let sent = self.mapper.sent();
+                b.gone.extend(freed.into_iter().map(|h| (sent, h)));
+            }
+            let done = self.mapper.done();
+            while dropped.len() < drop_limit && b.gone.front().is_some_and(|(sent, _)| *sent <= done) {
+                if let Some((_, heap)) = b.gone.pop_front() {
+                    dropped.push(heap);
+                }
             }
         }
-        if self.placed_heap.is_some() {
-            return;
-        }
-        if self.keeps {
-            b.empty.clear();
-        }
-        let mut freed = Vec::new();
-        while b.empty.front().is_some_and(|&(since, _, at)| since + KEPT <= now || card::is_done_with(at)) {
-            let (since, n, _) = b.empty.pop_front().expect("just seen");
-            // (Used again since: if it ran empty again, that is written down behind this one.)
-            let again = b.empty.iter().any(|&(later, m, _)| m == n && later > since);
-            if b.blocks[n as usize].pieces == 0
-                && !again
-                && let Some(heap) = b.blocks[n as usize].heap.take()
-            {
-                self.map(block, n as usize, None);
-                b.backed -= 1;
-                freed.push(heap);
-            }
-        }
-        if !freed.is_empty() {
-            let sent = self.mapper.sent();
-            b.gone.extend(freed.into_iter().map(|h| (sent, h)));
-        }
-        while b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done()) {
-            b.gone.pop_front();
-        }
+        drop(dropped);
     }
 
     /// For the report of a lost card: the first tile of the block whose heap Windows means by `object`.
@@ -665,5 +743,34 @@ mod tests {
         assert_eq!(f.take(4096).unwrap(), a);
         let said = gpu.complaints();
         assert!(said.is_empty(), "WARP debug/GBV complaints: {}", said.join(" | "));
+    }
+
+    #[test]
+    fn keeps_defaults_on_for_roomy_cards_and_paced_free_stays_opt_in() {
+        if std::env::var_os("XIAOHU_NATIVE_FIELD_PACED_FREE").is_none() {
+            assert!(!paced_free());
+        }
+        assert_eq!(paced_limits(true, false), (PACED_UNMAP, PACED_DROP));
+        assert_eq!(paced_limits(true, true), (usize::MAX, usize::MAX));
+        assert_eq!(paced_limits(false, false), (usize::MAX, usize::MAX));
+        assert!(keeps_for(None, false, false, 12 << 30));
+        assert!(keeps_for(None, false, false, 10 << 30));
+        assert!(!keeps_for(None, false, false, 8 << 30));
+        assert!(keeps_for(None, true, false, 8 << 30));
+        assert!(!keeps_for(None, true, true, 8 << 30));
+        assert!(!keeps_for(Some(false), false, false, 16 << 30));
+        assert!(keeps_for(Some(true), false, false, 8 << 30));
+        // Roomy non-Radeon cards stay mapped while headroom is healthy, but reclaim empty blocks on low budget or OOM retry.
+        assert!(!keeps_always_for(None, false, false));
+        assert!(keeps_always_for(None, true, false));
+        assert!(keeps_always_for(Some(true), false, false));
+        assert!(stays_mapped_now(true, false, false, None));
+        assert!(stays_mapped_now(true, false, false, Some(1015 << 20)));
+        assert!(stays_mapped_now(true, false, false, Some(RECLAIM_BELOW)));
+        assert!(!stays_mapped_now(true, false, false, Some(RECLAIM_BELOW - 1)));
+        assert!(!stays_mapped_now(true, false, true, Some(1015 << 20)));
+        // Radeon (!on_wine) and explicit =1 stay mapped even under OOM retry.
+        assert!(stays_mapped_now(true, true, true, Some(0)));
+        assert!(!stays_mapped_now(false, false, false, Some(4096 << 20)));
     }
 }

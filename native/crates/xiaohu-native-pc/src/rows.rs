@@ -54,7 +54,7 @@ pub static ROWS: &[Row] = &[
     now("fps_line", "XIAOHU_NATIVE_FPS_LINE", &["1", "0"]),
     now("cores", "XIAOHU_NATIVE_CORES", &["free", "ccd"]),
     now("fog_filter", "XIAOHU_NATIVE_FOG_FILTER", &["0", "1"]),
-    now("water_filter", "XIAOHU_NATIVE_WATER_FILTER", &["0", "1"]),
+    now("water_filter", "XIAOHU_NATIVE_WATER_FILTER", &["1", "0"]),
     always("rebar", "The game writes straight into the card's memory. The renderer needs that and has no other way."),
     always("wc_no_back", "Only the few pictures the game itself reads are copied back."),
     always("inplace_view", "The card reads the game's memory where it is; nothing is copied for it first."),
@@ -220,5 +220,15 @@ mod tests {
                 Does::Always(why) | Does::Nothing(why) => assert!(!why.is_empty() && row.var.is_none()),
             }
         }
+    }
+
+    #[test]
+    fn water_filter_defaults_on_and_turns_off() {
+        let _one = render::smooth::test_lock();
+        assert_eq!(is("water_filter"), Some("1"));
+        assert!(render::smooth::water_asked());
+        assert!(set("water_filter", "0") && is("water_filter") == Some("0") && !render::smooth::water_asked());
+        assert!(!set("water_filter", "2") && !render::smooth::water_asked());
+        assert!(set("water_filter", "1") && is("water_filter") == Some("1") && render::smooth::water_asked());
     }
 }

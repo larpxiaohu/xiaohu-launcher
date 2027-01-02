@@ -75,6 +75,8 @@ fn the_engine_finds_its_way_through_the_tables() {
         Order::Write { address, value } => format!("write {} {value}", address == at),
         Order::Note { value, .. } => format!("note {value}"),
         Order::Over(name, _) => format!("over {name}"),
+        Order::Beside { slot, .. } => format!("beside {slot}"),
+        Order::JoinBeside(slot) => format!("join {slot:?}"),
     };
     assert_eq!(lock(&of.orders).iter().map(said).collect::<Vec<_>>(), ["run", "write true 5", "wait true 5", "run"]);
     // The room for packets the engine writes itself is none, whatever it does to the list.

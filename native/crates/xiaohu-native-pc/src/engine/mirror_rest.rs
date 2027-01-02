@@ -22,7 +22,7 @@ use xiaohu_native_game::hooks::Function;
 use super::beats::{self, Three};
 use super::gather_rest::{self, Rule, STRICT, State};
 use super::motion_rest::FAST_PERIOD_US;
-use super::parts::{MIRROR_DRY_AT_SPEED, MIRROR_REST, MIRROR_REST_RAYLESS, MIRROR_TURN, REFLECT_SKY, SKY_LIGHT, SKY_WITH_REST};
+use super::parts::{MIRROR_DRY_AT_SPEED, MIRROR_REST, MIRROR_REST_RAYLESS, MIRROR_TURN, MIRROR_WIDE, REFLECT_SKY, SKY_LIGHT, SKY_WITH_REST};
 use super::probe_rest::{PAUSE_US, STEPS, Step, Title, leads};
 use super::water_rest::PERIOD_US;
 use crate::render::mirror_rest as passes;
@@ -52,6 +52,15 @@ const TURN_BASE: Rule = Rule { unseen: 0.008, settles: 4, uneven: 0.005, togethe
 ///   (`MIRROR_DRIVE_RAYS`'s `12 m` + `0.8 %` rested 0/300 in 15 of 26 city driving windows), caps cumulative border disocclusion at `1.4 %`
 ///   (~23.9 px at 1704w, ~26.9 px at 1920w — leaving an 8+ px margin inside the 32 px 5-ring fill), and settles in 3 frames behind sharp turns.
 const TURN_DRIVE_RAYS: Rule = Rule { unseen: 0.014, settles: 3, uneven: f32::INFINITY, together: 0.014, near: 15.0 };
+/// Drawn pixels reached by the 6-ring wave32 rested shader (`71883e40620a567a.rested.wide.compute.hlsl`: 64 px, one to spare).
+const WIDE_FILLS: f32 = 63.0;
+/// With [`MIRROR_WIDE`] (`XIAOHU_NATIVE_PC_MIRROR_WIDE=1`, rays ON alone, 64 px 6-ring fill):
+/// * Standing and walking (`speed < 6 m/s`): keeps `near = 5 m` and flick guard (`uneven = 0.006`), caps cumulative border strip at `1.4 %`
+///   (`~35.8 px` at native 2560w — well inside the 64 px 6-ring fill).
+const WIDE_BASE: Rule = Rule { unseen: 0.012, settles: 4, uneven: 0.006, together: 0.014, near: 5.0 };
+/// * Driving (`speed >= 6 m/s`): `near = 15 m` and `1.9 %` cumulative border strip (`~48.6 px` at native 2560w — 15+ px margin inside 64 px),
+///   unlocking 45 fps city driving windows that 32 px (`1.21 %` at 2560w) locked out while sharp turns still trace every frame.
+const WIDE_DRIVE_RAYS: Rule = Rule { unseen: 0.019, settles: 3, uneven: f32::INFINITY, together: 0.019, near: 15.0 };
 
 /// Frames since the last line that rested by the walk's rule alone.
 static WIDER: AtomicU64 = AtomicU64::new(0);
@@ -69,6 +78,8 @@ static ROOM_CROSSED: AtomicBool = AtomicBool::new(false);
 static DRIVE_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Ray-traced turn-rule telemetry since the last log line: `[frames_asked, frames_on, rested_on, driving_on, rested_driving, room_wakes]`.
 static TURN_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Wide 6-ring wave32 telemetry since the last log line: `[frames_asked, frames_ready, frames_on, rested_on, driving_on, rested_driving, room_wakes]`.
+static WIDE_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Speed thresholds (m/s) and soft ramp times (s) for [`MIRROR_DRY_AT_SPEED`].
 const DRY_ENGAGE_MPS: f32 = 12.0;
@@ -152,10 +163,19 @@ fn turn_rules(rays: bool, mirror_turn: bool, walk: Option<Rule>, drive: Option<R
     }
 }
 
+/// Selects base and driving rules when [`MIRROR_WIDE`] is active with rays and its 6-ring shader is compiled; otherwise falls back to [`turn_rules`].
+fn wide_rules(rays: bool, mirror_wide: bool, mirror_turn: bool, walk: Option<Rule>, drive: Option<Rule>) -> (Rule, Option<Rule>) {
+    if rays && mirror_wide {
+        (walk.unwrap_or(WIDE_BASE), Some(WIDE_DRIVE_RAYS))
+    } else {
+        turn_rules(rays, mirror_turn, walk, drive)
+    }
+}
+
 unsafe extern "system" fn mirrors() {
     if let Some(&title) = PLACED.get() {
         // SAFETY: we stand in for a function of the update's, on its thread; its own data.
-        let (step, even, keep) = unsafe {
+        let (step, even, keep, use_wide) = unsafe {
             let (refused, ready) = (title.read::<u8>(REFUSED) != 0 || title.read::<f32>(TRUSTED) < 1.0, passes::ready());
             WHY[0].fetch_add(refused.into(), Relaxed);
             WHY[1].fetch_add((!ready).into(), Relaxed);
@@ -169,13 +189,21 @@ unsafe extern "system" fn mirrors() {
             let rays = crate::render::finds_with_rays();
             let mirror_turn = rays && MIRROR_TURN.on();
             let turn_asked = rays && MIRROR_TURN.is_in_place();
+            let wide_ready = passes::wide_ready();
+            let mirror_wide = rays && MIRROR_WIDE.on() && wide_ready;
+            let wide_asked = rays && MIRROR_WIDE.is_in_place();
             let base_drive = gather_rest::mirror_drive_rule(rayless, rays);
-            let (rule, drive) = turn_rules(rays, mirror_turn, gather_rest::walk(true), base_drive);
-            let (rule, drive) = if rays { (gather_rest::within_fill(rule), drive.map(gather_rest::within_fill)) } else { (rule, drive) };
+            let (rule, drive) = wide_rules(rays, mirror_wide, mirror_turn, gather_rest::walk(true), base_drive);
+            let (rule, drive) = if !rays {
+                (rule, drive)
+            } else if mirror_wide {
+                (gather_rest::within_fill_px(rule, WIDE_FILLS), drive.map(|r| gather_rest::within_fill_px(r, WIDE_FILLS)))
+            } else {
+                (gather_rest::within_fill(rule), drive.map(gather_rest::within_fill))
+            };
             let crossed = ROOM_CROSSED.swap(false, Relaxed);
             let now_us = beats::now_us();
             let even = beats::even();
-            let busy = beats::earlier_due(beats::Stage::Mirrors);
             let (dry_factor, dry_engaged, dry_wet, dry_asked, dry_speed) = if MIRROR_DRY_AT_SPEED.is_asked_for() {
                 let wet = super::rain::is_raining(title.0);
                 let blocked = !MIRROR_DRY_AT_SPEED.on()
@@ -202,11 +230,11 @@ unsafe extern "system" fn mirrors() {
             state.set_period_us(period_us);
             state.set_place(if even { 2 * period_us / 3 } else { 0 });
             state.set_even(even);
-            state.set_defer_busy(busy);
-            state.stands_at(beats::place(Three::Mirrors));
+            state.set_defer_stage(beats::Stage::Mirrors);
+            state.stands_at(beats::place_for(Three::Mirrors, works && (rays || rayless) && !passes::blocked_by_mode()));
             state.drive_with(eff_drive);
-            let woke = crossed && (eff_drive.is_some() || mirror_turn);
-            if woke || (crossed && sky_rest_asked) {
+            let woke = crossed && (eff_drive.is_some() || mirror_turn || mirror_wide);
+            if crossed {
                 state.wake_for_room(now_us);
             }
             let step = state.frame(title, works, refused || !ready, (COUNT, APART), rule, [rayless, beats::common()]);
@@ -214,6 +242,7 @@ unsafe extern "system" fn mirrors() {
                 gather_rest::note_sky_mirror_rest(step == Step::Rests);
             }
             beats::note_due(beats::Stage::Mirrors, step);
+            beats::note_slow_rest(Three::Mirrors, step == Step::Rests);
             WIDER.fetch_add(state.rested_wider().into(), Relaxed);
             if base_drive.is_some() {
                 DRIVE_COUNTS[0].fetch_add(1, Relaxed);
@@ -242,6 +271,23 @@ unsafe extern "system" fn mirrors() {
                     }
                 }
             }
+            if wide_asked {
+                WIDE_COUNTS[0].fetch_add(1, Relaxed);
+                if wide_ready {
+                    WIDE_COUNTS[1].fetch_add(1, Relaxed);
+                }
+                if mirror_wide {
+                    WIDE_COUNTS[2].fetch_add(1, Relaxed);
+                    WIDE_COUNTS[3].fetch_add(u64::from(step == Step::Rests), Relaxed);
+                    if state.is_driving() {
+                        WIDE_COUNTS[4].fetch_add(1, Relaxed);
+                        WIDE_COUNTS[5].fetch_add(u64::from(step == Step::Rests), Relaxed);
+                    }
+                    if woke {
+                        WIDE_COUNTS[6].fetch_add(1, Relaxed);
+                    }
+                }
+            }
             if dry_asked {
                 DRY_COUNTS[0].fetch_add(1, Relaxed);
                 if dry_wet {
@@ -258,8 +304,9 @@ unsafe extern "system" fn mirrors() {
                 }
             }
             // (Skip copying hit distances aside while the view-turn settling window guarantees the next two frames cannot rest.)
-            (step, even, state.settles_in() < 3)
+            (step, even, state.settles_in() < 3, mirror_wide)
         };
+        passes::use_wide(use_wide);
         passes::frame(step == Step::Rests);
         passes::keep(keep);
         if even {
@@ -307,6 +354,20 @@ fn format_turn_line(asked: u64, on: u64, rested: u64, driving: u64, rested_drivi
     })
 }
 
+/// For the log: how often [`super::parts::MIRROR_WIDE`] used the 6-ring wave32 rested shader and widened high-resolution rest limits.
+pub(crate) fn wide_line() -> Option<String> {
+    let [asked, ready, on, rested, driving, rested_driving, wakes] = WIDE_COUNTS.each_ref().map(|n| n.swap(0, Relaxed));
+    format_wide_line(asked, ready, on, rested, driving, rested_driving, wakes)
+}
+
+fn format_wide_line(asked: u64, ready: u64, on: u64, rested: u64, driving: u64, rested_driving: u64, wakes: u64) -> Option<String> {
+    (asked > 0).then(|| {
+        format!(
+            "mirror_wide: active in {on} of {asked} frames with rays (wide shader ready in {ready}, rested in {rested}; driving {rested_driving} of {driving}, room wakes {wakes}; XIAOHU_NATIVE_PC_MIRROR_WIDE=0: not)"
+        )
+    })
+}
+
 /// For the log: how often [`super::parts::MIRROR_DRY_AT_SPEED`] softened dry-road reflections toward 20 Hz.
 pub(crate) fn dry_speed_line() -> Option<String> {
     let [on, active, rested, wet, wakes, peak_cm_s] = DRY_COUNTS.each_ref().map(|n| n.swap(0, Relaxed));
@@ -328,6 +389,9 @@ pub(super) unsafe fn install(base: usize) {
         if MIRROR_TURN.wanted() {
             MIRROR_TURN.is_not("requires XIAOHU_NATIVE_PC_MIRROR_REST=1");
         }
+        if MIRROR_WIDE.wanted() {
+            MIRROR_WIDE.is_not("requires XIAOHU_NATIVE_PC_MIRROR_REST=1");
+        }
         return;
     }
     // SAFETY: code of the program mapped at `base`, by contract.
@@ -346,6 +410,9 @@ pub(super) unsafe fn install(base: usize) {
             passes::asks();
             let _ = PLACED.set(Title(base));
             MIRROR_REST.is_there("the rays of the reflections on solid things are traced 30 times a second, not in every frame, while the view does not turn");
+            if MIRROR_WIDE.wanted() {
+                MIRROR_WIDE.is_there("opaque reflections use the 6-ring wave32 rested shader (64 px fill) and wider high-res edge limits");
+            }
         }
         Err(e) => MIRROR_REST.is_not(&e),
     }
@@ -441,6 +508,53 @@ mod tests {
         assert_eq!(
             format_turn_line(300, 300, 150, 280, 140, 2).as_deref(),
             Some("mirror_turn: active in 300 of 300 frames with rays (rested in 150; driving 140 of 280, room wakes 2; XIAOHU_NATIVE_PC_MIRROR_TURN=0: not)")
+        );
+    }
+
+    #[test]
+    fn mirror_wide_unlocks_2560p_driving_within_the_64_pixel_fill_and_traces_sharp_turns() {
+        let walk = gather_rest::walk_rule(None, true);
+        assert_eq!(wide_rules(true, false, true, None, Some(gather_rest::MIRROR_DRIVE_RAYS)), (TURN_BASE, Some(TURN_DRIVE_RAYS)));
+        assert_eq!(wide_rules(false, true, true, None, Some(gather_rest::MIRROR_DRIVE_RAYLESS)), (RULE, Some(gather_rest::MIRROR_DRIVE_RAYLESS)));
+        assert_eq!(wide_rules(true, true, true, None, Some(gather_rest::MIRROR_DRIVE_RAYS)), (WIDE_BASE, Some(WIDE_DRIVE_RAYS)));
+        assert_eq!(wide_rules(true, true, false, Some(walk), None), (walk, Some(WIDE_DRIVE_RAYS)));
+
+        // Fits inside 64 px at 2560w without clamping, and clamps cleanly to 63 px at 3840w.
+        assert_eq!(gather_rest::fits_px(WIDE_BASE, 2560.0, WIDE_FILLS), WIDE_BASE);
+        assert_eq!(gather_rest::fits_px(WIDE_DRIVE_RAYS, 2560.0, WIDE_FILLS), WIDE_DRIVE_RAYS);
+        assert!(WIDE_BASE.together * 2560.0 < 40.0 && WIDE_DRIVE_RAYS.together * 2560.0 < 50.0);
+        let fit_4k = gather_rest::fits_px(WIDE_DRIVE_RAYS, 3840.0, WIDE_FILLS);
+        assert!(fit_4k.together * 3840.0 <= 64.0 && fit_4k.unseen * 3840.0 <= 64.0);
+
+        let edge = |now: gather_rest::Eye, before: gather_rest::Eye, near: f32| {
+            now.unseen_by(&before, near).max(now.unseen_by(&before, 5000.0)).max(before.unseen_by(&now, 5000.0))
+        };
+        let origin = gather_rest::looking(0.0, [0.0; 3]);
+
+        // 2560w 31-px clamp (1.21 %) locks out 0.28 m/f lateral drift and 0.75 deg/f curves at 15 m, while WIDE_DRIVE_RAYS rests.
+        let clamp_31 = gather_rest::fits_px(TURN_DRIVE_RAYS, 2560.0, 31.0);
+        let drift_45 = edge(gather_rest::looking(0.0, [0.0, -0.28, 0.0]), origin, WIDE_DRIVE_RAYS.near);
+        let curve_45 = edge(gather_rest::looking(0.75, [0.33, 0.0, 0.0]), origin, WIDE_DRIVE_RAYS.near);
+        assert!(drift_45 > clamp_31.unseen && drift_45 <= WIDE_DRIVE_RAYS.unseen, "drift_45={drift_45}");
+        assert!(curve_45 > clamp_31.unseen && curve_45 <= WIDE_DRIVE_RAYS.unseen, "curve_45={curve_45}");
+
+        // Sharp turns (1.25 deg/f and 1.50 deg/f) still exceed WIDE_DRIVE_RAYS.unseen and trace every frame.
+        let sharp_75 = edge(gather_rest::looking(1.25, [25.0 / 60.0, 0.0, 0.0]), origin, WIDE_DRIVE_RAYS.near);
+        let sharp_90 = edge(gather_rest::looking(1.50, [25.0 / 60.0, 0.0, 0.0]), origin, WIDE_DRIVE_RAYS.near);
+        assert!(sharp_75 > WIDE_DRIVE_RAYS.unseen && sharp_90 > WIDE_DRIVE_RAYS.unseen, "sharp_75={sharp_75} sharp_90={sharp_90}");
+
+        // Standing/walking gentle pan rests, flick trips uneven, fast look traces.
+        let walk_pan = edge(gather_rest::looking(0.55, [0.1, 0.0, 0.0]), origin, WIDE_BASE.near);
+        let flick = edge(gather_rest::looking(0.50, [0.0; 3]), origin, WIDE_BASE.near);
+        let fast = edge(gather_rest::looking(1.00, [0.0; 3]), origin, WIDE_BASE.near);
+        assert!(walk_pan > TURN_BASE.unseen && walk_pan <= WIDE_BASE.unseen, "walk_pan={walk_pan}");
+        assert!(flick <= WIDE_BASE.unseen && flick > WIDE_BASE.uneven, "flick={flick}");
+        assert!(fast > WIDE_BASE.unseen, "fast={fast}");
+
+        assert_eq!(format_wide_line(0, 0, 0, 0, 0, 0, 0), None);
+        assert_eq!(
+            format_wide_line(300, 300, 300, 148, 280, 140, 2).as_deref(),
+            Some("mirror_wide: active in 300 of 300 frames with rays (wide shader ready in 300, rested in 148; driving 140 of 280, room wakes 2; XIAOHU_NATIVE_PC_MIRROR_WIDE=0: not)")
         );
     }
 }

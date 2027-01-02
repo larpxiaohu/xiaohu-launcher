@@ -35,6 +35,7 @@ Add-NuEnglish @{
     'play.look.balanced'   = 'Balanced'
     'play.look.picture'    = 'Prettier'
     'play.look.chosen'     = 'chosen'
+    'play.look.undo'       = 'Undo'
     'play.tag.fg'          = 'Frame generation on'
     'play.tag.fg_off'      = 'Frame generation off'
     'play.tag.scale_fast'  = 'Softer picture'
@@ -62,6 +63,19 @@ Add-NuEnglish @{
     'play.crash'           = 'The game stopped unexpectedly last time.'
     'play.crash.report'    = 'Make a report of it'
     'play.crash.again'     = 'Play again'
+    'play.adv.quick'       = 'Quick controls'
+    'play.adv.sixty'       = 'Aim for 60 fps'
+    'play.adv.sixty.tip'   = 'Adjusts picture size and detail for 60 drawn frames a second where your card can.'
+    'play.adv.all'         = 'All settings'
+    'play.adv.world'       = 'Before you play & saves'
+    'play.adv.saves'       = 'Saves'
+    'play.adv.pc'          = 'This PC'
+    'play.adv.prepare'     = 'Prepare shaders'
+    'play.adv.details'     = 'This PC details'
+    'play.adv.logs'        = 'Logs'
+    'play.adv.report'      = 'Report'
+    'play.adv.summary'     = 'Next start: {0}'
+    'play.adv.custom'      = '{0} from Advanced'
 }
 
 function Get-NuPlayXaml {
@@ -98,6 +112,7 @@ function Get-NuPlayXaml {
 
       <StackPanel x:Name="NuPlayOldHost"/>
 
+      <StackPanel x:Name="NuPlaySimplePanel">
       <Grid Margin="0,0,0,24">
         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
         <Button x:Name="NuPlayBtn" Style="{StaticResource NuBtnPlay}" Content="@@play.go@@" MinWidth="430"/>
@@ -138,11 +153,17 @@ function Get-NuPlayXaml {
           </StackPanel>
         </RadioButton>
       </UniformGrid>
-      <TextBlock x:Name="NuPlayStays" Style="{StaticResource NuMuted}" FontSize="15.5" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed"/>
+      <DockPanel x:Name="NuPlayLookFoot" Margin="0,10,0,0" Visibility="Collapsed">
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+          <Button x:Name="NuPlayCustomBtn" Style="{StaticResource NuBtnGhost}" Padding="10,4" MinHeight="30" Margin="0,0,6,0" Visibility="Collapsed"/>
+          <Button x:Name="NuPlayUndoBtn" Style="{StaticResource NuBtnGhost}" Content="@@play.look.undo@@" Padding="10,4" MinHeight="30" Visibility="Collapsed"/>
+        </StackPanel>
+        <TextBlock x:Name="NuPlayStays" Style="{StaticResource NuMuted}" FontSize="15.5" TextWrapping="Wrap" VerticalAlignment="Center" Visibility="Collapsed"/>
+      </DockPanel>
 
       <TextBlock x:Name="NuPlayNewTitle" Style="{StaticResource NuH2}" Margin="0,24,0,12" Text="@@play.new.title@@"/>
       <UniformGrid x:Name="NuPlayNew" Columns="3" Margin="0,0,-16,0">
-        <Border Style="{StaticResource NuCard}" Margin="0,0,16,0">
+        <Border x:Name="NuPlayReplayCard" Style="{StaticResource NuCard}" Margin="0,0,16,0">
           <DockPanel>
             <Button DockPanel.Dock="Bottom" x:Name="NuPlayReplayBtn" Style="{StaticResource NuBtn}" HorizontalAlignment="Left" Margin="0,8,0,0" Content="@@play.new.replay.btn@@"/>
             <StackPanel>
@@ -156,7 +177,7 @@ function Get-NuPlayXaml {
               </Canvas></Viewbox>
             </Border>
             <TextBlock Style="{StaticResource NuH2}" FontSize="19" Text="@@play.new.replay@@"/>
-            <TextBlock x:Name="NuPlayReplaySaid" Style="{StaticResource NuMuted}" FontSize="14" Margin="0,2,0,0" Text="@@play.new.replay.said@@"/>
+            <TextBlock x:Name="NuPlayReplaySaid" Style="{StaticResource NuMuted}" FontSize="14" Margin="0,2,0,0" Text="@@play.new.replay.said@@" Visibility="Collapsed"/>
             <WrapPanel Margin="0,10,0,0">
               <DockPanel Margin="0,0,12,6"><ContentControl Style="{StaticResource NuKey}" Content="Home" Margin="0,0,6,0"/><TextBlock Style="{StaticResource NuMuted}" FontSize="13.5" VerticalAlignment="Center" Text="@@play.new.replay.rec@@"/></DockPanel>
               <DockPanel Margin="0,0,12,6"><ContentControl Style="{StaticResource NuKey}" Content="F11" Margin="0,0,6,0"/><TextBlock Style="{StaticResource NuMuted}" FontSize="13.5" VerticalAlignment="Center" Text="@@play.new.replay.open@@"/></DockPanel>
@@ -164,7 +185,7 @@ function Get-NuPlayXaml {
             </StackPanel>
           </DockPanel>
         </Border>
-        <Border Style="{StaticResource NuCard}" Margin="0,0,16,0">
+        <Border x:Name="NuPlayPhotoCard" Style="{StaticResource NuCard}" Margin="0,0,16,0">
           <DockPanel>
             <Button DockPanel.Dock="Bottom" x:Name="NuPlayPhotoBtn" Style="{StaticResource NuBtn}" HorizontalAlignment="Left" Margin="0,8,0,0" Content="@@play.new.how@@"/>
             <StackPanel>
@@ -177,7 +198,7 @@ function Get-NuPlayXaml {
               </Canvas></Viewbox>
             </Border>
             <TextBlock Style="{StaticResource NuH2}" FontSize="19" Text="@@play.new.photo@@"/>
-            <TextBlock x:Name="NuPlayPhotoSaid" Style="{StaticResource NuMuted}" FontSize="14" Margin="0,2,0,0" Text="@@play.new.photo.said@@"/>
+            <TextBlock x:Name="NuPlayPhotoSaid" Style="{StaticResource NuMuted}" FontSize="14" Margin="0,2,0,0" Text="@@play.new.photo.said@@" Visibility="Collapsed"/>
             <WrapPanel Margin="0,10,0,0">
               <ContentControl Style="{StaticResource NuKey}" Content="End" Margin="0,0,6,6"/>
               <TextBlock Style="{StaticResource NuMuted}" FontSize="13.5" VerticalAlignment="Center" Margin="0,0,0,6" Text="@@play.new.ingame@@"/>
@@ -185,7 +206,7 @@ function Get-NuPlayXaml {
             </StackPanel>
           </DockPanel>
         </Border>
-        <Border Style="{StaticResource NuCard}" Margin="0,0,16,0">
+        <Border x:Name="NuPlayTuneCard" Style="{StaticResource NuCard}" Margin="0,0,16,0">
           <DockPanel>
             <Button DockPanel.Dock="Bottom" x:Name="NuPlayTuneBtn" Style="{StaticResource NuBtn}" HorizontalAlignment="Left" Margin="0,8,0,0" Content="@@play.new.how@@"/>
             <StackPanel>
@@ -197,7 +218,7 @@ function Get-NuPlayXaml {
               </Canvas></Viewbox>
             </Border>
             <TextBlock Style="{StaticResource NuH2}" FontSize="19" Text="@@play.new.tune@@"/>
-            <TextBlock x:Name="NuPlayTuneSaid" Style="{StaticResource NuMuted}" FontSize="14" Margin="0,2,0,0" Text="@@play.new.tune.said@@"/>
+            <TextBlock x:Name="NuPlayTuneSaid" Style="{StaticResource NuMuted}" FontSize="14" Margin="0,2,0,0" Text="@@play.new.tune.said@@" Visibility="Collapsed"/>
             <WrapPanel Margin="0,10,0,0">
               <ContentControl Style="{StaticResource NuKey}" Content="F1" Margin="0,0,6,6"/>
               <TextBlock Style="{StaticResource NuMuted}" FontSize="13.5" VerticalAlignment="Center" Margin="0,0,0,6" Text="@@play.new.ingame@@"/>
@@ -206,6 +227,91 @@ function Get-NuPlayXaml {
           </DockPanel>
         </Border>
       </UniformGrid>
+      </StackPanel>
+
+      <Grid x:Name="NuPlayAdvGrid" Visibility="Collapsed">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="1.45*"/><ColumnDefinition Width="18"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <StackPanel Grid.Column="0">
+          <Border Style="{StaticResource NuCard}" Margin="0,0,0,14">
+            <StackPanel>
+              <DockPanel Margin="0,0,0,10">
+                <Button x:Name="NuPlayAdvAllBtn" DockPanel.Dock="Right" Style="{StaticResource NuBtnGhost}" Padding="10,4" MinHeight="30" Content="@@play.adv.all@@"/>
+                <TextBlock Style="{StaticResource NuH2}" FontSize="18" VerticalAlignment="Center" Text="@@play.adv.quick@@"/>
+              </DockPanel>
+              <WrapPanel Margin="0,0,0,12">
+                <RadioButton x:Name="NuPlayAdvFps" Style="{StaticResource NuChoice}" GroupName="NuPlayAdvLook" Margin="0,0,6,6" Content="@@play.look.fps@@"/>
+                <RadioButton x:Name="NuPlayAdvBalanced" Style="{StaticResource NuChoice}" GroupName="NuPlayAdvLook" Margin="0,0,6,6" Content="@@play.look.balanced@@"/>
+                <RadioButton x:Name="NuPlayAdvPicture" Style="{StaticResource NuChoice}" GroupName="NuPlayAdvLook" Margin="0,0,6,6" Content="@@play.look.picture@@"/>
+                <Button x:Name="NuPlayAdvUndoBtn" Style="{StaticResource NuBtnGhost}" Padding="10,4" MinHeight="34" Margin="2,0,0,6" Content="@@play.look.undo@@" Visibility="Collapsed"/>
+              </WrapPanel>
+              <Border x:Name="NuPlayAdvSixtyBox" Background="{StaticResource NuPanel2}" BorderBrush="{StaticResource NuLine}" BorderThickness="1" CornerRadius="10" Padding="12,8" Margin="0,0,0,12">
+                <DockPanel>
+                  <ToggleButton x:Name="NuPlayAdvSixty" DockPanel.Dock="Right" Style="{StaticResource NuToggle}" VerticalAlignment="Center" AutomationProperties.Name="@@play.adv.sixty@@"/>
+                  <TextBlock Style="{StaticResource NuBody}" FontWeight="SemiBold" VerticalAlignment="Center" Text="@@play.adv.sixty@@"/>
+                </DockPanel>
+              </Border>
+              <UniformGrid x:Name="NuPlayAdvQuickGrid" Columns="2" Margin="0,0,-10,-10">
+                <Border Background="{StaticResource NuInk}" BorderBrush="{StaticResource NuLine}" BorderThickness="1" CornerRadius="10" Padding="12,8,12,10" Margin="0,0,10,10">
+                  <StackPanel>
+                    <TextBlock x:Name="NuPlayAdvScaleName" Style="{StaticResource NuBody}" FontSize="13.5" FontWeight="SemiBold" Margin="0,0,0,6" Text="@@set.name.upscaler_mode@@"/>
+                    <ComboBox x:Name="NuPlayAdvScale" Style="{StaticResource NuCombo}" HorizontalAlignment="Stretch" AutomationProperties.Name="@@set.name.upscaler_mode@@"/>
+                  </StackPanel>
+                </Border>
+                <Border Background="{StaticResource NuInk}" BorderBrush="{StaticResource NuLine}" BorderThickness="1" CornerRadius="10" Padding="12,8,12,10" Margin="0,0,10,10">
+                  <StackPanel>
+                    <TextBlock x:Name="NuPlayAdvRaysName" Style="{StaticResource NuBody}" FontSize="13.5" FontWeight="SemiBold" Margin="0,0,0,6" Text="@@set.name.ray_tracing@@"/>
+                    <ToggleButton x:Name="NuPlayAdvRays" Style="{StaticResource NuToggle}" HorizontalAlignment="Left" Margin="0,4,0,0" AutomationProperties.Name="@@set.name.ray_tracing@@"/>
+                  </StackPanel>
+                </Border>
+                <Border Background="{StaticResource NuInk}" BorderBrush="{StaticResource NuLine}" BorderThickness="1" CornerRadius="10" Padding="12,8,12,10" Margin="0,0,10,10">
+                  <StackPanel>
+                    <TextBlock x:Name="NuPlayAdvFgName" Style="{StaticResource NuBody}" FontSize="13.5" FontWeight="SemiBold" Margin="0,0,0,6" Text="@@set.name.frame_generation@@"/>
+                    <ComboBox x:Name="NuPlayAdvFg" Style="{StaticResource NuCombo}" HorizontalAlignment="Stretch" AutomationProperties.Name="@@set.name.frame_generation@@"/>
+                  </StackPanel>
+                </Border>
+                <Border Background="{StaticResource NuInk}" BorderBrush="{StaticResource NuLine}" BorderThickness="1" CornerRadius="10" Padding="12,8,12,10" Margin="0,0,10,10">
+                  <StackPanel>
+                    <TextBlock x:Name="NuPlayAdvCapName" Style="{StaticResource NuBody}" FontSize="13.5" FontWeight="SemiBold" Margin="0,0,0,6" Text="@@set.name.frame_rate@@"/>
+                    <ComboBox x:Name="NuPlayAdvCap" Style="{StaticResource NuCombo}" HorizontalAlignment="Stretch" AutomationProperties.Name="@@set.name.frame_rate@@"/>
+                  </StackPanel>
+                </Border>
+              </UniformGrid>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource NuCard}">
+            <DockPanel>
+              <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0">
+                <Button x:Name="NuPlayAdvBeforeBtn" Style="{StaticResource NuBtn}" Margin="0,0,8,0" Content="@@play.before.change@@"/>
+                <Button x:Name="NuPlayAdvSavesBtn" Style="{StaticResource NuBtnGhost}" Content="@@play.adv.saves@@"/>
+              </WrapPanel>
+              <StackPanel VerticalAlignment="Center">
+                <TextBlock Style="{StaticResource NuBody}" FontWeight="SemiBold" Text="@@play.adv.world@@"/>
+                <TextBlock x:Name="NuPlayAdvBeforeText" Style="{StaticResource NuMuted}" FontSize="13.5" Margin="0,2,0,0"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+        </StackPanel>
+
+        <StackPanel Grid.Column="2">
+          <Border Style="{StaticResource NuCard}" Margin="0,0,0,14">
+            <StackPanel>
+              <TextBlock Style="{StaticResource NuH2}" FontSize="18" Margin="0,0,0,8" Text="@@play.adv.pc@@"/>
+              <TextBlock x:Name="NuPlayAdvPcGpu" Style="{StaticResource NuBody}" FontSize="14.5"/>
+              <TextBlock x:Name="NuPlayAdvLast" Style="{StaticResource NuMuted}" FontSize="13.5" Margin="0,4,0,0" Visibility="Collapsed"/>
+              <WrapPanel Margin="0,12,0,-6">
+                <Button x:Name="NuPlayAdvPrepBtn" Style="{StaticResource NuBtn}" Margin="0,0,8,6" Content="@@play.adv.prepare@@"/>
+                <Button x:Name="NuPlayAdvPcBtn" Style="{StaticResource NuBtnGhost}" Margin="0,0,4,6" Content="@@play.adv.details@@"/>
+                <Button x:Name="NuPlayAdvLogsBtn" Style="{StaticResource NuBtnGhost}" Margin="0,0,4,6" Content="@@play.adv.logs@@"/>
+                <Button x:Name="NuPlayAdvReportBtn" Style="{StaticResource NuBtnGhost}" Margin="0,0,0,6" Content="@@play.adv.report@@"/>
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource NuCard}" Padding="14,10" Margin="0,0,0,14">
+            <TextBlock x:Name="NuPlayAdvSummary" Style="{StaticResource NuMuted}" FontSize="13.5"/>
+          </Border>
+          <Button x:Name="NuPlayAdvGoBtn" Style="{StaticResource NuBtnPlay}" Content="@@play.go@@" MinHeight="82" MinWidth="0"/>
+        </StackPanel>
+      </Grid>
     </StackPanel>
   </ScrollViewer>
 </Grid>
@@ -223,6 +329,7 @@ function New-NuPlayFacts {
         Wish = ''               # the look that is chosen: fps, balanced, picture, or ''
         Looks = $null           # fps, balanced, picture: each the tags of what it turns on
         Stays = ''              # what of the chosen look does not come, as the player chose it: a sentence of today's, or ''
+        CanUndo = $false        # whether the last look choice can be taken back
         Before = ''             # ask: Play asks first; kept: the choice is remembered; '': nothing to say
     }
 }
@@ -284,7 +391,7 @@ function Read-NuPlayNow {
     elseif (Test-OldShown 'HungLauncherCard') { $f.Notice = @{ Text = (Get-OldText 'HungLauncherText'); Button = (Get-OldText 'HungLauncherCloseBtn'); Press = 'HungLauncherCloseBtn' } }
     elseif (Test-OldShown 'WeakCpuCard') { $f.Notice = @{ Text = (Get-OldText 'WeakCpuText'); Button = (Get-OldText 'WeakCpuUseBtn'); Press = 'WeakCpuUseBtn'; Quiet = (Get-OldText 'WeakCpuLaterBtn') } }
     if ($f.Notice -and -not "$($f.Notice.Text)".Trim()) { $f.Notice = $null }
-    if (Test-OldShown 'UpdateBanner') {
+    if (-not $nu.NuFrameUpdate -and (Test-OldShown 'UpdateBanner')) {
         $far = if (Test-OldShown 'UpdateProgressBar') { [int](Get-OldValue 'UpdateProgressBar') } else { -1 }
         $f.Update = @{ Title = (Get-OldText 'UpdateBannerTitle'); Sub = "$(Get-OldText 'UpdateBannerSub')$(if ($far -ge 0) { "  $far %" })".Trim(); CanNow = [bool]((Test-OldShown 'UpdateNowBtn') -and (Test-OldEnabled 'UpdateNowBtn')); CanLater = (Test-OldShown 'UpdateLaterBtn') }
     }
@@ -304,12 +411,12 @@ function Read-NuPlayNow {
         $same = $at -and $s.Looks -and $s.LooksFor -ceq $for -and $s.LooksAt -ceq $at
         $s.Dirty = $false; $s.LooksFor = $for; $s.LooksAt = $at
         if (-not $same) {
-            $s.Looks = @{ Wish = ''; Stays = ''; Tags = $(if ($s.Looks) { $s.Looks.Tags } else { $null }); Before = $(if ($s.Looks) { [string]$s.Looks.Before } else { '' }) }
-            try { $s.Looks.Wish = "$((Read-LauncherIni $script:SettingsDir)['wish'])" } catch { }
+            $s.Looks = @{ Wish = ''; Undo = $false; Stays = ''; Tags = $(if ($s.Looks) { $s.Looks.Tags } else { $null }); Before = $(if ($s.Looks) { [string]$s.Looks.Before } else { '' }) }
+            try { $lIni = Read-LauncherIni $script:SettingsDir; $s.Looks.Wish = "$($lIni['wish'])"; $s.Looks.Undo = [bool]$lIni.ContainsKey('undo') } catch { }
             if (-not (Start-NuSoon { Step-NuPlayLooks; if (-not (Start-NuSoon { Step-NuPlayLooks -Before; Request-NuRefresh 'Play' })) { Step-NuPlayLooks -Before } })) { Step-NuPlayLooks; Step-NuPlayLooks -Before }
         }
     }
-    if ($s.Looks) { $f.Wish = [string]$s.Looks.Wish; $f.Looks = $s.Looks.Tags; $f.Stays = [string]$s.Looks.Stays; $f.Before = [string]$s.Looks.Before }
+    if ($s.Looks) { $f.Wish = [string]$s.Looks.Wish; $f.CanUndo = [bool]$s.Looks.Undo; $f.Looks = $s.Looks.Tags; $f.Stays = [string]$s.Looks.Stays; $f.Before = [string]$s.Looks.Before }
     return $f
 }
 
@@ -342,6 +449,17 @@ function Set-NuPlayLook([string]$Wish) {
     Update-NuPlay
 }
 
+function Set-NuPlayAdvChoice([string]$Id, [string]$ChoiceId) {
+    if ($script:NuPlayState.AdvBusy -or $script:ReadOnlyMode -or -not (Get-Command Invoke-F1SettingChange -ErrorAction SilentlyContinue)) { return }
+    $m = if ($script:NuPlayState.Facts -and $script:NuPlayState.Facts.Model) { $script:NuPlayState.Facts.Model } else { $script:F1Model }
+    if (-not $m -or -not $m.ItemsById -or -not $m.ItemsById.ContainsKey($Id)) { return }
+    $it = $m.ItemsById[$Id]
+    if ([string]$it.CurrentId -ieq $ChoiceId) { return }
+    Invoke-F1SettingChange $it $ChoiceId
+    $script:NuPlayState.Dirty = $true; $script:NuPlayState.Stamp = ''
+    Request-NuRefresh 'Play'
+}
+
 function Show-NuPlayHow([string]$Title, [string]$Text) {
     Show-NuAsk -Title (Get-NuText $Title) -Text (Get-NuText $Text) -Buttons @(@{ Text = (Get-NuText 'play.new.ok'); Accent = $true })
 }
@@ -354,6 +472,13 @@ function Connect-NuPlay {
     $nu.NuPlayLookFps.Add_Click({ Set-NuPlayLook 'fps' })
     $nu.NuPlayLookBalanced.Add_Click({ Set-NuPlayLook 'balanced' })
     $nu.NuPlayLookPicture.Add_Click({ Set-NuPlayLook 'picture' })
+    $nu.NuPlayUndoBtn.Add_Click({
+            if ($script:ReadOnlyMode) { return }
+            Invoke-Ask 'undo'
+            $script:NuPlayState.Dirty = $true
+            $script:NuPlayState.Stamp = ''
+            Update-NuPlay
+        })
     # The one button of the PC line presses today's button for that notice.
     $nu.NuPlayPcBtn.Add_Click({
             switch ([string]$script:NuPlayState.NoticePress) {
@@ -380,6 +505,37 @@ function Connect-NuPlay {
     $nu.NuPlayReplayBtn.Add_Click({ Show-NuPage 'Mods' })
     $nu.NuPlayPhotoBtn.Add_Click({ Show-NuPlayHow 'play.new.photo' 'play.new.photo.how' })
     $nu.NuPlayTuneBtn.Add_Click({ Show-NuPlayHow 'play.new.tune' 'play.new.tune.how' })
+    foreach ($pair in @(@('NuPlayReplayCard', 'NuPlayReplayBtn', 'play.new.replay.said'), @('NuPlayPhotoCard', 'NuPlayPhotoBtn', 'play.new.photo.said'), @('NuPlayTuneCard', 'NuPlayTuneBtn', 'play.new.tune.said'))) {
+        $tip = Get-NuText $pair[2]
+        Set-NuHelpTip $nu[$pair[0]] $tip
+        Set-NuHelpTip $nu[$pair[1]] $tip
+    }
+    $nu.NuPlayCustomBtn.Add_Click({
+            if ($script:NuSettingsState -is [hashtable]) { $script:NuSettingsState.Chip = 'mine'; $script:NuSettingsState.Group = ''; $script:NuSettingsState.Query = '' }
+            Set-NuMode 'advanced'
+            Show-NuPage 'Settings'
+        })
+    $nu.NuPlayAdvGoBtn.Add_Click({ Invoke-NuPlayGo })
+    $nu.NuPlayAdvAllBtn.Add_Click({ Show-NuPage 'Settings' })
+    $nu.NuPlayAdvFps.Add_Click({ Set-NuPlayLook 'fps' })
+    $nu.NuPlayAdvBalanced.Add_Click({ Set-NuPlayLook 'balanced' })
+    $nu.NuPlayAdvPicture.Add_Click({ Set-NuPlayLook 'picture' })
+    $nu.NuPlayAdvUndoBtn.Add_Click({ if (-not $script:ReadOnlyMode) { Invoke-Ask 'undo'; $script:NuPlayState.Dirty = $true; $script:NuPlayState.Stamp = ''; Update-NuPlay } })
+    $nu.NuPlayAdvSixty.Add_Click({ param($s, $e) Set-NuPlayAdvChoice 'fps60' $(if ($s.IsChecked) { 'on' } else { 'off' }) })
+    $nu.NuPlayAdvRays.Add_Click({ param($s, $e) Set-NuPlayAdvChoice 'ray_tracing' $(if ($s.IsChecked) { 'on' } else { 'off' }) })
+    $nu.NuPlayAdvScale.Add_SelectionChanged({ param($s, $e) if ($s.SelectedItem -and $s.SelectedItem.Tag) { Set-NuPlayAdvChoice 'upscaler_mode' ([string]$s.SelectedItem.Tag) } })
+    $nu.NuPlayAdvFg.Add_SelectionChanged({ param($s, $e) if ($s.SelectedItem -and $s.SelectedItem.Tag) { Set-NuPlayAdvChoice 'frame_generation' ([string]$s.SelectedItem.Tag) } })
+    $nu.NuPlayAdvCap.Add_SelectionChanged({ param($s, $e) if ($s.SelectedItem -and $s.SelectedItem.Tag) { Set-NuPlayAdvChoice 'frame_rate' ([string]$s.SelectedItem.Tag) } })
+    $nu.NuPlayAdvBeforeBtn.Add_Click({ if (Get-Command Update-NuBefore -ErrorAction SilentlyContinue) { $script:NuBeforeState.Ask = $true }; Show-NuPage 'Before' })
+    $nu.NuPlayAdvSavesBtn.Add_Click({ Show-NuPage 'Help'; if (Get-Command Show-NuHelpView -ErrorAction SilentlyContinue) { Show-NuHelpView 'Saves' } })
+    $nu.NuPlayAdvPrepBtn.Add_Click({ if ("$($script:Engine)" -eq 'native' -and (Get-Command Start-NativeGame -ErrorAction SilentlyContinue)) { Start-NativeGame -First 'shaders' } else { [void](Invoke-OldClick 'PreloadBtn') } })
+    $nu.NuPlayAdvPcBtn.Add_Click({ Show-NuPage 'Help'; if (Get-Command Show-NuHelpView -ErrorAction SilentlyContinue) { Show-NuHelpView 'Pc' } })
+    $nu.NuPlayAdvLogsBtn.Add_Click({ if (Get-Command Open-Logs -ErrorAction SilentlyContinue) { Open-Logs } })
+    $nu.NuPlayAdvReportBtn.Add_Click({ Show-NuPage 'Help'; if (Get-Command Invoke-NuHelpReport -ErrorAction SilentlyContinue) { Invoke-NuHelpReport } elseif (Get-Command Start-Report -ErrorAction SilentlyContinue) { Start-Report } })
+    Set-NuHelpTip $nu.NuPlayAdvSixtyBox (Get-NuText 'play.adv.sixty.tip')
+    Set-NuHelpTip $nu.NuPlayAdvSixty (Get-NuText 'play.adv.sixty.tip')
+    Set-NuHelpTip $nu.NuPlayAdvRays (Get-NuText 'set.row.rays.line')
+    Set-NuHelpTip $nu.NuPlayAdvFg (Get-NuText 'set.row.fg.line')
 }
 
 function Close-NuPlay { $script:NuPlayState.Dirty = $true }
@@ -439,7 +595,21 @@ function Update-NuPlay {
     $looks = if ($f.Looks) { "$(@($f.Looks.fps) -join ',')/$(@($f.Looks.balanced) -join ',')/$(@($f.Looks.picture) -join ',')" } else { '-' }
     # The drawings of the three tiles: where the window is high enough for all of the page with them.
     $art = -not $script:NuSmall -and $script:NuRoot -and $script:NuRoot.ActualHeight -ge $(790 + $(if ($f.Update) { 70 } else { 0 }) + $(if ($f.Notice) { 40 } else { 0 })) -and -not (Test-OldShown 'EngineFailCard')
-    $stamp = @($script:NuLang, $script:NuSmall, $art, $f.Ready, $f.Gpu, $f.CardGB, $f.CanPlay, $f.ReadOnly, $notice, $update, $last, $f.Wish, $looks, $f.Stays, $f.Before) -join '|'
+    $offered = Test-NuModeOffered
+    $advPlay = $offered -and ((Get-NuMode) -eq 'advanced')
+    $advModel = if ($f.Model) { $f.Model } else { $script:F1Model }
+    $customCount = 0
+    if ($offered -and -not $advPlay -and $advModel -and $advModel.AllItems) {
+        if (Get-Command Get-NuSettingsCustomCountFromModel -ErrorAction SilentlyContinue) {
+            $customCount = Get-NuSettingsCustomCountFromModel $advModel
+        } else {
+            foreach ($ci in @($advModel.AllItems)) {
+                if ([string]$ci.CurrentId -ine [string]$ci.DefaultId -and $script:NuSettingsSimpleIds -notcontains [string]$ci.Id) { $customCount++ }
+            }
+        }
+    }
+    $advKey = if ($advPlay -and $advModel -and $advModel.ItemsById) { @('fps60', 'upscaler_mode', 'ray_tracing', 'frame_generation', 'frame_rate' | ForEach-Object { if ($advModel.ItemsById.ContainsKey($_)) { "$_=" + [string]$advModel.ItemsById[$_].CurrentId } }) -join ',' } else { '' }
+    $stamp = @($script:NuLang, $script:NuSmall, $offered, $advPlay, $customCount, $advKey, $art, $f.Ready, $f.Gpu, $f.CardGB, $f.CanPlay, $f.ReadOnly, $notice, $update, $last, $f.Wish, $f.CanUndo, $looks, $f.Stays, $f.Before) -join '|'
     if ($stamp -cne $s.Stamp) {
         $s.Stamp = $stamp
         $s.Applied = [int]$s.Applied + 1
@@ -491,9 +661,10 @@ function Update-NuPlay {
         }
         $nu.NuPlayLast.Text = $said
         Set-NuPlaySeen 'NuPlayLast' ([bool]$said)
-        $nu.NuPlayBefore.Text = switch ([string]$f.Before) { 'ask' { Get-NuText 'play.before.ask' } 'kept' { Get-NuText 'play.before.kept' } default { '' } }
-        Set-NuPlaySeen 'NuPlayBefore' ([bool]$f.Before)
+        $nu.NuPlayBefore.Text = if ($f.Before -eq 'kept') { Get-NuText 'play.before.kept' } else { '' }
+        Set-NuPlaySeen 'NuPlayBefore' ($f.Before -eq 'kept')
         Set-NuPlaySeen 'NuPlayBeforeBtn' ($f.Before -eq 'kept')
+        Set-NuHelpTip $nu.NuPlayBtn $(if ($f.Before -eq 'ask') { Get-NuText 'play.before.ask' } else { '' })
 
         # The three looks: the chosen one, and under each what it turns on.
         $nu.NuPlayLookFps.IsChecked = ($f.Wish -eq 'fps')
@@ -507,12 +678,68 @@ function Update-NuPlay {
             $nu["NuPlayTags$look"].MinHeight = $(if ($f.Looks) { 0 } else { 28 })   # (the room of one line of them, until they are known)
         }
 
+        $canUndo = [bool]$f.CanUndo -and -not $f.ReadOnly
         $nu.NuPlayStays.Text = [string]$f.Stays
         Set-NuPlaySeen 'NuPlayStays' ([bool]$f.Stays)
+        $nu.NuPlayCustomBtn.Content = if ($customCount -gt 0) { Get-NuText 'play.adv.custom' @($customCount) } else { '' }
+        Set-NuPlaySeen 'NuPlayCustomBtn' ($customCount -gt 0)
+        Set-NuPlaySeen 'NuPlayUndoBtn' $canUndo
+        Set-NuPlaySeen 'NuPlayLookFoot' ([bool]$f.Stays -or $canUndo -or ($customCount -gt 0))
 
         foreach ($n in 'NuPlayReplayArt', 'NuPlayPhotoArt', 'NuPlayTuneArt') { Set-NuPlaySeen $n $art }
-        # In a low or narrow window: no second lines.
-        foreach ($n in 'NuPlayReplaySaid', 'NuPlayPhotoSaid', 'NuPlayTuneSaid') { Set-NuPlaySeen $n (-not $script:NuSmall) }
+        foreach ($n in 'NuPlayReplaySaid', 'NuPlayPhotoSaid', 'NuPlayTuneSaid') { Set-NuPlaySeen $n $false }
+
+        Set-NuPlaySeen 'NuPlaySimplePanel' (-not $advPlay)
+        Set-NuPlaySeen 'NuPlayAdvGrid' $advPlay
+        if ($advPlay) {
+            $s.AdvBusy = $true
+            try {
+                $nu.NuPlayAdvFps.IsChecked = ($f.Wish -eq 'fps'); $nu.NuPlayAdvBalanced.IsChecked = ($f.Wish -eq 'balanced'); $nu.NuPlayAdvPicture.IsChecked = ($f.Wish -eq 'picture')
+                foreach ($ln in 'NuPlayAdvFps', 'NuPlayAdvBalanced', 'NuPlayAdvPicture') { $nu[$ln].IsEnabled = -not $f.ReadOnly }
+                Set-NuPlaySeen 'NuPlayAdvUndoBtn' $canUndo
+                $nu.NuPlayAdvGoBtn.IsEnabled = [bool]$f.CanPlay
+                $nu.NuPlayAdvPrepBtn.IsEnabled = -not $f.ReadOnly -and -not [bool]$script:EngineBusy
+                $nu.NuPlayAdvPcGpu.Text = $nu.NuPlayPcText.Text
+                $nu.NuPlayAdvLast.Text = $said
+                Set-NuPlaySeen 'NuPlayAdvLast' ([bool]$said)
+                $nu.NuPlayAdvBeforeText.Text = if ($f.Before -eq 'kept') { Get-NuText 'play.before.kept' } else { Get-NuText 'play.before.ask' }
+                $by = if ($advModel -and $advModel.ItemsById) { $advModel.ItemsById } else { @{} }
+                $fillCombo = {
+                    param($box, $it)
+                    if (-not $it) { $box.IsEnabled = $false; return '' }
+                    $box.Items.Clear()
+                    $curLabel = ''
+                    foreach ($ch in @($it.Choices)) {
+                        $cbi = New-Object Windows.Controls.ComboBoxItem; $cbi.Content = [string]$ch.Label; $cbi.Tag = [string]$ch.Id
+                        [void]$box.Items.Add($cbi)
+                        if ([string]$ch.Id -ieq [string]$it.CurrentId) { $box.SelectedItem = $cbi; $curLabel = [string]$ch.Label }
+                    }
+                    $box.IsEnabled = -not $f.ReadOnly
+                    if ($it.About) { Set-NuHelpTip $box ([string]$it.About) }
+                    return $curLabel
+                }
+                $sixtyIt = $by['fps60']
+                $nu.NuPlayAdvSixty.IsChecked = [bool]($sixtyIt -and [string]$sixtyIt.CurrentId -ieq 'on')
+                $nu.NuPlayAdvSixty.Content = Get-NuText $(if ($nu.NuPlayAdvSixty.IsChecked) { 'set.on' } else { 'set.off' })
+                $nu.NuPlayAdvSixty.IsEnabled = [bool]($sixtyIt -and -not $f.ReadOnly)
+                $raysIt = $by['ray_tracing']
+                $nu.NuPlayAdvRays.IsChecked = [bool]($raysIt -and [string]$raysIt.CurrentId -ieq 'on')
+                $nu.NuPlayAdvRays.Content = Get-NuText $(if ($nu.NuPlayAdvRays.IsChecked) { 'set.on' } else { 'set.off' })
+                $nu.NuPlayAdvRays.IsEnabled = [bool]($raysIt -and -not $f.ReadOnly)
+                $scaleTxt = & $fillCombo $nu.NuPlayAdvScale $by['upscaler_mode']
+                $fgTxt = & $fillCombo $nu.NuPlayAdvFg $by['frame_generation']
+                $capTxt = & $fillCombo $nu.NuPlayAdvCap $by['frame_rate']
+                $sumParts = @()
+                if ($nu.NuPlayAdvSixty.IsChecked) { $sumParts += (Get-NuText 'play.adv.sixty') }
+                if ($scaleTxt) { $sumParts += $scaleTxt }
+                if ($raysIt) { $sumParts += "$(Get-NuText 'set.name.ray_tracing'): $($nu.NuPlayAdvRays.Content)" }
+                if ($fgTxt) { $sumParts += "$(Get-NuText 'set.name.frame_generation'): $fgTxt" }
+                if ($capTxt) { $sumParts += $capTxt }
+                if (-not $sumParts.Count) { $sumParts += (Get-NuText 'play.pc.ready') }
+                $nu.NuPlayAdvSummary.Text = Get-NuText 'play.adv.summary' @(($sumParts -join "  $dot  "))
+                $nu.NuPlayAdvQuickGrid.Columns = if ($script:NuSmall) { 1 } else { 2 }
+            } finally { $s.AdvBusy = $false }
+        }
     }
     # (The frame clears the hints whenever a page opens: said again at every refresh; it leaves them alone while they are the same.)
     Set-NuHints @(@{ Pad = 'A'; Text = 'play.hint' })
@@ -540,9 +767,10 @@ function Get-NuPlayShots {
         @{ Name = 'first'; Set = { $script:NuPlayState.Facts = New-NuPlaySample @{ Wish = '' } } },
         @{ Name = 'ready'; Set = { $script:NuPlayState.Facts = New-NuPlaySample @{ Before = 'kept'; Last = @{ Said = 'Last run ended normally.'; Fps = 71; Minutes = 48; Crash = $false; Log = 'a.log' } } } },
         @{ Name = 'pc-speaks-up'; Set = { $script:NuPlayState.Facts = New-NuPlaySample @{ Notice = @{ Text = 'Your graphics driver is two years old, and the game runs faster with a new one.'; Button = 'Get the new driver'; Press = 'DriverDownloadBtn'; Quiet = 'Do not remind me for this driver version' } } } },
-        @{ Name = 'update'; Set = { $script:NuPlayState.Facts = New-NuPlaySample @{ Update = @{ Title = 'Xiaohu 4.3.2 is here.'; Sub = 'Your saves, mods and settings stay as they are.'; CanNow = $true; CanLater = $true } } } },
+        @{ Name = 'update'; Set = { $script:NuPlayState.Facts = New-NuPlaySample @{ Update = @{ Title = 'Xiaohu 4.3.4 is out. Download now?'; Sub = 'Your saves, mods and settings stay as they are.'; CanNow = $true; CanLater = $true } } } },
         @{ Name = 'stays'; Set = { $script:NuPlayState.Facts = New-NuPlaySample @{ Wish = 'fps'; Stays = $(if (Get-Command Get-WishStaysLine -ErrorAction SilentlyContinue) { Get-WishStaysLine @('mode', 'scale', 'fg', 'rt', 'cap') $script:NuLang } else { 'The mode stays.' }) } } },
-        @{ Name = 'not-read-yet'; Set = { $script:NuPlayState.Facts = @{ Ready = $false; CanPlay = $true } } }
+        @{ Name = 'not-read-yet'; Set = { $script:NuPlayState.Facts = @{ Ready = $false; CanPlay = $true } } },
+        @{ Name = 'adv-play'; Set = { $script:NuState.ForceAdvanced = $true; $script:NuMode = 'advanced'; $script:NuState.ModeStamp = ''; Sync-NuModeUi; $script:NuPlayState.Facts = New-NuPlaySample @{ Before = 'kept'; Last = @{ Said = 'Last run ended normally.'; Fps = 71; Minutes = 48; Crash = $false; Log = 'a.log' } } } }
     )
 }
 
@@ -554,7 +782,7 @@ function Test-NuPlay([scriptblock]$check) {
     $seen = { param([string]$n) [bool]($nu[$n] -and "$($nu[$n].Visibility)" -eq 'Visible') }
     try {
         $wired = 'NuPlayRoot', 'NuPlayBtn', 'NuPlayPcText', 'NuPlayPcBox', 'NuPlayPcBtn', 'NuPlayUpdate', 'NuPlayUpdateBtn', 'NuPlayUpdateLater', 'NuPlayLast', 'NuPlayBefore', 'NuPlayBeforeBtn',
-            'NuPlayLookFps', 'NuPlayLookBalanced', 'NuPlayLookPicture', 'NuPlayTagsFps', 'NuPlayTagsBalanced', 'NuPlayTagsPicture', 'NuPlayReplayBtn', 'NuPlayPhotoBtn', 'NuPlayTuneBtn'
+            'NuPlayLookFps', 'NuPlayLookBalanced', 'NuPlayLookPicture', 'NuPlayTagsFps', 'NuPlayTagsBalanced', 'NuPlayTagsPicture', 'NuPlayUndoBtn', 'NuPlayReplayBtn', 'NuPlayPhotoBtn', 'NuPlayTuneBtn'
         $lack = @($wired | Where-Object { -not $nu[$_] })
         & $check (-not $lack.Count -and "$($nu.NuPlayBtn.Content)" -ceq (Get-NuText 'play.go')) "page Play: built, with its big button and every control it wires ($($lack -join ', '))"
 
@@ -640,15 +868,49 @@ function Test-NuPlay([scriptblock]$check) {
         }
         & $check ($told.Ask -ceq 'wish:fps') "page Play: a look is today's answer to what matters more ($($told.Ask))"
 
-        # What of the look stays as the player chose it stands under the three, and only then.
+        # What of the look stays as the player chose it stands under the three, and Undo takes back the last choice.
         $stays = foreach ($t in 'The mode stays.', '') { $s.Facts = New-NuPlaySample @{ Stays = $t }; Update-NuPlay; "$(& $seen 'NuPlayStays') $($nu.NuPlayStays.Text)" }
         & $check (($stays -join '|') -ceq 'True The mode stays.|False ') "page Play: under the looks stands what stays as the player chose it ($($stays -join '|'))"
+        $undo = @{ Ask = '' }
+        $s.Facts = New-NuPlaySample @{ CanUndo = $true }; Update-NuPlay
+        $undoShown = & $seen 'NuPlayUndoBtn'
+        & { function Invoke-Ask([string]$Id) { $undo.Ask = $Id }; & $click $nu.NuPlayUndoBtn }
+        $s.Facts = New-NuPlaySample @{ CanUndo = $false }; Update-NuPlay
+        $undoGone = -not (& $seen 'NuPlayUndoBtn')
+        $tipsOk = (-not (& $seen 'NuPlayReplaySaid')) -and ([Windows.Automation.AutomationProperties]::GetHelpText($nu.NuPlayReplayBtn) -ceq (Get-NuText 'play.new.replay.said'))
+        & $check ($undoShown -and $undo.Ask -ceq 'undo' -and $undoGone -and $tipsOk) "page Play: Undo takes back the last look choice, and tile explanations live in the shared help card ($undoShown/$($undo.Ask)/$undoGone/$tipsOk)"
 
         # The tiles say their key and explain themselves in one press.
         & $click $nu.NuPlayPhotoBtn
         $asked = [bool]$script:NuState.Ask -and $nu.NuFrameAskTitle.Text -ceq (Get-NuText 'play.new.photo')
         Hide-NuAsk
         & $check $asked 'page Play: a tile explains itself in one press'
+
+        # Step 2 (XIAOHU_LAUNCHER_ADVANCED=1): Advanced Play shows 2-column quick controls and writes through Invoke-F1SettingChange.
+        $wasAdvP = [bool]$script:NuState.ForceAdvanced; $wasModeP = [string]$script:NuMode
+        try {
+            $script:NuState.ForceAdvanced = $true; $script:NuMode = 'advanced'; $script:NuState.ModeStamp = ''; Sync-NuModeUi
+            $advCh = { param($id, $lbl) [pscustomobject]@{ Id = $id; Label = $lbl } }
+            $advIt = { param($id, $cur, $def, $chs) [pscustomobject]@{ Id = $id; CurrentId = $cur; DefaultId = $def; About = "About $id"; Choices = $chs } }
+            $mItems = @(
+                (& $advIt 'fps60' 'off' 'off' @((& $advCh 'off' 'Off'), (& $advCh 'on' 'On'))),
+                (& $advIt 'upscaler_mode' 'quality' 'balanced' @((& $advCh 'balanced' 'Balanced'), (& $advCh 'quality' 'Quality'))),
+                (& $advIt 'ray_tracing' 'off' 'off' @((& $advCh 'off' 'Off'), (& $advCh 'on' 'On'))),
+                (& $advIt 'frame_generation' '2x' 'off' @((& $advCh 'off' 'Off'), (& $advCh '2x' '2x'))),
+                (& $advIt 'frame_rate' '60' '60' @((& $advCh '60' '60 fps'), (& $advCh '120' '120 fps')))
+            )
+            $mBy = @{}; foreach ($mi in $mItems) { $mBy[$mi.Id] = $mi }
+            $advM = [pscustomobject]@{ AllItems = $mItems; ItemsById = $mBy }
+            $s.Facts = New-NuPlaySample @{ Model = $advM }; $s.Stamp = ''; Update-NuPlay
+            $advSeen = (& $seen 'NuPlayAdvGrid') -and (-not (& $seen 'NuPlaySimplePanel'))
+            $advTold = @{ Changes = @() }
+            & { function Invoke-F1SettingChange($Item, [string]$ChoiceId) { $advTold.Changes += "$($Item.Id)=$ChoiceId" }; $nu.NuPlayAdvSixty.IsChecked = $true; & $click $nu.NuPlayAdvSixty }
+            Set-NuMode 'simple' -NoSave; $s.Stamp = ''; Update-NuPlay
+            $simCustom = (& $seen 'NuPlaySimplePanel') -and (& $seen 'NuPlayCustomBtn')
+            & $check ($advSeen -and ($advTold.Changes -join ' ') -ceq 'fps60=on' -and $simCustom) "page Play (Step 2): Advanced Play shows 2-column quick controls, writes settings, and Simple shows custom Advanced badge ($advSeen / $($advTold.Changes -join ' ') / $simCustom)"
+        } finally {
+            $script:NuState.ForceAdvanced = $wasAdvP; $script:NuMode = $wasModeP; $script:NuState.ModeStamp = ''; Sync-NuModeUi
+        }
 
         # After a crash: Esc closes the question and starts nothing.
         $crash = @{ Game = 0 }

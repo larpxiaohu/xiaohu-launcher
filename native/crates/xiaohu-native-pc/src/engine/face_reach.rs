@@ -29,7 +29,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
-use super::parts::{FACE_REACH, FACES_AT_SPEED};
+use super::parts::{FACE_REACH, FACES_AT_SPEED, FACES_OFFSCREEN};
 
 /// The two sole callers of [`RUN_NET`], the GPU ML network runner, and its slot-release helper.
 const CALLER_2BB: usize = 0x2BB_3E70;
@@ -148,6 +148,13 @@ const S_SLOW: usize = 6;
 const S_GUARDED: usize = 7;
 static SPEED_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+const O_RUN_2BB: usize = 0;
+const O_OFF_2BB: usize = 1;
+const O_RUN_48B: usize = 2;
+const O_OFF_48B: usize = 3;
+const O_GUARDED: usize = 4;
+static OFFSCREEN_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 thread_local! {
     static CTX_2BB: Cell<usize> = const { Cell::new(0) };
     static CTX_48B: Cell<usize> = const { Cell::new(0) };
@@ -194,12 +201,13 @@ fn decide_48b(vis: u8, look_lod: u8, min_lod: u8) -> Decision {
     Decision::Run
 }
 
-/// Effective `(max_dist_m, min_lod)` for this call, or `None` when neither `FACE_REACH` nor `FACES_AT_SPEED` applies right now.
-/// When both apply, takes the tighter threshold while never touching `look_lod == 0`.
-fn active_limits(face_reach_on: bool, speed_on: bool, is_fast: bool, reach_dist: f32, reach_lod: u8) -> Option<(f32, u8)> {
+/// Effective `(max_dist_m, min_lod)` for this call, or `None` when none of `FACE_REACH`, `FACES_AT_SPEED`, or `FACES_OFFSCREEN` applies right now.
+/// `FACES_OFFSCREEN` alone yields `Some((0.0, 0))` (skip off-screen only, keeping every on-screen person and planar mirror at full rate).
+/// When combined with `FACE_REACH` or `FACES_AT_SPEED`, takes the tighter far threshold while never touching `look_lod == 0`.
+fn active_limits_with(face_reach_on: bool, speed_on: bool, is_fast: bool, offscreen_on: bool, reach_dist: f32, reach_lod: u8) -> Option<(f32, u8)> {
     let speed_active = speed_on && is_fast;
     match (face_reach_on, speed_active) {
-        (false, false) => None,
+        (false, false) => offscreen_on.then_some((0.0, 0)),
         (true, false) => Some((reach_dist, reach_lod)),
         (false, true) => Some((SPEED_MAX_DIST_M, SPEED_MIN_LOD)),
         (true, true) => {
@@ -208,6 +216,11 @@ fn active_limits(face_reach_on: bool, speed_on: bool, is_fast: bool, reach_dist:
             Some((dist, lod))
         }
     }
+}
+
+#[cfg(test)]
+fn active_limits(face_reach_on: bool, speed_on: bool, is_fast: bool, reach_dist: f32, reach_lod: u8) -> Option<(f32, u8)> {
+    active_limits_with(face_reach_on, speed_on, is_fast, false, reach_dist, reach_lod)
 }
 
 fn parse_max_dist(raw: Option<&str>) -> f32 {
@@ -280,6 +293,12 @@ pub(crate) fn speed_line() -> Option<String> {
     told_speed(&counts, crate::render::samplers::camera_speed_mps())
 }
 
+/// Periodic summary line for `FACES_OFFSCREEN`.
+pub(crate) fn offscreen_line() -> Option<String> {
+    let counts = std::array::from_fn(|i| OFFSCREEN_COUNTS[i].swap(0, Relaxed));
+    told_offscreen(&counts)
+}
+
 fn told(c: &[u64; 7]) -> Option<String> {
     (c.iter().copied().sum::<u64>() > 0).then(|| format_counts(c))
 }
@@ -301,9 +320,25 @@ fn note(kind: usize) {
     COUNTS[kind].fetch_add(1, Relaxed);
 }
 
+fn told_offscreen(c: &[u64; 5]) -> Option<String> {
+    (c.iter().copied().sum::<u64>() > 0).then(|| {
+        let ran = c[O_RUN_2BB] + c[O_RUN_48B];
+        let off = c[O_OFF_2BB] + c[O_OFF_48B];
+        format!(
+            "faces_offscreen: ran {ran}, skipped {off} off-screen (2bb: {}/{}, 48b: {}/{}, guarded {})",
+            c[O_RUN_2BB], c[O_OFF_2BB], c[O_RUN_48B], c[O_OFF_48B], c[O_GUARDED]
+        )
+    })
+}
+
 #[inline]
 fn note_speed(kind: usize) {
     SPEED_COUNTS[kind].fetch_add(1, Relaxed);
+}
+
+#[inline]
+fn note_offscreen(kind: usize) {
+    OFFSCREEN_COUNTS[kind].fetch_add(1, Relaxed);
 }
 
 /// Detour for `title+0x2BB3E70`: publishes the job's `entity` pointer on this thread for [`run_from_2bb`].
@@ -342,13 +377,15 @@ unsafe extern "system" fn run_from_2bb(net: usize, a2: usize, a3: usize, a4: usi
     if base != 0 && net != 0 {
         let reach_placed = FACE_REACH.is_in_place();
         let speed_placed = FACES_AT_SPEED.is_in_place();
+        let offscreen_placed = FACES_OFFSCREEN.is_in_place();
         let reach_on = reach_placed && FACE_REACH.works();
         let speed_on = speed_placed && FACES_AT_SPEED.works();
+        let offscreen_on = offscreen_placed && FACES_OFFSCREEN.works();
         let is_fast = speed_on && crate::render::samplers::is_fast();
         if speed_on && !is_fast {
             note_speed(S_SLOW);
         }
-        if let Some((max_dist, _)) = active_limits(reach_on, speed_on, is_fast, f32::from_bits(MAX_DIST_BITS.load(Relaxed)), MIN_LOD.load(Relaxed)) {
+        if let Some((max_dist, _)) = active_limits_with(reach_on, speed_on, is_fast, offscreen_on, f32::from_bits(MAX_DIST_BITS.load(Relaxed)), MIN_LOD.load(Relaxed)) {
             // SAFETY: `base` is the mapped title image.
             if unsafe { is_scene_guarded(base) } {
                 if reach_on {
@@ -356,6 +393,9 @@ unsafe extern "system" fn run_from_2bb(net: usize, a2: usize, a3: usize, a4: usi
                 }
                 if is_fast {
                     SPEED_COUNTS[S_GUARDED].fetch_add(1, Relaxed);
+                }
+                if offscreen_on {
+                    OFFSCREEN_COUNTS[O_GUARDED].fetch_add(1, Relaxed);
                 }
             } else {
                 let entity = CTX_2BB.with(Cell::get);
@@ -379,6 +419,9 @@ unsafe extern "system" fn run_from_2bb(net: usize, a2: usize, a3: usize, a4: usi
                             if is_fast {
                                 note_speed(S_OFF_2BB);
                             }
+                            if offscreen_on {
+                                note_offscreen(O_OFF_2BB);
+                            }
                             return;
                         }
                         Decision::SkipFar => {
@@ -387,6 +430,9 @@ unsafe extern "system" fn run_from_2bb(net: usize, a2: usize, a3: usize, a4: usi
                             }
                             if is_fast {
                                 note_speed(S_FAR_2BB);
+                            }
+                            if offscreen_on {
+                                note_offscreen(O_RUN_2BB);
                             }
                             return;
                         }
@@ -400,9 +446,18 @@ unsafe extern "system" fn run_from_2bb(net: usize, a2: usize, a3: usize, a4: usi
             if is_fast {
                 note_speed(S_RUN_2BB);
             }
-        } else if reach_placed {
-            COUNTS[C_GUARDED].fetch_add(1, Relaxed);
-            note(C_RUN_2BB);
+            if offscreen_on {
+                note_offscreen(O_RUN_2BB);
+            }
+        } else {
+            if reach_placed {
+                COUNTS[C_GUARDED].fetch_add(1, Relaxed);
+                note(C_RUN_2BB);
+            }
+            if offscreen_placed {
+                OFFSCREEN_COUNTS[O_GUARDED].fetch_add(1, Relaxed);
+                note_offscreen(O_RUN_2BB);
+            }
         }
     }
     // SAFETY: calls `title+0x6E9390` with its exact arguments.
@@ -415,13 +470,15 @@ unsafe extern "system" fn run_from_48b(net: usize, a2: usize, a3: usize, a4: usi
     if base != 0 && net != 0 {
         let reach_placed = FACE_REACH.is_in_place();
         let speed_placed = FACES_AT_SPEED.is_in_place();
+        let offscreen_placed = FACES_OFFSCREEN.is_in_place();
         let reach_on = reach_placed && FACE_REACH.works();
         let speed_on = speed_placed && FACES_AT_SPEED.works();
+        let offscreen_on = offscreen_placed && FACES_OFFSCREEN.works();
         let is_fast = speed_on && crate::render::samplers::is_fast();
         if speed_on && !is_fast {
             note_speed(S_SLOW);
         }
-        if let Some((_, min_lod)) = active_limits(reach_on, speed_on, is_fast, f32::from_bits(MAX_DIST_BITS.load(Relaxed)), MIN_LOD.load(Relaxed)) {
+        if let Some((_, min_lod)) = active_limits_with(reach_on, speed_on, is_fast, offscreen_on, f32::from_bits(MAX_DIST_BITS.load(Relaxed)), MIN_LOD.load(Relaxed)) {
             // SAFETY: `base` is the mapped title image.
             if unsafe { is_scene_guarded(base) } {
                 if reach_on {
@@ -429,6 +486,9 @@ unsafe extern "system" fn run_from_48b(net: usize, a2: usize, a3: usize, a4: usi
                 }
                 if is_fast {
                     SPEED_COUNTS[S_GUARDED].fetch_add(1, Relaxed);
+                }
+                if offscreen_on {
+                    OFFSCREEN_COUNTS[O_GUARDED].fetch_add(1, Relaxed);
                 }
             } else {
                 let owner = CTX_48B.with(Cell::get);
@@ -447,6 +507,9 @@ unsafe extern "system" fn run_from_48b(net: usize, a2: usize, a3: usize, a4: usi
                             if is_fast {
                                 note_speed(S_OFF_48B);
                             }
+                            if offscreen_on {
+                                note_offscreen(O_OFF_48B);
+                            }
                             // SAFETY: matches `0x48B1596`/`0x48B1663`/`0x48B16CD` native skip path.
                             unsafe { std::mem::transmute::<usize, ReleaseNetFn>(base + RELEASE_NET)(net) };
                             return;
@@ -457,6 +520,9 @@ unsafe extern "system" fn run_from_48b(net: usize, a2: usize, a3: usize, a4: usi
                             }
                             if is_fast {
                                 note_speed(S_FAR_48B);
+                            }
+                            if offscreen_on {
+                                note_offscreen(O_RUN_48B);
                             }
                             // SAFETY: matches `0x48B1596`/`0x48B1663`/`0x48B16CD` native skip path.
                             unsafe { std::mem::transmute::<usize, ReleaseNetFn>(base + RELEASE_NET)(net) };
@@ -472,9 +538,18 @@ unsafe extern "system" fn run_from_48b(net: usize, a2: usize, a3: usize, a4: usi
             if is_fast {
                 note_speed(S_RUN_48B);
             }
-        } else if reach_placed {
-            COUNTS[C_GUARDED].fetch_add(1, Relaxed);
-            note(C_RUN_48B);
+            if offscreen_on {
+                note_offscreen(O_RUN_48B);
+            }
+        } else {
+            if reach_placed {
+                COUNTS[C_GUARDED].fetch_add(1, Relaxed);
+                note(C_RUN_48B);
+            }
+            if offscreen_placed {
+                OFFSCREEN_COUNTS[O_GUARDED].fetch_add(1, Relaxed);
+                note_offscreen(O_RUN_48B);
+            }
         }
     }
     // SAFETY: calls `title+0x6E9390` with its exact arguments.
@@ -517,7 +592,8 @@ unsafe fn place(base: usize) -> Result<(), String> {
 pub(super) unsafe fn install(base: usize) {
     let reach = FACE_REACH.wanted();
     let at_speed = FACES_AT_SPEED.wanted();
-    if !reach && !at_speed {
+    let offscreen = FACES_OFFSCREEN.wanted();
+    if !reach && !at_speed && !offscreen {
         return;
     }
     // SAFETY: by contract.
@@ -529,6 +605,9 @@ pub(super) unsafe fn install(base: usize) {
             if at_speed {
                 FACES_AT_SPEED.is_there("at driving speed, off-screen and >6 m (look_lod >= 1) people skip face and cloth GPU networks while the player and <6 m stay full; the log's line \"faces at speed:\" counts them");
             }
+            if offscreen {
+                FACES_OFFSCREEN.is_there("off-screen people alone skip face and cloth GPU networks while every on-screen person and planar mirror stays full; the log's line \"faces_offscreen:\" counts them");
+            }
         }
         Err(e) => {
             if reach {
@@ -536,6 +615,9 @@ pub(super) unsafe fn install(base: usize) {
             }
             if at_speed {
                 FACES_AT_SPEED.is_not(&e);
+            }
+            if offscreen {
+                FACES_OFFSCREEN.is_not(&e);
             }
         }
     }
@@ -655,6 +737,29 @@ mod tests {
         assert_eq!(
             told_speed(&sc, 25.0).as_deref(),
             Some("faces at speed: (25.0 m/s) at speed ran 15, skipped 35 off-screen and 55 far (2bb: 5/15/25, 48b: 10/20/30; slow 40, guarded 2)")
+        );
+    }
+
+    #[test]
+    fn offscreen_only_skips_only_unseen_and_keeps_every_onscreen_person() {
+        assert_eq!(active_limits_with(false, false, false, false, 10.0, 2), None);
+        assert_eq!(active_limits_with(false, false, false, true, 10.0, 2), Some((0.0, 0)));
+        assert_eq!(active_limits_with(true, false, false, true, 10.0, 2), Some((10.0, 2)));
+        assert_eq!(active_limits_with(false, true, true, true, 10.0, 2), Some((SPEED_MAX_DIST_M, SPEED_MIN_LOD)));
+        let (max_dist, min_lod) = active_limits_with(false, false, false, true, 10.0, 2).unwrap();
+        assert_eq!(decide_2bb(0x00, 1.0, max_dist), Decision::SkipOffscreen);
+        assert_eq!(decide_2bb(0x04, 15.0, max_dist), Decision::SkipOffscreen);
+        assert_eq!(decide_2bb(VIS_MAIN, 500.0, max_dist), Decision::Run);
+        assert_eq!(decide_2bb(VIS_REFL, 500.0, max_dist), Decision::Run);
+        assert_eq!(decide_2bb(VIS_FORCED, 500.0, max_dist), Decision::Run);
+        assert_eq!(decide_48b(0x00, 0, min_lod), Decision::SkipOffscreen);
+        assert_eq!(decide_48b(0x04, 0, min_lod), Decision::SkipOffscreen);
+        assert_eq!(decide_48b(VIS_MAIN, 4, min_lod), Decision::Run);
+        assert_eq!(decide_48b(VIS_REFL, 4, min_lod), Decision::Run);
+        assert_eq!(told_offscreen(&[0; 5]), None);
+        assert_eq!(
+            told_offscreen(&[10, 30, 20, 40, 5]).as_deref(),
+            Some("faces_offscreen: ran 30, skipped 70 off-screen (2bb: 10/30, 48b: 20/40, guarded 5)")
         );
     }
 }

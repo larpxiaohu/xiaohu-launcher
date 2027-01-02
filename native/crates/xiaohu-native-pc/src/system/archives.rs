@@ -1143,7 +1143,7 @@ pub(super) fn begins(folder: &Path) {
         tracing::warn!("archives: their pieces are not written down: {why}");
     };
     let work = move || {
-        super::cores::anywhere();
+        super::cores::background();
         // (Nobody waits for what is done here.)
         // SAFETY: this thread's own priority.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };

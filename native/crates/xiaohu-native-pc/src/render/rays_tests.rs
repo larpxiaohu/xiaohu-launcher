@@ -1286,16 +1286,20 @@ fn ray_still_trace_promotes_static_compacted_and_file_flags_only() {
     assert!(!file_for_tracing_alone(FAST_TRACE | MINIMIZE_MEMORY, ROOMY - 1));
     assert!(!file_for_tracing_alone(FAST_TRACE | MINIMIZE_MEMORY | ALLOW_UPDATE, u64::MAX));
     assert!(!file_for_tracing_alone(FAST_TRACE, u64::MAX));
-    // `Inputs::wanted` vs `wanted_raw` reflects `TEST_STILL_TRACE`.
+    // `Inputs::wanted` vs `wanted_raw` reflects `TEST_STILL_TRACE` and requires `ROOMY` free VRAM.
     let still_fb = Inputs::new(BOTTOM, FAST_BUILD | ALLOW_COMPACTION, 1, 0);
     let skinned = Inputs::new(BOTTOM, FAST_BUILD | ALLOW_UPDATE | ALLOW_COMPACTION, 1, 0);
     let was = TEST_STILL_TRACE.replace(Some(false));
+    let was_room = TEST_ROOM.replace(Some(ROOMY));
     assert_eq!(still_fb.wanted(), FAST_BUILD | ALLOW_COMPACTION);
     assert_eq!(still_fb.wanted_raw(), FAST_BUILD | ALLOW_COMPACTION);
     TEST_STILL_TRACE.set(Some(true));
     assert_eq!(still_fb.wanted(), FAST_TRACE | ALLOW_COMPACTION);
     assert_eq!(still_fb.wanted_raw(), FAST_BUILD | ALLOW_COMPACTION);
     assert_eq!(skinned.wanted(), FAST_BUILD | ALLOW_UPDATE | ALLOW_COMPACTION);
+    TEST_ROOM.set(Some(ROOMY - 1));
+    assert_eq!(still_fb.wanted(), FAST_BUILD | ALLOW_COMPACTION);
+    TEST_ROOM.set(was_room);
     TEST_STILL_TRACE.set(was);
 }
 
@@ -1330,4 +1334,17 @@ fn ray_still_trace_strips_file_minimize_memory_without_small_files() {
     assert!(r.given_back(a, "") && r.given_back(b, ""));
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn ib_cache_wanted_gates_auto_allocation_by_vram_tier() {
+    // Explicit XIAOHU_NATIVE_BLAS_REFIT_CACHE=1 allocates on any card; RAY_BUILDS_FAST alone requires >= 11 GiB (12 GB+).
+    assert!(ib_cache_wanted(true, false, 0));
+    assert!(ib_cache_wanted(true, true, 7_891 << 20));
+    assert!(!ib_cache_wanted(false, true, 0));
+    assert!(!ib_cache_wanted(false, true, 7_891 << 20));
+    assert!(!ib_cache_wanted(false, true, 8_192 << 20));
+    assert!(!ib_cache_wanted(false, true, 10_053 << 20));
+    assert!(ib_cache_wanted(false, true, 12_086 << 20));
+    assert!(!ib_cache_wanted(false, false, 16_376 << 20));
 }

@@ -33,6 +33,24 @@ pub(super) struct Row {
 /// So long others may come with the first, before the thread goes to the queue with them, unless lists are submitted ([`Pending::wanted`]).
 const GATHER: Duration = Duration::from_micros(200);
 
+/// Queue slots for per-queue wait deduplication ([`Mapper::before_queue`]): graphics + 4 compute (`0..5`), optional 6th compute (`5`), and the carrier copy queue (`CARRIER_SLOT`).
+pub(crate) const QUEUE_SLOTS: usize = 8;
+/// Slot reserved for [`Mapper::carrier`]'s copy queue inside [`Mapper::mapped`].
+const CARRIER_SLOT: usize = QUEUE_SLOTS - 1;
+
+/// Whether a command queue can skip `Wait(&fence, needed)` because the fence already completed (`(true, false)`)
+/// or because `dedup` is active and this queue has already waited for `prev_waited >= needed` (`(true, true)`).
+#[inline]
+const fn should_skip_wait(dedup: bool, done: u64, prev_waited: u64, needed: u64) -> (bool, bool) {
+    if needed == 0 || done >= needed {
+        (true, false)
+    } else if dedup && prev_waited >= needed {
+        (true, true)
+    } else {
+        (false, false)
+    }
+}
+
 /// A row as it was asked for.
 struct Asked {
     buffer: ID3D12Resource,
@@ -67,6 +85,10 @@ pub(crate) struct Mapper {
     calls: AtomicU64,
     asked: AtomicU64,
     waits: AtomicU64,
+    /// Redundant `queue.Wait` calls skipped because the same command queue had already waited for at least that mapping fence value.
+    spared: AtomicU64,
+    /// Highest mapping fence value each command queue slot has already issued `Wait` for (`XIAOHU_NATIVE_PC_MAPPER_DEDUP`).
+    waited: [AtomicU64; QUEUE_SLOTS],
     /// Who copies what the processor writes for the card, where it cannot write there itself.
     carrier: Option<Carrier>,
 }
@@ -125,6 +147,8 @@ impl Mapper {
             calls: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             waits: AtomicU64::new(0),
+            spared: AtomicU64::new(0),
+            waited: [const { AtomicU64::new(0) }; QUEUE_SLOTS],
             carrier,
         });
         #[cfg(test)]
@@ -218,6 +242,7 @@ impl Mapper {
                 self.0.store(false, Release);
             }
         }
+        crate::system::cores::prefer_fast();
         // SAFETY: this thread. (The card stands still for what it does, and that is short: it goes before the engine's threads, which spin.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), above_the_rest()) };
         self.works.store(true, Release);
@@ -278,10 +303,20 @@ impl Mapper {
     /// Lists sent to `queue` from now on find all memory that was asked for before, and in it what the processor wrote. Whether the queue has to wait for
     /// mappings.
     pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<bool, String> {
+        self.before_slot(queue, None)
+    }
+
+    /// Same as [`Self::before`], for a fixed command-queue `slot` (`< CARRIER_SLOT`), skipping redundant `Wait` calls when that queue is already behind the
+    /// mapping fence value (`XIAOHU_NATIVE_PC_MAPPER_DEDUP`).
+    pub(crate) fn before_queue(&self, queue: &ID3D12CommandQueue, slot: usize) -> Result<bool, String> {
+        self.before_slot(queue, (slot < CARRIER_SLOT).then_some(slot))
+    }
+
+    fn before_slot(&self, queue: &ID3D12CommandQueue, slot: Option<usize>) -> Result<bool, String> {
         if let Some(c) = &self.carrier {
             c.before(queue, |own| self.mapped(own))?;
         }
-        self.waits_for_mappings(queue)
+        self.waits_for_mappings_slot(queue, slot)
     }
 
     /// The bytes at `from` are copied to byte `at` of `to`, which is title address `address`: lists that are submitted from now on find them there.
@@ -310,27 +345,42 @@ impl Mapper {
         }
     }
 
-    /// Lets `queue` wait for the memory alone.
+    /// Lets `queue` (the carrier's copy queue) wait for the memory alone.
     fn mapped(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
-        self.waits_for_mappings(queue).map(|_| ())
+        self.waits_for_mappings_slot(queue, Some(CARRIER_SLOT)).map(|_| ())
     }
 
     /// The same, and whether it has to.
-    fn waits_for_mappings(&self, queue: &ID3D12CommandQueue) -> Result<bool, String> {
+    fn waits_for_mappings_slot(&self, queue: &ID3D12CommandQueue, slot: Option<usize>) -> Result<bool, String> {
         let n = self.hurried()?;
-        if self.done() >= n {
+        let dedup = slot.is_some() && crate::engine::parts::mapper_dedup_on();
+        let prev = slot.map_or(0, |s| self.waited[s].load(Acquire));
+        let (skip, spared) = should_skip_wait(dedup, self.done(), prev, n);
+        if skip {
+            if spared {
+                self.spared.fetch_add(1, Relaxed);
+            }
             return Ok(false);
         }
         self.waits.fetch_add(1, Relaxed);
         // SAFETY: a queue of the same device; the signal for the value is on ours already, or the thread that puts it there is on its way. (A device that
         // is gone lets nobody wait.)
         unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))?;
+        if let Some(s) = slot {
+            self.waited[s].fetch_max(n, Release);
+        }
         Ok(true)
     }
 
     pub(crate) fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
-        format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits))
+        let spared = n(&self.spared);
+        let dedup = if spared != 0 || crate::engine::parts::MAPPER_DEDUP.is_in_place() {
+            format!(" ({spared} redundant waits spared)")
+        } else {
+            String::new()
+        };
+        format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times{dedup}", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits))
             + &self.carrier.as_ref().map_or(String::new(), |c| format!("; {}", c.line()))
     }
 }
@@ -436,6 +486,81 @@ pub(super) mod tests {
             assert_eq!(gpu.read_buffer(&buffer, 11 * TILE + 200, 4)[0], turn as u8 + 1);
         }
         println!("{}", m.line());
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn mapper_dedup_skips_same_or_older_fence_per_queue_and_allows_higher() {
+        // Nothing needed or fence already completed (including device-removed u64::MAX): skipped without counting as dedup spare.
+        assert_eq!(should_skip_wait(true, 0, 0, 0), (true, false));
+        assert_eq!(should_skip_wait(true, 5, 0, 5), (true, false));
+        assert_eq!(should_skip_wait(true, 6, 0, 5), (true, false));
+        assert_eq!(should_skip_wait(true, u64::MAX, 0, 5), (true, false));
+        assert_eq!(should_skip_wait(false, 5, 5, 5), (true, false));
+        // Pending mapping (`done < needed`): dedup skips only when this queue already waited for >= needed.
+        assert_eq!(should_skip_wait(true, 4, 5, 5), (true, true));
+        assert_eq!(should_skip_wait(true, 4, 6, 5), (true, true));
+        assert_eq!(should_skip_wait(true, 4, 4, 5), (false, false));
+        assert_eq!(should_skip_wait(true, 4, 0, 5), (false, false));
+        // With dedup off, pending mapping always issues queue.Wait.
+        assert_eq!(should_skip_wait(false, 4, 5, 5), (false, false));
+    }
+
+    #[test]
+    fn before_queue_deduplicates_per_slot_without_dropping_new_mappings() {
+        const TILE: u64 = 65536;
+        let Some(gpu) = Gpu::get() else { return };
+        let m = Mapper::new(&gpu.device).expect("a mapper");
+        let worker = m.clone();
+        std::thread::spawn(move || worker.work());
+        while !m.works.load(Acquire) {
+            std::thread::yield_now();
+        }
+        // SAFETY: plain creations.
+        let (buffer, heap) = unsafe {
+            let mut buffer: Option<ID3D12Resource> = None;
+            gpu.device.CreateReservedResource(&buffer_desc(16 * TILE, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer).unwrap();
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: 4 * TILE,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                ..Default::default()
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            gpu.device.CreateHeap(&desc, &mut heap).unwrap();
+            (buffer.unwrap(), heap.unwrap())
+        };
+        crate::engine::parts::TEST_MAPPER_DEDUP.set(Some(true));
+        let row = |to, from, tiles| Row { to, from, tiles };
+        {
+            // Hold `telling` so the worker cannot signal `n1` yet; slot 0 waits once and skips a second wait for the same `n1`,
+            // while a different queue slot (slot 1) still issues its own wait.
+            let _telling = m.telling.lock().unwrap();
+            m.map(&buffer, Some(&heap), &[row(0, 0, 1)]);
+            let n1 = m.sent();
+            assert!(m.before_queue(&gpu.queue, 0).expect("first wait on slot 0"));
+            assert!(!m.before_queue(&gpu.queue, 0).expect("duplicate wait on slot 0 skipped"));
+            assert!(m.before_queue(&gpu.queue, 1).expect("independent slot 1 still waits"));
+            assert_eq!((m.waits.load(Relaxed), m.spared.load(Relaxed)), (2, 1));
+            assert_eq!(m.waited[0].load(Acquire), n1);
+            assert_eq!(m.waited[1].load(Acquire), n1);
+        }
+        // Once `telling` is dropped, a subsequent mapping advances `n` and slot 0 waits again and sees the new tile.
+        gpu.write_buffer(&buffer, 100, &[7u8; 4]);
+        assert_eq!(gpu.read_buffer(&buffer, 100, 4)[0], 7);
+        let waits_before = m.waits.load(Relaxed);
+        {
+            let _telling = m.telling.lock().unwrap();
+            m.map(&buffer, Some(&heap), &[row(1, 1, 1)]);
+            let n2 = m.sent();
+            assert!(m.before_queue(&gpu.queue, 0).expect("higher fence value waits again"));
+            assert_eq!(m.waited[0].load(Acquire), n2);
+            assert_eq!(m.waits.load(Relaxed), waits_before + 1);
+        }
+        gpu.write_buffer(&buffer, TILE + 100, &[9u8; 4]);
+        assert_eq!(gpu.read_buffer(&buffer, TILE + 100, 4)[0], 9);
+        crate::engine::parts::TEST_MAPPER_DEDUP.set(None);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
     }

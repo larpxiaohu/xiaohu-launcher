@@ -1073,11 +1073,18 @@ fn disable_async_compute(s: &Subrender, base: usize) -> Result<(), String> {
 /// `XIAOHU_NATIVE_SUBRENDER_WORKERS` asks for, else [`default_workers`] for the
 /// effective title/frame processor pool.
 fn asked(asked_env: Option<&str>, logical: usize, most: usize) -> Option<usize> {
-    let fast_cores = xiaohu_native_core::switch::on("XIAOHU_NATIVE_SUBRENDER_BY_FAST").then(xiaohu_native_core::processors::fast_cores);
-    if let Some(cores) = fast_cores {
-        tracing::info!("recording threads: capping by {cores} fast cores (XIAOHU_NATIVE_SUBRENDER_BY_FAST=1)");
+    const SWITCH: &str = "XIAOHU_NATIVE_SUBRENDER_BY_FAST";
+    let by_fast = xiaohu_native_core::processors::switch_or_intel_try(SWITCH);
+    let fast_cores = by_fast.then(xiaohu_native_core::processors::fast_cores);
+    let resolved = resolve_workers_with(asked_env, most, logical, fast_cores);
+    if asked_env.is_none()
+        && let Some(cores) = fast_cores
+        && resolved < default_workers(most, logical)
+    {
+        let by = xiaohu_native_core::processors::intel_try_reason(SWITCH);
+        tracing::info!("recording threads: capping by {cores} fast cores ({by})");
     }
-    resolve_workers_with(asked_env, most, logical, fast_cores)
+    resolved
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -1091,16 +1098,16 @@ pub fn recording_threads(base: usize) {
         return;
     };
     let asked_env = std::env::var("XIAOHU_NATIVE_SUBRENDER_WORKERS").ok();
-    let logical = xiaohu_native_core::processors::usable();
+    let counted = xiaohu_native_core::few::counted();
     let four_keep = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FOUR_THREAD_WORKERS");
     let five_keep = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FIVE_RECORDERS");
-    if let Some(why) = keep_built_without_async(asked_env.as_deref(), logical, four_keep, five_keep, super::threads_async::asked()) {
+    if let Some(why) = keep_built_without_async(asked_env.as_deref(), counted, four_keep, five_keep, super::threads_async::asked()) {
         match disable_async_compute(s, base) {
             Ok(()) => {
                 ONE_QUEUE.store(true, Ordering::Relaxed);
                 super::threads_async::puts_more(false);
                 tracing::info!(
-                    "recording threads: keeping title's {BUILT} on {logical} threads; async compute off ({why})"
+                    "recording threads: keeping title's {BUILT} on {counted} counted threads; async compute off ({why})"
                 );
                 return;
             }
@@ -1108,7 +1115,7 @@ pub fn recording_threads(base: usize) {
         }
     }
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked(asked_env.as_deref(), xiaohu_native_core::few::counted(), (BUILT + s.added.len().min(xiaohu_native_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked(asked_env.as_deref(), counted, (BUILT + s.added.len().min(xiaohu_native_loader::MAX_ADDED)).min(8)) else { return };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = xiaohu_native_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");

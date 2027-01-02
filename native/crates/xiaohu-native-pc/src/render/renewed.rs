@@ -33,10 +33,10 @@
 //!
 //! They are made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -DXIAOHU_NATIVE_VIEW_HEAP_SIZE=1000000u -I shaders/replace`
 //! from `shaders/replace/<hash>.compute.hlsl`, those with `.tabled` with `-DXIAOHU_NATIVE_PACK_TABLES` too, as `crates/xiaohu-native-pack/build.rs` makes them.
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use super::arch::{Arch, classify_adapter_description};
-use crate::engine::parts::{CLOSER_PLANTS, CULL_READS, SMALL_MESHLETS, SMALL_PARTS_AT_SPEED};
+use crate::engine::parts::{CLOSER_PLANTS, CULL_READS, LEAF_FAR_WIND_FAST, LEAF_PIXELS_FAST, SMALL_MESHLETS, SMALL_PARTS_AT_SPEED, TRUNK_DRY_FAST, TRUNK_FAR_WIND_FAST};
 use super::desc::Stage;
 use super::driver_profile::NVIDIA;
 
@@ -238,6 +238,344 @@ fn short_leaves_said([whole, pair]: [u32; 2]) -> Option<String> {
     })
 }
 
+/// Rigid (`64ea0f3428db6a24`) and skinned (`6539386abadf88c7`) foliage G-buffer pixel shaders with bit-exact
+/// pre-voxel wave early-out and SM 6.6 2x2-quad early-out (`XIAOHU_NATIVE_PC_LEAF_PIXELS_FAST`, off by default),
+/// replacing the pack's `OWN` and `OWN_PAIR` forms without rebuilding `render.pack`.
+/// (Empty until `native/tools/leaf-pixels-fast.ps1` makes them.)
+static LEAF_PIXELS_EARLY: [(u64, [&[u8]; 2]); 2] = [
+    (
+        0x64ea_0f34_28db_6a24,
+        [
+            include_bytes!("../../shaders/programs/64ea0f3428db6a24.early.dxil"),
+            include_bytes!("../../shaders/programs/64ea0f3428db6a24.early_pair.dxil"),
+        ],
+    ),
+    (
+        0x6539_386a_badf_88c7,
+        [
+            include_bytes!("../../shaders/programs/6539386abadf88c7.early.dxil"),
+            include_bytes!("../../shaders/programs/6539386abadf88c7.early_pair.dxil"),
+        ],
+    ),
+];
+/// Rigid (`47ec43235084505f`) and skinned (`b0e293b1b8fa5a77`) trunk G-buffer pixel shaders with bit-exact
+/// draw-uniform dry-day wetness skip (`XIAOHU_NATIVE_PC_TRUNK_DRY_FAST`, off by default).
+static TRUNK_DRY_BINS: [(u64, [&[u8]; 2]); 2] = [
+    (
+        0x47ec_4323_5084_505f,
+        [
+            include_bytes!("../../shaders/programs/47ec43235084505f.dry.dxil"),
+            include_bytes!("../../shaders/programs/47ec43235084505f.dry_pair.dxil"),
+        ],
+    ),
+    (
+        0xb0e2_93b1_b8fa_5a77,
+        [
+            include_bytes!("../../shaders/programs/b0e293b1b8fa5a77.dry.dxil"),
+            include_bytes!("../../shaders/programs/b0e293b1b8fa5a77.dry_pair.dxil"),
+        ],
+    ),
+];
+static FOLIAGE_PIXELS_LIVE: AtomicBool = AtomicBool::new(false);
+static LEAF_PIXELS_THERE: [[AtomicU32; 2]; 2] = [const { [const { AtomicU32::new(0) }; 2] }; 2];
+static LEAF_PIXELS_WARNED: [[AtomicBool; 2]; 2] = [const { [const { AtomicBool::new(false) }; 2] }; 2];
+static LEAF_PIXELS_DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static TRUNK_DRY_THERE: [[AtomicU32; 2]; 2] = [const { [const { AtomicU32::new(0) }; 2] }; 2];
+static TRUNK_DRY_WARNED: [[AtomicBool; 2]; 2] = [const { [const { AtomicBool::new(false) }; 2] }; 2];
+static TRUNK_DRY_DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Rigid (`903776ba469c8bac`) and skinned (`fe660f2d6d57de76`) trunk G-buffer mesh shaders with bit-exact
+/// far-trunk (`fade == 0`) fast path, static Pass-1 reuse, and wave-uniform wind-field broadcast
+/// (`XIAOHU_NATIVE_PC_TRUNK_FAR_WIND_FAST`, off by default), replacing `OWN` and `OWN_PAIR` without rebuilding
+/// `render.pack`. (Empty until `native/tools/trunk-far-wind-fast.ps1` makes them.)
+static TRUNK_FAR_WIND: [(u64, [&[u8]; 2]); 2] = [
+    (
+        0x9037_76ba_469c_8bac,
+        [
+            include_bytes!("../../shaders/programs/903776ba469c8bac.wind.dxil"),
+            include_bytes!("../../shaders/programs/903776ba469c8bac.wind_pair.dxil"),
+        ],
+    ),
+    (
+        0xfe66_0f2d_6d57_de76,
+        [
+            include_bytes!("../../shaders/programs/fe660f2d6d57de76.wind.dxil"),
+            include_bytes!("../../shaders/programs/fe660f2d6d57de76.wind_pair.dxil"),
+        ],
+    ),
+];
+static TRUNK_FAR_WIND_LIVE: AtomicBool = AtomicBool::new(false);
+static TRUNK_FAR_WIND_THERE: [[AtomicU32; 2]; 2] = [const { [const { AtomicU32::new(0) }; 2] }; 2];
+static TRUNK_FAR_WIND_WARNED: [[AtomicBool; 2]; 2] = [const { [const { AtomicBool::new(false) }; 2] }; 2];
+static TRUNK_FAR_WIND_DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Skinned foliage G-buffer mesh shader (`89a622617919c92a`, 128-thread `OWN`/`OWN_PAIR`) with bit-exact
+/// early `visBit` skip, `pBoneBase == cBoneBase` skinning reuse, `fade == 0` fast path, static Pass-1 trunk reuse,
+/// zero-amplitude micro-flutter skip, and wave-uniform wind-field broadcast (`XIAOHU_NATIVE_PC_LEAF_FAR_WIND_FAST`,
+/// off by default until `native/tools/leaf-far-wind-fast.ps1` makes them).
+static LEAF_FAR_WIND: (u64, [&[u8]; 2]) = (
+    SHORT_LEAVES_HASH,
+    [
+        include_bytes!("../../shaders/programs/89a622617919c92a.wind.dxil"),
+        include_bytes!("../../shaders/programs/89a622617919c92a.wind_pair.dxil"),
+    ],
+);
+static LEAF_FAR_WIND_LIVE: AtomicBool = AtomicBool::new(false);
+static LEAF_FAR_WIND_THERE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static LEAF_FAR_WIND_WARNED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static LEAF_FAR_WIND_DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the early-out leaf pixel shaders are asked for (from the start or in turns). Pipelines depend on it ([`super::prepare`]).
+pub(super) fn wants_leaf_pixels_fast() -> bool {
+    LEAF_PIXELS_FAST.wanted()
+}
+
+/// Whether the dry-day trunk pixel shaders are asked for (from the start or in turns). Pipelines depend on it ([`super::prepare`]).
+pub(super) fn wants_trunk_dry_fast() -> bool {
+    TRUNK_DRY_FAST.wanted()
+}
+
+/// Whether the far-wind trunk mesh shaders are asked for (from the start or in turns). Pipelines depend on it ([`super::prepare`]).
+pub(super) fn wants_trunk_far_wind_fast() -> bool {
+    TRUNK_FAR_WIND_FAST.wanted()
+}
+
+/// Whether the far-wind skinned-leaf mesh shader is asked for (from the start or in turns). Pipelines depend on it ([`super::prepare`]).
+pub(super) fn wants_leaf_far_wind_fast() -> bool {
+    LEAF_FAR_WIND_FAST.wanted() && !wants_short_leaves()
+}
+
+/// Fast-path gate for `render/recorder.rs`: true once at least one renewed trunk or leaf wind mesh shader is in place.
+#[inline]
+pub(super) fn foliage_mesh_wind_live() -> bool {
+    TRUNK_FAR_WIND_LIVE.load(Relaxed) || LEAF_FAR_WIND_LIVE.load(Relaxed)
+}
+
+fn trunk_far_wind_word_for(hash: Option<u64>, loaded: [bool; 2], on: bool) -> (u32, Option<bool>) {
+    let Some(hash) = hash else { return (0, None) };
+    if let Some(idx) = TRUNK_FAR_WIND.iter().position(|(h, _)| *h == hash)
+        && loaded[idx]
+    {
+        return (u32::from(on), Some(on));
+    }
+    (0, None)
+}
+
+fn leaf_far_wind_word_for(hash: Option<u64>, loaded: bool, on: bool) -> (u32, Option<bool>) {
+    if hash == Some(LEAF_FAR_WIND.0) && loaded {
+        (u32::from(on), Some(on))
+    } else {
+        (0, None)
+    }
+}
+
+/// Live toggle word written to `ud[4].y` (dword 17, `Source::Zero`) for renewed trunk/leaf mesh shaders alone:
+/// bit 0 = 1 when the part is active this turn, 0 when held off; bits 1..31 stay 0 so `XIAOHU_HOST_ZERO(ud[4].y >> 1u) == 0u`.
+/// Never non-zero for a hash whose renewed build is not actually in place.
+pub(super) fn foliage_mesh_wind_word(hash: Option<u64>) -> u32 {
+    if hash == Some(LEAF_FAR_WIND.0) {
+        let loaded = (LEAF_FAR_WIND_THERE[0].load(Relaxed) | LEAF_FAR_WIND_THERE[1].load(Relaxed)) != 0;
+        let (word, hit) = leaf_far_wind_word_for(hash, loaded, LEAF_FAR_WIND_FAST.on());
+        if let Some(on) = hit {
+            LEAF_FAR_WIND_DRAWS[usize::from(!on)].fetch_add(1, Relaxed);
+        }
+        return word;
+    }
+    let loaded = TRUNK_FAR_WIND_THERE.each_ref().map(|c| (c[0].load(Relaxed) | c[1].load(Relaxed)) != 0);
+    let (word, hit) = trunk_far_wind_word_for(hash, loaded, TRUNK_FAR_WIND_FAST.on());
+    if let Some(on) = hit {
+        TRUNK_FAR_WIND_DRAWS[usize::from(!on)].fetch_add(1, Relaxed);
+    }
+    word
+}
+
+fn mesh_match<'a>(enabled: bool, stage: Stage, code: &[u8], candidate: &'a [u8]) -> Option<&'a [u8]> {
+    if !enabled || stage != Stage::Mesh || candidate.is_empty() {
+        return None;
+    }
+    let there = declared(code)?;
+    if declared(candidate).as_ref() != Some(&there) || (!traces(code) && traces(candidate)) {
+        return None;
+    }
+    let old_out = super::values::handed_on(code).ok()?;
+    let new_out = super::values::handed_on(candidate).ok()?;
+    (!old_out.is_empty()
+        && super::values::misfit(&new_out, &old_out, true).is_none()
+        && super::values::misfit(&old_out, &new_out, true).is_none())
+    .then_some(candidate)
+}
+
+fn mesh_table_for<'a>(table: &[(u64, [&'a [u8]; 2]); 2], enabled: bool, hash: u64, stage: Stage, form: u8, code: &[u8]) -> Option<(usize, usize, &'a [u8])> {
+    let slot = match form {
+        super::pack::OWN => 0,
+        super::pack::OWN_PAIR => 1,
+        _ => return None,
+    };
+    let idx = table.iter().position(|(h, _)| *h == hash)?;
+    let forms = table[idx].1;
+    // Require both whole and pair DXILs to be compiled so `ud[4].y` bit 0 never reaches an un-replaced sibling form.
+    if forms[0].is_empty() || forms[1].is_empty() {
+        return None;
+    }
+    mesh_match(enabled, stage, code, forms[slot]).map(|matched| (idx, slot, matched))
+}
+
+/// For the log: how many pipeline loads and draws took the far-wind trunk mesh shaders.
+pub(super) fn trunk_far_wind_line() -> Option<String> {
+    let loaded = TRUNK_FAR_WIND_THERE.each_ref().map(|c| c.each_ref().map(|n| n.load(Relaxed)));
+    let draws = TRUNK_FAR_WIND_DRAWS.each_ref().map(|n| n.load(Relaxed));
+    trunk_far_wind_said(loaded, draws)
+}
+
+fn trunk_far_wind_said(loaded: [[u32; 2]; 2], [on, off]: [u64; 2]) -> Option<String> {
+    let total: u32 = loaded.iter().flatten().sum();
+    (total > 0).then(|| {
+        format!(
+            "trunk far-wind fast path: 903776ba ({} whole, {} pair) and fe660f2d ({} whole, {} pair) loads; {on} draws on, {off} held off ({}, trunk_far_wind_fast)",
+            loaded[0][0], loaded[0][1], loaded[1][0], loaded[1][1], TRUNK_FAR_WIND_FAST.switch
+        )
+    })
+}
+
+fn leaf_far_wind_for<'a>(forms: [&'a [u8]; 2], enabled: bool, hash: u64, stage: Stage, form: u8, code: &[u8]) -> Option<(usize, &'a [u8])> {
+    let slot = match form {
+        super::pack::OWN => 0,
+        super::pack::OWN_PAIR => 1,
+        _ => return None,
+    };
+    if hash != LEAF_FAR_WIND.0 || forms[0].is_empty() || forms[1].is_empty() {
+        return None;
+    }
+    mesh_match(enabled, stage, code, forms[slot]).map(|matched| (slot, matched))
+}
+
+/// For the log: how many pipeline loads and draws took the far-wind skinned-leaf mesh shader.
+pub(super) fn leaf_far_wind_line() -> Option<String> {
+    let loaded = LEAF_FAR_WIND_THERE.each_ref().map(|n| n.load(Relaxed));
+    let draws = LEAF_FAR_WIND_DRAWS.each_ref().map(|n| n.load(Relaxed));
+    leaf_far_wind_said(loaded, draws)
+}
+
+fn leaf_far_wind_said([whole, pair]: [u32; 2], [on, off]: [u64; 2]) -> Option<String> {
+    (whole + pair > 0).then(|| {
+        format!(
+            "leaf far-wind fast path: 89a62261 ({whole} whole, {pair} pair) loads; {on} draws on, {off} held off ({}, leaf_far_wind_fast)",
+            LEAF_FAR_WIND_FAST.switch
+        )
+    })
+}
+
+/// Fast-path gate for `render/recorder.rs`: true once at least one renewed foliage/trunk pixel shader is in place.
+#[inline]
+pub(super) fn foliage_pixels_live() -> bool {
+    FOLIAGE_PIXELS_LIVE.load(Relaxed)
+}
+
+fn foliage_pixel_word_for(hash: Option<u64>, leaf_loaded: [bool; 2], leaf_on: bool, trunk_loaded: [bool; 2], trunk_on: bool) -> (u32, Option<(bool, bool)>) {
+    let Some(hash) = hash else { return (0, None) };
+    if let Some(idx) = LEAF_PIXELS_EARLY.iter().position(|(h, _)| *h == hash) {
+        if leaf_loaded[idx] {
+            return (u32::from(leaf_on), Some((false, leaf_on)));
+        }
+        return (0, None);
+    }
+    if let Some(idx) = TRUNK_DRY_BINS.iter().position(|(h, _)| *h == hash) {
+        if trunk_loaded[idx] {
+            return (u32::from(trunk_on), Some((true, trunk_on)));
+        }
+        return (0, None);
+    }
+    (0, None)
+}
+
+/// Live toggle word written to `ud[4].y` (dword 17, `Source::Zero`) for renewed foliage/trunk pixel shaders alone:
+/// bit 0 = 1 when the part is active this turn, 0 when held off; bits 1..31 stay 0 so `XIAOHU_HOST_ZERO(ud[4].y >> 1u) == 0u`.
+/// Never non-zero for a hash whose renewed build is not actually in place.
+pub(super) fn foliage_pixel_word(hash: Option<u64>) -> u32 {
+    let leaf_loaded = LEAF_PIXELS_THERE.each_ref().map(|c| (c[0].load(Relaxed) | c[1].load(Relaxed)) != 0);
+    let trunk_loaded = TRUNK_DRY_THERE.each_ref().map(|c| (c[0].load(Relaxed) | c[1].load(Relaxed)) != 0);
+    let (word, hit) = foliage_pixel_word_for(hash, leaf_loaded, LEAF_PIXELS_FAST.on(), trunk_loaded, TRUNK_DRY_FAST.on());
+    if let Some((is_trunk, on)) = hit {
+        let slot = usize::from(!on);
+        if is_trunk {
+            TRUNK_DRY_DRAWS[slot].fetch_add(1, Relaxed);
+        } else {
+            LEAF_PIXELS_DRAWS[slot].fetch_add(1, Relaxed);
+        }
+    }
+    word
+}
+
+fn pixel_match<'a>(enabled: bool, stage: Stage, code: &[u8], candidate: &'a [u8]) -> Option<&'a [u8]> {
+    if !enabled || stage != Stage::Pixel || candidate.is_empty() {
+        return None;
+    }
+    let there = declared(code)?;
+    if declared(candidate).as_ref() != Some(&there) || (!traces(code) && traces(candidate)) {
+        return None;
+    }
+    let old_in = super::values::taken(code).ok()?;
+    let new_in = super::values::taken(candidate).ok()?;
+    let old_out = super::values::handed_on(code).ok()?;
+    let new_out = super::values::handed_on(candidate).ok()?;
+    let in_ok = !old_in.is_empty()
+        && super::values::misfit(&new_in, &old_in, true).is_none()
+        && super::values::misfit(&old_in, &new_in, true).is_none();
+    let out_ok = !old_out.is_empty()
+        && super::values::misfit(&new_out, &old_out, false).is_none()
+        && super::values::misfit(&old_out, &new_out, false).is_none();
+    (in_ok && out_ok).then_some(candidate)
+}
+
+fn pixel_table_for<'a>(table: &[(u64, [&'a [u8]; 2]); 2], enabled: bool, hash: u64, stage: Stage, form: u8, code: &[u8]) -> Option<(usize, usize, &'a [u8])> {
+    let slot = match form {
+        super::pack::OWN => 0,
+        super::pack::OWN_PAIR => 1,
+        _ => return None,
+    };
+    let idx = table.iter().position(|(h, _)| *h == hash)?;
+    let forms = table[idx].1;
+    // Require both whole and pair DXILs to be compiled so `ud[4].y` bit 0 never reaches an un-replaced sibling form.
+    if forms[0].is_empty() || forms[1].is_empty() {
+        return None;
+    }
+    pixel_match(enabled, stage, code, forms[slot]).map(|matched| (idx, slot, matched))
+}
+
+/// For the log: how many pipeline loads and draws took the early-out leaf pixel shaders.
+pub(super) fn leaf_pixels_line() -> Option<String> {
+    let loaded = LEAF_PIXELS_THERE.each_ref().map(|c| c.each_ref().map(|n| n.load(Relaxed)));
+    let draws = LEAF_PIXELS_DRAWS.each_ref().map(|n| n.load(Relaxed));
+    leaf_pixels_said(loaded, draws)
+}
+
+fn leaf_pixels_said(loaded: [[u32; 2]; 2], [on, off]: [u64; 2]) -> Option<String> {
+    let total: u32 = loaded.iter().flatten().sum();
+    (total > 0).then(|| {
+        format!(
+            "leaf pixels early-out: 64ea0f34 ({} whole, {} pair) and 6539386a ({} whole, {} pair) loads; {on} draws on, {off} held off ({}, leaf_pixels_fast)",
+            loaded[0][0], loaded[0][1], loaded[1][0], loaded[1][1], LEAF_PIXELS_FAST.switch
+        )
+    })
+}
+
+/// For the log: how many pipeline loads and draws took the dry-day trunk pixel shaders.
+pub(super) fn trunk_dry_line() -> Option<String> {
+    let loaded = TRUNK_DRY_THERE.each_ref().map(|c| c.each_ref().map(|n| n.load(Relaxed)));
+    let draws = TRUNK_DRY_DRAWS.each_ref().map(|n| n.load(Relaxed));
+    trunk_dry_said(loaded, draws)
+}
+
+fn trunk_dry_said(loaded: [[u32; 2]; 2], [on, off]: [u64; 2]) -> Option<String> {
+    let total: u32 = loaded.iter().flatten().sum();
+    (total > 0).then(|| {
+        format!(
+            "trunk dry-day fast path: 47ec4323 ({} whole, {} pair) and b0e293b1 ({} whole, {} pair) loads; {on} draws on, {off} held off ({}, trunk_dry_fast)",
+            loaded[0][0], loaded[0][1], loaded[1][0], loaded[1][1], TRUNK_DRY_FAST.switch
+        )
+    })
+}
+
 /// The newer code for program `hash` in the pack's form `form`, where that is `code`.
 pub(super) fn beside(hash: u64, stage: Stage, form: u8, code: &[u8]) -> Option<&'static [u8]> {
     if form == super::pack::OWN && READS.iter().any(|one| one.0 == hash) && wants_reads() {
@@ -262,6 +600,78 @@ pub(super) fn beside(hash: u64, stage: Stage, form: u8, code: &[u8]) -> Option<&
             tracing::warn!("PC renderer: {hash:016x}: short-chain {kind} mesh shader was not made yet or does not match the pack's bindings/outputs: the pack's runs ({SHORT_LEAVES_SWITCH}=1)");
         }
         return new;
+    }
+    if hash == LEAF_FAR_WIND.0 && stage == Stage::Mesh && matches!(form, super::pack::OWN | super::pack::OWN_PAIR) && wants_leaf_far_wind_fast() {
+        let slot = usize::from(form == super::pack::OWN_PAIR);
+        if let Some((_, new)) = leaf_far_wind_for(LEAF_FAR_WIND.1, true, hash, stage, form, code) {
+            LEAF_FAR_WIND_LIVE.store(true, Relaxed);
+            if LEAF_FAR_WIND_THERE[slot].fetch_add(1, Relaxed) == 0 {
+                let kind = if slot == 0 { "whole" } else { "pair" };
+                tracing::info!("PC renderer: {hash:016x}: bit-exact far-wind skinned-leaf mesh shader in place for {kind} pipelines ({}=1)", LEAF_FAR_WIND_FAST.switch);
+            }
+            return Some(new);
+        }
+        if !LEAF_FAR_WIND_WARNED[slot].swap(true, Relaxed) {
+            let kind = if slot == 0 { "whole" } else { "pair" };
+            tracing::warn!("PC renderer: {hash:016x}: far-wind {kind} skinned-leaf mesh shader was not made yet (`native/tools/leaf-far-wind-fast.ps1`) or does not match the pack's bindings/outputs: the pack's runs");
+        }
+        return None;
+    }
+    if stage == Stage::Mesh && matches!(form, super::pack::OWN | super::pack::OWN_PAIR)
+        && let Some(idx) = TRUNK_FAR_WIND.iter().position(|(h, _)| *h == hash)
+        && wants_trunk_far_wind_fast()
+    {
+        let slot = usize::from(form == super::pack::OWN_PAIR);
+        if let Some((_, _, new)) = mesh_table_for(&TRUNK_FAR_WIND, true, hash, stage, form, code) {
+            TRUNK_FAR_WIND_LIVE.store(true, Relaxed);
+            if TRUNK_FAR_WIND_THERE[idx][slot].fetch_add(1, Relaxed) == 0 {
+                let kind = if slot == 0 { "whole" } else { "pair" };
+                tracing::info!("PC renderer: {hash:016x}: bit-exact far-wind trunk mesh shader in place for {kind} pipelines ({}=1)", TRUNK_FAR_WIND_FAST.switch);
+            }
+            return Some(new);
+        }
+        if !TRUNK_FAR_WIND_WARNED[idx][slot].swap(true, Relaxed) {
+            let kind = if slot == 0 { "whole" } else { "pair" };
+            tracing::warn!("PC renderer: {hash:016x}: far-wind {kind} trunk mesh shader was not made yet (`native/tools/trunk-far-wind-fast.ps1`) or does not match the pack's bindings/outputs: the pack's runs");
+        }
+        return None;
+    }
+    if stage == Stage::Pixel && matches!(form, super::pack::OWN | super::pack::OWN_PAIR) {
+        let slot = usize::from(form == super::pack::OWN_PAIR);
+        if let Some(idx) = LEAF_PIXELS_EARLY.iter().position(|(h, _)| *h == hash)
+            && wants_leaf_pixels_fast()
+        {
+            if let Some((_, _, new)) = pixel_table_for(&LEAF_PIXELS_EARLY, true, hash, stage, form, code) {
+                FOLIAGE_PIXELS_LIVE.store(true, Relaxed);
+                if LEAF_PIXELS_THERE[idx][slot].fetch_add(1, Relaxed) == 0 {
+                    let kind = if slot == 0 { "whole" } else { "pair" };
+                    tracing::info!("PC renderer: {hash:016x}: bit-exact early-out leaf pixel shader in place for {kind} pipelines ({}=1)", LEAF_PIXELS_FAST.switch);
+                }
+                return Some(new);
+            }
+            if !LEAF_PIXELS_WARNED[idx][slot].swap(true, Relaxed) {
+                let kind = if slot == 0 { "whole" } else { "pair" };
+                tracing::warn!("PC renderer: {hash:016x}: early-out {kind} leaf pixel shader was not made yet (`native/tools/leaf-pixels-fast.ps1`) or does not match the pack's bindings/signatures: the pack's runs");
+            }
+            return None;
+        }
+        if let Some(idx) = TRUNK_DRY_BINS.iter().position(|(h, _)| *h == hash)
+            && wants_trunk_dry_fast()
+        {
+            if let Some((_, _, new)) = pixel_table_for(&TRUNK_DRY_BINS, true, hash, stage, form, code) {
+                FOLIAGE_PIXELS_LIVE.store(true, Relaxed);
+                if TRUNK_DRY_THERE[idx][slot].fetch_add(1, Relaxed) == 0 {
+                    let kind = if slot == 0 { "whole" } else { "pair" };
+                    tracing::info!("PC renderer: {hash:016x}: bit-exact dry-day trunk pixel shader in place for {kind} pipelines ({}=1)", TRUNK_DRY_FAST.switch);
+                }
+                return Some(new);
+            }
+            if !TRUNK_DRY_WARNED[idx][slot].swap(true, Relaxed) {
+                let kind = if slot == 0 { "whole" } else { "pair" };
+                tracing::warn!("PC renderer: {hash:016x}: dry-day {kind} trunk pixel shader was not made yet (`native/tools/leaf-pixels-fast.ps1`) or does not match the pack's bindings/signatures: the pack's runs");
+            }
+            return None;
+        }
     }
     None
 }
@@ -395,6 +805,8 @@ fn among(all: impl IntoIterator<Item = &'static (u64, &'static [&'static [u8]])>
 }
 
 #[cfg(test)]
+mod bilateral_grid;
+#[cfg(test)]
 mod chequered;
 #[cfg(test)]
 mod cull_reads;
@@ -404,6 +816,8 @@ mod leaves;
 mod nearby;
 #[cfg(test)]
 mod rounds;
+#[cfg(test)]
+mod shader_bins;
 #[cfg(test)]
 mod skin;
 #[cfg(test)]
@@ -718,5 +1132,229 @@ mod tests {
         assert!(!SHORT_LEAVES_WHOLE.is_empty() && !SHORT_LEAVES_PAIR.is_empty(), "run native/tools/short-leaves.ps1 first");
         assert!(short_leaves_for(true, SHORT_LEAVES_HASH, Stage::Mesh, OWN, &whole.code).is_some());
         assert!(short_leaves_for(true, SHORT_LEAVES_HASH, Stage::Mesh, OWN_PAIR, &pair).is_some());
+    }
+
+    #[test]
+    fn leaf_pixels_fast_and_trunk_dry_fast_match_only_own_and_pair_pixel_forms() {
+        use super::super::pack::{ASKS, OWN, OWN_PAIR, WIDE};
+        use super::super::values::tests::{container, value};
+        let pixel_dxbc = |bindings: &[[u32; 4]], inputs: &[super::super::values::Value], outputs: &[super::super::values::Value]| -> Vec<u8> {
+            let isg_box = container(b"ISG1", inputs);
+            let isg_body = part(&isg_box, b"ISG1").unwrap();
+            let osg_box = container(b"OSG1", outputs);
+            let osg_body = part(&osg_box, b"OSG1").unwrap();
+            let mut psv_body: Vec<u8> = [0u32, bindings.len() as u32, 16].into_iter().flat_map(u32::to_le_bytes).collect();
+            for &b in bindings {
+                psv_body.extend(b.into_iter().flat_map(u32::to_le_bytes));
+            }
+            let psv_at = 44u32;
+            let isg_at = psv_at + 8 + psv_body.len() as u32;
+            let osg_at = isg_at + 8 + isg_body.len() as u32;
+            let total = osg_at + 8 + osg_body.len() as u32;
+            let mut out = b"DXBC".to_vec();
+            out.extend([0u8; 20]);
+            out.extend([total, 3, psv_at, isg_at, osg_at].into_iter().flat_map(u32::to_le_bytes));
+            out.extend(b"PSV0");
+            out.extend((psv_body.len() as u32).to_le_bytes());
+            out.extend(psv_body);
+            out.extend(b"ISG1");
+            out.extend((isg_body.len() as u32).to_le_bytes());
+            out.extend(isg_body);
+            out.extend(b"OSG1");
+            out.extend((osg_body.len() as u32).to_le_bytes());
+            out.extend(osg_body);
+            out
+        };
+        let binds = [[0, 0, 0, 0], [2, 1, 252, 252], [2, 1, 253, 253]];
+        let other_binds = [[0, 0, 0, 0], [2, 4, 0, 0]];
+        let whole_in = [value("sv_position", 0, 0, 0xf), value("texcoord", 0, 1, 0xf), value("texcoord", 11, 3, 0x7)];
+        let pair_in = [value("sv_position", 0, 0, 0xf), value("texcoord", 0, 1, 0xf), value("texcoord", 12, 2, 0x8)];
+        let leaf_out = [value("sv_target", 0, 0, 0xf), value("sv_target", 1, 1, 0x7), value("sv_target", 2, 2, 0x3)];
+        let trunk_out = [value("sv_target", 0, 0, 0xf), value("sv_target", 1, 1, 0xf), value("sv_target", 2, 2, 0xf), value("sv_target", 3, 3, 0xf), value("sv_target", 4, 4, 0x3)];
+        let old_whole = pixel_dxbc(&binds, &whole_in, &leaf_out);
+        let new_whole = pixel_dxbc(&binds, &whole_in, &leaf_out);
+        let old_pair = pixel_dxbc(&binds, &pair_in, &leaf_out);
+        let new_pair = pixel_dxbc(&binds, &pair_in, &leaf_out);
+        let wide_whole = pixel_dxbc(&other_binds, &whole_in, &leaf_out);
+        let wrong_out = pixel_dxbc(&binds, &whole_in, &trunk_out);
+
+        assert_eq!(pixel_match(true, Stage::Pixel, &old_whole, &new_whole).map(<[u8]>::as_ptr), Some(new_whole.as_ptr()));
+        assert!(pixel_match(false, Stage::Pixel, &old_whole, &new_whole).is_none());
+        assert!(pixel_match(true, Stage::Mesh, &old_whole, &new_whole).is_none());
+        assert!(pixel_match(true, Stage::Pixel, &old_whole, b"").is_none());
+        assert!(pixel_match(true, Stage::Pixel, &wide_whole, &new_whole).is_none());
+        assert!(pixel_match(true, Stage::Pixel, &old_pair, &new_whole).is_none());
+        assert!(pixel_match(true, Stage::Pixel, &old_whole, &wrong_out).is_none());
+
+        // Table lookup requires both whole and pair blobs non-empty, and rejects WIDE or OWN + ASKS.
+        let full_table: [(u64, [&[u8]; 2]); 2] = [
+            (LEAF_PIXELS_EARLY[0].0, [&new_whole, &new_pair]),
+            (LEAF_PIXELS_EARLY[1].0, [&new_whole, b""]),
+        ];
+        assert!(pixel_table_for(&full_table, true, LEAF_PIXELS_EARLY[0].0, Stage::Pixel, OWN, &old_whole).is_some());
+        assert!(pixel_table_for(&full_table, true, LEAF_PIXELS_EARLY[0].0, Stage::Pixel, OWN_PAIR, &old_pair).is_some());
+        assert!(pixel_table_for(&full_table, true, LEAF_PIXELS_EARLY[0].0, Stage::Pixel, WIDE, &old_whole).is_none());
+        assert!(pixel_table_for(&full_table, true, LEAF_PIXELS_EARLY[0].0, Stage::Pixel, OWN + ASKS, &old_whole).is_none());
+        // Half-compiled hash (pair empty) declines both whole and pair so `ud[4].y` bit 0 never reaches an un-replaced sibling.
+        assert!(pixel_table_for(&full_table, true, LEAF_PIXELS_EARLY[1].0, Stage::Pixel, OWN, &old_whole).is_none());
+
+        // Live toggle word: bit 0 only for loaded hashes while their part is on; bits 1..31 always 0.
+        let (h_leaf0, h_leaf1) = (LEAF_PIXELS_EARLY[0].0, LEAF_PIXELS_EARLY[1].0);
+        let (h_trunk0, h_trunk1) = (TRUNK_DRY_BINS[0].0, TRUNK_DRY_BINS[1].0);
+        assert_eq!(foliage_pixel_word_for(Some(h_leaf0), [true, false], true, [false, false], false), (1, Some((false, true))));
+        assert_eq!(foliage_pixel_word_for(Some(h_leaf0), [true, false], false, [false, false], false), (0, Some((false, false))));
+        assert_eq!(foliage_pixel_word_for(Some(h_leaf1), [true, false], true, [false, false], false), (0, None));
+        assert_eq!(foliage_pixel_word_for(Some(h_trunk0), [false, false], false, [true, false], true), (1, Some((true, true))));
+        assert_eq!(foliage_pixel_word_for(Some(h_trunk1), [false, false], false, [true, false], true), (0, None));
+        assert_eq!(foliage_pixel_word_for(Some(0x1234), [true, true], true, [true, true], true), (0, None));
+        assert_eq!(foliage_pixel_word_for(None, [true, true], true, [true, true], true), (0, None));
+
+        // Off by default through `beside` when env vars are unset.
+        if [LEAF_PIXELS_FAST.switch, TRUNK_DRY_FAST.switch, "XIAOHU_NATIVE_PC_PARTS"].iter().all(|k| std::env::var_os(k).is_none()) {
+            for hash in [h_leaf0, h_leaf1, h_trunk0, h_trunk1] {
+                assert!(beside(hash, Stage::Pixel, OWN, &old_whole).is_none());
+                assert!(beside(hash, Stage::Pixel, OWN_PAIR, &old_pair).is_none());
+            }
+        }
+
+        // Log line formatting.
+        assert_eq!(leaf_pixels_said([[0; 2]; 2], [0, 0]), None);
+        let leaf_line = leaf_pixels_said([[1, 2], [3, 4]], [100, 50]).unwrap();
+        assert!(leaf_line.contains("64ea0f34 (1 whole, 2 pair)") && leaf_line.contains("6539386a (3 whole, 4 pair)") && leaf_line.contains("100 draws on, 50 held off"), "{leaf_line}");
+        assert_eq!(trunk_dry_said([[0; 2]; 2], [0, 0]), None);
+        let trunk_line = trunk_dry_said([[2, 3], [4, 5]], [70, 30]).unwrap();
+        assert!(trunk_line.contains("47ec4323 (2 whole, 3 pair)") && trunk_line.contains("b0e293b1 (4 whole, 5 pair)") && trunk_line.contains("70 draws on, 30 held off"), "{trunk_line}");
+    }
+
+    #[test]
+    fn trunk_far_wind_fast_matches_only_own_and_pair_mesh_forms() {
+        use super::super::pack::{ASKS, OWN, OWN_PAIR, WIDE};
+        use super::super::values::tests::{container, value};
+        let mesh_dxbc = |bindings: &[[u32; 4]], outputs: &[super::super::values::Value]| -> Vec<u8> {
+            let osg_box = container(b"OSG1", outputs);
+            let osg_body = part(&osg_box, b"OSG1").unwrap();
+            let mut psv_body: Vec<u8> = [0u32, bindings.len() as u32, 16].into_iter().flat_map(u32::to_le_bytes).collect();
+            for &b in bindings {
+                psv_body.extend(b.into_iter().flat_map(u32::to_le_bytes));
+            }
+            let psv_at = 40u32;
+            let osg_at = psv_at + 8 + psv_body.len() as u32;
+            let total = osg_at + 8 + osg_body.len() as u32;
+            let mut out = b"DXBC".to_vec();
+            out.extend([0u8; 20]);
+            out.extend([total, 2, psv_at, osg_at].into_iter().flat_map(u32::to_le_bytes));
+            out.extend(b"PSV0");
+            out.extend((psv_body.len() as u32).to_le_bytes());
+            out.extend(psv_body);
+            out.extend(b"OSG1");
+            out.extend((osg_body.len() as u32).to_le_bytes());
+            out.extend(osg_body);
+            out
+        };
+        let binds = [[0, 0, 0, 0], [2, 1, 252, 252], [2, 1, 253, 253], [2, 1, 3, 3], [1, 0, 0, 0]];
+        let other_binds = [[0, 0, 0, 0], [2, 4, 0, 0]];
+        let whole_out = [value("sv_position", 0, 0, 0xf), value("color", 1, 1, 0xf), value("texcoord", 17, 8, 0xf)];
+        let pair_out = [value("sv_position", 0, 0, 0xf), value("texcoord", 0, 1, 0xf), value("texcoord", 11, 6, 0x3)];
+        let old_whole = mesh_dxbc(&binds, &whole_out);
+        let new_whole = mesh_dxbc(&binds, &whole_out);
+        let old_pair = mesh_dxbc(&binds, &pair_out);
+        let new_pair = mesh_dxbc(&binds, &pair_out);
+        let wide_whole = mesh_dxbc(&other_binds, &whole_out);
+
+        assert_eq!(mesh_match(true, Stage::Mesh, &old_whole, &new_whole).map(<[u8]>::as_ptr), Some(new_whole.as_ptr()));
+        assert!(mesh_match(false, Stage::Mesh, &old_whole, &new_whole).is_none());
+        assert!(mesh_match(true, Stage::Pixel, &old_whole, &new_whole).is_none());
+        assert!(mesh_match(true, Stage::Mesh, &old_whole, b"").is_none());
+        assert!(mesh_match(true, Stage::Mesh, &wide_whole, &new_whole).is_none());
+        assert!(mesh_match(true, Stage::Mesh, &old_pair, &new_whole).is_none());
+
+        let (h0, h1) = (TRUNK_FAR_WIND[0].0, TRUNK_FAR_WIND[1].0);
+        let table: [(u64, [&[u8]; 2]); 2] = [
+            (h0, [&new_whole, &new_pair]),
+            (h1, [&new_whole, b""]),
+        ];
+        assert!(mesh_table_for(&table, true, h0, Stage::Mesh, OWN, &old_whole).is_some());
+        assert!(mesh_table_for(&table, true, h0, Stage::Mesh, OWN_PAIR, &old_pair).is_some());
+        assert!(mesh_table_for(&table, true, h0, Stage::Mesh, WIDE, &old_whole).is_none());
+        assert!(mesh_table_for(&table, true, h0, Stage::Mesh, OWN + ASKS, &old_whole).is_none());
+        // Half-compiled hash (pair empty) declines both whole and pair so `ud[4].y` bit 0 never reaches an un-replaced sibling.
+        assert!(mesh_table_for(&table, true, h1, Stage::Mesh, OWN, &old_whole).is_none());
+
+        assert_eq!(trunk_far_wind_word_for(Some(h0), [true, false], true), (1, Some(true)));
+        assert_eq!(trunk_far_wind_word_for(Some(h0), [true, false], false), (0, Some(false)));
+        assert_eq!(trunk_far_wind_word_for(Some(h1), [true, false], true), (0, None));
+        assert_eq!(trunk_far_wind_word_for(Some(0x1234), [true, true], true), (0, None));
+        assert_eq!(trunk_far_wind_word_for(None, [true, true], true), (0, None));
+
+        if [TRUNK_FAR_WIND_FAST.switch, "XIAOHU_NATIVE_PC_PARTS"].iter().all(|k| std::env::var_os(k).is_none()) {
+            for hash in [h0, h1] {
+                assert!(beside(hash, Stage::Mesh, OWN, &old_whole).is_none());
+                assert!(beside(hash, Stage::Mesh, OWN_PAIR, &old_pair).is_none());
+            }
+        }
+
+        assert_eq!(trunk_far_wind_said([[0; 2]; 2], [0, 0]), None);
+        let line = trunk_far_wind_said([[1, 2], [3, 4]], [80, 20]).unwrap();
+        assert!(line.contains("903776ba (1 whole, 2 pair)") && line.contains("fe660f2d (3 whole, 4 pair)") && line.contains("80 draws on, 20 held off"), "{line}");
+    }
+
+    #[test]
+    fn leaf_far_wind_fast_matches_only_own_and_pair_mesh_forms() {
+        use super::super::pack::{ASKS, OWN, OWN_PAIR, WIDE};
+        use super::super::values::tests::{container, value};
+        let mesh_dxbc = |bindings: &[[u32; 4]], outputs: &[super::super::values::Value]| -> Vec<u8> {
+            let osg_box = container(b"OSG1", outputs);
+            let osg_body = part(&osg_box, b"OSG1").unwrap();
+            let mut psv_body: Vec<u8> = [0u32, bindings.len() as u32, 16].into_iter().flat_map(u32::to_le_bytes).collect();
+            for &b in bindings {
+                psv_body.extend(b.into_iter().flat_map(u32::to_le_bytes));
+            }
+            let psv_at = 40u32;
+            let osg_at = psv_at + 8 + psv_body.len() as u32;
+            let total = osg_at + 8 + osg_body.len() as u32;
+            let mut out = b"DXBC".to_vec();
+            out.extend([0u8; 20]);
+            out.extend([total, 2, psv_at, osg_at].into_iter().flat_map(u32::to_le_bytes));
+            out.extend(b"PSV0");
+            out.extend((psv_body.len() as u32).to_le_bytes());
+            out.extend(psv_body);
+            out.extend(b"OSG1");
+            out.extend((osg_body.len() as u32).to_le_bytes());
+            out.extend(osg_body);
+            out
+        };
+        let binds = [[0, 0, 0, 0], [2, 1, 252, 252], [2, 1, 253, 253], [2, 1, 3, 3], [1, 0, 0, 0]];
+        let whole_out = [value("sv_position", 0, 0, 0xf), value("texcoord", 0, 1, 0xf), value("texcoord", 6, 9, 0xf)];
+        let pair_out = [value("sv_position", 0, 0, 0xf), value("texcoord", 0, 1, 0xf), value("texcoord", 12, 2, 0x8)];
+        let old_whole = mesh_dxbc(&binds, &whole_out);
+        let new_whole = mesh_dxbc(&binds, &whole_out);
+        let old_pair = mesh_dxbc(&binds, &pair_out);
+        let new_pair = mesh_dxbc(&binds, &pair_out);
+        let h = LEAF_FAR_WIND.0;
+
+        assert!(leaf_far_wind_for([&new_whole, &new_pair], true, h, Stage::Mesh, OWN, &old_whole).is_some());
+        assert!(leaf_far_wind_for([&new_whole, &new_pair], true, h, Stage::Mesh, OWN_PAIR, &old_pair).is_some());
+        assert!(leaf_far_wind_for([&new_whole, &new_pair], false, h, Stage::Mesh, OWN, &old_whole).is_none());
+        assert!(leaf_far_wind_for([&new_whole, &new_pair], true, h ^ 1, Stage::Mesh, OWN, &old_whole).is_none());
+        assert!(leaf_far_wind_for([&new_whole, &new_pair], true, h, Stage::Pixel, OWN, &old_whole).is_none());
+        assert!(leaf_far_wind_for([&new_whole, &new_pair], true, h, Stage::Mesh, WIDE, &old_whole).is_none());
+        assert!(leaf_far_wind_for([&new_whole, &new_pair], true, h, Stage::Mesh, OWN + ASKS, &old_whole).is_none());
+        // Half-compiled (pair empty) declines both forms so `ud[4].y` bit 0 never reaches an un-replaced sibling.
+        assert!(leaf_far_wind_for([&new_whole, b""], true, h, Stage::Mesh, OWN, &old_whole).is_none());
+
+        assert_eq!(leaf_far_wind_word_for(Some(h), true, true), (1, Some(true)));
+        assert_eq!(leaf_far_wind_word_for(Some(h), true, false), (0, Some(false)));
+        assert_eq!(leaf_far_wind_word_for(Some(h), false, true), (0, None));
+        assert_eq!(leaf_far_wind_word_for(Some(h ^ 1), true, true), (0, None));
+        assert_eq!(leaf_far_wind_word_for(None, true, true), (0, None));
+
+        if [LEAF_FAR_WIND_FAST.switch, SHORT_LEAVES_SWITCH, "XIAOHU_NATIVE_PC_PARTS"].iter().all(|k| std::env::var_os(k).is_none()) {
+            assert!(beside(h, Stage::Mesh, OWN, &old_whole).is_none());
+            assert!(beside(h, Stage::Mesh, OWN_PAIR, &old_pair).is_none());
+        }
+
+        assert_eq!(leaf_far_wind_said([0, 0], [0, 0]), None);
+        let line = leaf_far_wind_said([2, 3], [90, 10]).unwrap();
+        assert!(line.contains("89a62261 (2 whole, 3 pair)") && line.contains("90 draws on, 10 held off"), "{line}");
     }
 }

@@ -1531,11 +1531,17 @@ fn whoever_waits_for_the_books_knows_who_has_them() {
 }
 
 #[test]
-fn heap_mend_is_off_by_default_and_evicts_before_compaction_deadlock() {
+fn heap_mend_is_on_by_default_and_evicts_before_compaction_deadlock() {
     const MIB: u64 = 1 << 20;
     if std::env::var_os("XIAOHU_NATIVE_PC_FILES_HEAP_MEND").is_none() {
-        assert!(!heap_mend());
+        assert!(heap_mend());
     }
+    if std::env::var_os("XIAOHU_NATIVE_FILES_PACED_TRIM").is_none() {
+        assert!(!paced_trim());
+    }
+    assert_eq!(paced_trim_most(1_000 * MIB, 1_500 * MIB, 800 * MIB, false), 1_436 * MIB);
+    assert_eq!(paced_trim_most(1_000 * MIB, 1_500 * MIB, 300 * MIB, false), 1_000 * MIB);
+    assert_eq!(paced_trim_most(1_000 * MIB, 1_500 * MIB, 800 * MIB, true), 1_000 * MIB);
     // Measured state before a 227 ms CreateHeap stall on a 12 GB card: free 826 MiB < 1024 MiB reserve, 231 MiB spare holes < 5052/8 compaction floor.
     let (budget, used, heaps, spare, kept) = (10_788 * MIB, 9_962 * MIB, 5_052 * MIB, 231 * MIB, 3_879 * MIB);
     let stock = trim_limit(budget, used, heaps, spare, kept, 0, 0, 0, false);
@@ -1552,6 +1558,15 @@ fn heap_mend_is_off_by_default_and_evicts_before_compaction_deadlock() {
     assert_eq!(trim_limit(budget, used, heaps, spare, kept, eased, 0, 0, true), trim_limit(budget, used, heaps, spare, kept, eased, 0, 0, false));
     // With ample free VRAM nothing is evicted.
     assert!(trim_limit(budget, 7_000 * MIB, heaps, spare, kept, 0, 0, 0, true) > kept);
+    // Compaction slack applies on >= 9 GiB non-Wine budgets (12/16/24 GB), not on 6/8/10 GB budgets or Wine where compaction is off.
+    assert!(!heap_mend_slack(true, false, false, false, Some(5_152 * MIB)));
+    assert!(!heap_mend_slack(true, false, false, false, Some(7_083 * MIB)));
+    assert!(!heap_mend_slack(true, false, false, false, Some(9_000 * MIB)));
+    assert!(heap_mend_slack(true, false, false, false, Some(10_392 * MIB)));
+    assert!(heap_mend_slack(true, false, false, false, Some(14_913 * MIB)));
+    assert!(!heap_mend_slack(true, false, false, true, Some(10_392 * MIB)));
+    assert!(heap_mend_slack(false, false, true, false, Some(7_083 * MIB)));
+    assert!(heap_mend_slack(false, true, false, false, Some(7_083 * MIB)));
 }
 
 #[test]

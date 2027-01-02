@@ -4757,6 +4757,12 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
             & $say "Power:     $power"
             $powerEmitted = $true
             if ($r.Microcode) { & $say "Check:     $($r.Microcode)" }
+            elseif ((Get-Command Read-ProcessorIdentity -ErrorAction SilentlyContinue) -and (Get-Command Test-IntelWearingProcessor -ErrorAction SilentlyContinue)) {
+                $cpuId = Read-ProcessorIdentity
+                if (Test-IntelWearingProcessor $cpuId.Name $cpuId.Identifier) {
+                    & $say "Microcode: $(if ([int64]$cpuId.Microcode -gt 0) { '0x{0:X}' -f [int64]$cpuId.Microcode } else { 'not readable' })"
+                }
+            }
             if ($r.MemoryChannel) { & $say "Check:     $($r.MemoryChannel)" }
             if ($r.SmartAppControl -eq $true) { & $say 'Check:     Smart App Control is on' }
             $h = Get-HagsState

@@ -66,12 +66,29 @@ impl Places {
         lock(&self.lent[lender as usize % SHARDS])
     }
 
+    /// Lock-free fast check for [`super::views::Views::entry`]: `place` already borrows `lender`, `lender` still holds `sum`, and `lender` is
+    /// not restless. Returns `false` whenever anything may need to change so the caller falls back to [`Self::making`] + [`Self::borrow`].
+    #[inline]
+    pub(crate) fn already_borrows(&self, place: u32, lender: u32, sum: u64) -> bool {
+        let (Some(from), Some(of)) = (self.from.get(lender as usize), self.of.get(place as usize)) else {
+            return false;
+        };
+        if place == lender || sum == 0 || of.load(Acquire) != lender + 1 {
+            return false;
+        }
+        if from.load(Acquire) != sum {
+            return false;
+        }
+        let changed = self.changed[lender as usize].load(Acquire);
+        changed == 0 || self.frame.load(Relaxed).wrapping_sub(changed) >= RESTLESS
+    }
+
     /// `place` holds words with this sum, a copy of what was once written to `lender`: it borrows that one's slot, if the view there is made
     /// from the same. `None`: it needs a view of its own. `Some(true)`: it borrows anew.
     pub(crate) fn borrow(&self, place: u32, lender: u32, sum: u64) -> Option<bool> {
         let (from, of) = (self.from.get(lender as usize)?, &self.of[place as usize]);
-        let changed = self.changed[lender as usize].load(Relaxed);
-        if place == lender || sum == 0 || from.load(Acquire) != sum || changed != 0 && self.frame.load(Relaxed) - changed < RESTLESS {
+        let changed = self.changed[lender as usize].load(Acquire);
+        if place == lender || sum == 0 || from.load(Acquire) != sum || changed != 0 && self.frame.load(Relaxed).wrapping_sub(changed) < RESTLESS {
             return None;
         }
         if of.load(Relaxed) == lender + 1 {
@@ -127,9 +144,12 @@ impl Places {
             return Vec::new();
         }
         let mut lent = self.lent(place);
-        if from.swap(sum, Release) != 0 {
-            self.changed[place as usize].store(self.frame.load(Relaxed), Relaxed);
+        // Publish `changed` before updating `from` so lock-free readers (`already_borrows`) that observe
+        // a new `from` via `Acquire` are guaranteed to observe the restless stamp too.
+        if from.load(Relaxed) != 0 {
+            self.changed[place as usize].store(self.frame.load(Relaxed), Release);
         }
+        from.store(sum, Release);
         lent.remove(&place).unwrap_or_default()
     }
 
@@ -215,6 +235,74 @@ mod tests {
         });
         for place in 0..4096u32 {
             assert_eq!(shows[p.of(place) as usize].load(Relaxed), holds[place as usize].load(Relaxed), "place {place}");
+        }
+        let lent: usize = p.lent.iter().map(|l| lock(l).values().map(Vec::len).sum::<usize>()).sum();
+        assert_eq!(lent, (0..4096).filter(|&place| p.of(place) != place).count());
+    }
+
+    /// Lock-free `already_borrows` matches `making` + `borrow` under concurrent lender updates and frame ticks.
+    #[test]
+    fn already_borrows_matches_locked_borrow_under_contention() {
+        let p = Places::new(4096);
+        assert!(p.written(0, 11).is_empty());
+        assert!(!p.already_borrows(5, 0, 11));
+        assert_eq!(p.borrow(5, 0, 11), Some(true));
+        assert!(p.already_borrows(5, 0, 11));
+        assert!(!p.already_borrows(5, 0, 12));
+        assert!(!p.already_borrows(5, 1, 11));
+        assert!(!p.already_borrows(0, 0, 11));
+        assert!(!p.already_borrows(5, 0, 0));
+        // Lender changes: `already_borrows` must immediately return false even before `own(5)` clears `of[5]`.
+        let borrowers = p.written(0, 12);
+        assert_eq!(borrowers, [5]);
+        assert!(!p.already_borrows(5, 0, 11));
+        assert!(!p.already_borrows(5, 0, 12));
+        p.own(5);
+        assert!(!p.already_borrows(5, 0, 12));
+
+        let numbers = || (0..4096).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
+        let (shows, holds) = (numbers(), numbers());
+        let own = |place: u32| {
+            p.own(place);
+            shows[place as usize].store(holds[place as usize].load(Acquire), Release);
+        };
+        std::thread::scope(|s| {
+            for t in 0..2u32 {
+                let (p, own, shows, holds) = (&p, &own, &shows, &holds);
+                s.spawn(move || {
+                    for n in 1..30_000u64 {
+                        let (place, sum) = (t * 100 + (n % 20) as u32, u64::from(t + 1) << 32 | n / 60);
+                        for copy in p.written(place, sum) {
+                            let _making = p.making(copy);
+                            own(copy);
+                        }
+                        holds[place as usize].store(sum, Release);
+                        shows[place as usize].store(sum, Release);
+                    }
+                });
+            }
+            for t in 0..2u32 {
+                let (p, own, holds) = (&p, &own, &holds);
+                s.spawn(move || {
+                    for n in 0..60_000u32 {
+                        let (place, lender) = (1000 + t * 500 + n % 90, n / 7 % 2 * 100 + n % 20);
+                        let sum = p.from[lender as usize].load(Acquire);
+                        // Record bytes are written by the engine before `Views::entry` runs.
+                        holds[place as usize].store(sum, Release);
+                        if p.already_borrows(place, lender, sum) {
+                            continue;
+                        }
+                        let _making = p.making(place);
+                        if p.borrow(place, lender, sum).is_none() {
+                            own(place);
+                        }
+                    }
+                });
+            }
+            s.spawn(|| (0..200_000).for_each(|_| p.frame()));
+        });
+        for place in 0..4096u32 {
+            assert_eq!(shows[p.of(place) as usize].load(Acquire), holds[place as usize].load(Acquire), "place {place}");
         }
         let lent: usize = p.lent.iter().map(|l| lock(l).values().map(Vec::len).sum::<usize>()).sum();
         assert_eq!(lent, (0..4096).filter(|&place| p.of(place) != place).count());

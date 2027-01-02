@@ -1283,6 +1283,25 @@ pub(crate) fn set_gas_rise(ms: u16) -> Result<PathBuf, String> {
     mnk::set_gas_rise_ms(ms)
 }
 
+/// Which keys pitch and roll planes and helicopters (`truekeys.ini` `[options]` `fly_keys`).
+pub(crate) fn fly_keys() -> &'static str {
+    if truekeys::on() {
+        return match truekeys::option("fly_keys").as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("arrows") || v.eq_ignore_ascii_case("both") => "arrows",
+            _ => "numpad",
+        };
+    }
+    "numpad"
+}
+
+pub(crate) fn set_fly_keys(value: &str) -> Result<PathBuf, String> {
+    if truekeys::on() {
+        let value = if value.eq_ignore_ascii_case("arrows") || value.eq_ignore_ascii_case("both") { "arrows" } else { "numpad" };
+        return truekeys::set_option("fly_keys", value);
+    }
+    Err("fly_keys is for TrueKeys only".to_owned())
+}
+
 /// The numbers of an unknown pad's buttons; none: its maker's layout.
 pub(crate) fn set_pad_buttons(map: Option<&str>) -> Result<PathBuf, String> {
     pads::set_button_map(map);

@@ -53,6 +53,12 @@ const LEAVES: [(u64, &[u64]); 4] = [
 const WITH_ITS_PAIR: u64 = 0xd3bf_7d8d_c468_a3d7;
 /// The skinned-leaf mesh program whose 32-thread short-chain forms live in [`super::renewed`].
 const SHORT_LEAVES_MESH: u64 = LEAVES[1].0;
+/// Rigid and skinned leaf pixel programs whose bit-exact early-out forms live in [`super::renewed`].
+const LEAF_PIXELS_EARLY: [u64; 2] = [0x64ea_0f34_28db_6a24, 0x6539_386a_badf_88c7];
+/// Rigid and skinned trunk pixel programs whose bit-exact dry-day forms live in [`super::renewed`].
+const TRUNK_PIXELS_DRY: [u64; 2] = [0x47ec_4323_5084_505f, 0xb0e2_93b1_b8fa_5a77];
+/// Rigid and skinned trunk mesh programs whose far-wind & wave-uniform forms live in [`super::renewed`].
+const TRUNK_MESHES_WIND: [u64; 2] = [0x9037_76ba_469c_8bac, 0xfe66_0f2d_6d57_de76];
 /// The mesh programs of cars that stood in the g-buffer's times on an RTX 4070, near ones first: what is dearest there, and what grows most where the
 /// g-buffer does. By [`super::meshtrim`]'s rule the first two leave room for one group of 128 corners (53 numbers a corner), and for two with their halves
 /// two in a number (about 40). The two behind them come to three only if what nobody reads goes too (31 numbers): hence both for whoever is named.
@@ -245,12 +251,20 @@ pub(super) struct Asked {
     trim: bool,
     /// 32-thread short-chain mesh forms for [`SHORT_LEAVES_MESH`] from [`super::renewed`].
     short_leaves: bool,
+    /// Bit-exact early-out pixel forms for [`LEAF_PIXELS_EARLY`] from [`super::renewed`].
+    leaf_pixels_fast: bool,
+    /// Bit-exact dry-day pixel forms for [`TRUNK_PIXELS_DRY`] from [`super::renewed`].
+    trunk_dry_fast: bool,
+    /// Bit-exact far-wind & wave-uniform mesh forms for [`TRUNK_MESHES_WIND`] from [`super::renewed`].
+    trunk_far_wind_fast: bool,
+    /// Bit-exact far-wind & wave-uniform 128-thread mesh forms for [`SHORT_LEAVES_MESH`] (`89a62261`) from [`super::renewed`].
+    leaf_far_wind_fast: bool,
     /// These are the translation's, whatever the switch of their group says.
     as_translated: Kept,
 }
 
 /// Nothing of it.
-const NONE: Asked = Asked { ground: false, boned: false, leaves: false, light: false, rays: false, hidden: [false; 2], near: false, votes: false, fewer: false, fog: false, wide: Wide::No, wide_pairs: false, pairs: Pairs::No, trim: false, short_leaves: false, as_translated: Kept(&[]) };
+const NONE: Asked = Asked { ground: false, boned: false, leaves: false, light: false, rays: false, hidden: [false; 2], near: false, votes: false, fewer: false, fog: false, wide: Wide::No, wide_pairs: false, pairs: Pairs::No, trim: false, short_leaves: false, leaf_pixels_fast: false, trunk_dry_fast: false, trunk_far_wind_fast: false, leaf_far_wind_fast: false, as_translated: Kept(&[]) };
 
 impl Asked {
     /// By what the environment `says`. `wine`: the wide builds were not measured there, and are taken if they are asked for alone.
@@ -266,7 +280,9 @@ impl Asked {
         let turns = word("XIAOHU_NATIVE_PC_PARTS");
         let part = |name: &str, part: &str| asked(name) || says(name).is_none() && turns.split([',', ':']).any(|p| p.trim() == part);
         // (The renewed culling programs take `OWN`'s place, so asking for them brings `OWN` in even where neither closer test is on.)
-        let renewed = part("XIAOHU_NATIVE_CULL_READS", "cull_reads") || part("XIAOHU_NATIVE_SMALL_MESHLETS", "small_meshlets");
+        let tiny_meshlets = says("XIAOHU_NATIVE_SMALL_MESHLETS").is_none()
+            && crate::settings::optimised::parse_tiny(says(crate::settings::optimised::TINY_SOONER).as_deref(), None, None).is_some();
+        let renewed = part("XIAOHU_NATIVE_CULL_READS", "cull_reads") || part("XIAOHU_NATIVE_SMALL_MESHLETS", "small_meshlets") || tiny_meshlets;
         let small_speed = part("XIAOHU_NATIVE_SMALL_PARTS_AT_SPEED", "small_parts_at_speed");
         Asked {
             ground: on("XIAOHU_NATIVE_GROUND_PLANTS"),
@@ -296,6 +312,10 @@ impl Asked {
             },
             trim: asked("XIAOHU_NATIVE_MESH_TRIM"),
             short_leaves: asked(super::renewed::SHORT_LEAVES_SWITCH),
+            leaf_pixels_fast: part("XIAOHU_NATIVE_PC_LEAF_PIXELS_FAST", "leaf_pixels_fast"),
+            trunk_dry_fast: part("XIAOHU_NATIVE_PC_TRUNK_DRY_FAST", "trunk_dry_fast"),
+            trunk_far_wind_fast: part("XIAOHU_NATIVE_PC_TRUNK_FAR_WIND_FAST", "trunk_far_wind_fast"),
+            leaf_far_wind_fast: part("XIAOHU_NATIVE_PC_LEAF_FAR_WIND_FAST", "leaf_far_wind_fast"),
             as_translated: Kept::named(&word("XIAOHU_NATIVE_AS_TRANSLATED")),
         }
     }
@@ -361,6 +381,11 @@ impl Asked {
             Some(true) if self.asks(hash) => &[super::pack::WIDE + super::pack::ASKS, super::pack::OWN + super::pack::ASKS, super::pack::WIDE, super::pack::OWN],
             // (The 32-thread short-chain form in `renewed` replaces `OWN`, whose bindings differ from `WIDE`.)
             Some(true) if self.short_leaves && hash == SHORT_LEAVES_MESH => &[super::pack::OWN],
+            // (The early-out leaf, dry-day trunk pixel, and far-wind trunk/leaf mesh forms in `renewed` replace `OWN`, whose bindings differ from `WIDE`.)
+            Some(true) if self.leaf_pixels_fast && stage == Stage::Pixel && LEAF_PIXELS_EARLY.contains(&hash) => &[super::pack::OWN],
+            Some(true) if self.trunk_dry_fast && stage == Stage::Pixel && TRUNK_PIXELS_DRY.contains(&hash) => &[super::pack::OWN],
+            Some(true) if self.trunk_far_wind_fast && stage == Stage::Mesh && TRUNK_MESHES_WIND.contains(&hash) => &[super::pack::OWN],
+            Some(true) if self.leaf_far_wind_fast && stage == Stage::Mesh && hash == SHORT_LEAVES_MESH => &[super::pack::OWN],
             // (`4fb416369fc50b6e.reads.dxil` replaces `OWN` with wind-margin inflation; never let a `WIDE` form bypass it.)
             Some(true) if hash == HIDDEN[1] => &[super::pack::OWN],
             Some(true) if self.wide == Wide::No => &[super::pack::OWN],
@@ -394,6 +419,20 @@ fn fog_by_itself(card: &str, wine: bool) -> bool {
     FOG_BY_ITSELF && !wine && known && !card.to_ascii_uppercase().contains("GTX")
 }
 
+/// `XIAOHU_NATIVE_PAIR_PACK_ACTORS=1`: defaults `XIAOHU_NATIVE_PAIR_PACK` to `"cars,people"` when neither
+/// `XIAOHU_NATIVE_PAIR_PACK` nor `XIAOHU_NATIVE_LEANER_OBJECTS` is set explicitly, packing 16-bit outputs,
+/// trimming unread outputs, and keeping wide loads on [`CARS`] and [`PEOPLE`] without enabling [`GROUND`].
+pub(crate) const PAIR_PACK_ACTORS: &str = "XIAOHU_NATIVE_PAIR_PACK_ACTORS";
+/// `XIAOHU_NATIVE_MESH_TRIM=1`: strips mesh-shader outputs never read by the paired pixel shader (`super::meshtrim`).
+pub(crate) const MESH_TRIM_SWITCH: &str = "XIAOHU_NATIVE_MESH_TRIM";
+
+fn pair_pack_actors_wanted(said: Option<&str>, by_itself: impl FnOnce() -> bool) -> bool {
+    match said.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(word) => matches!(word.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"),
+        None => by_itself(),
+    }
+}
+
 /// The maker and the name of the renderer's card are known.
 pub(super) fn drawn_with(maker: u32, card: &str, wine: bool) {
     // (What nobody says one word may ask for: [`super::faster_rays`], [`super::leaner_objects`], `engine/parts.rs`'s `SAVINGS`.)
@@ -402,12 +441,20 @@ pub(super) fn drawn_with(maker: u32, card: &str, wine: bool) {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| {
-                (super::faster_rays::asks(name)
+                if super::faster_rays::asks(name)
                     || super::leaner_objects::asks(name)
-                    || crate::engine::parts::saving_asked(name)
+                    || (!(wine && name == MESH_TRIM_SWITCH) && crate::engine::parts::saving_asked(name))
                     || name == "XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS" && crate::engine::parts::CLOSER_PLANTS.wanted()
-                    || name == FOG_SWITCH && fog_by_itself(card, wine))
-                .then(|| "1".to_owned())
+                    || name == FOG_SWITCH && fog_by_itself(card, wine)
+                {
+                    Some("1".to_owned())
+                } else if name == "XIAOHU_NATIVE_PAIR_PACK"
+                    && pair_pack_actors_wanted(std::env::var(PAIR_PACK_ACTORS).ok().as_deref(), || !wine && crate::engine::parts::saving_asked(PAIR_PACK_ACTORS))
+                {
+                    Some("cars,people".to_owned())
+                } else {
+                    None
+                }
             })
     };
     let asked = *ASKED.get_or_init(|| Asked::by_itself(maker, wine, &says));
@@ -433,7 +480,14 @@ fn key_of(asked: Asked) -> Vec<u8> {
     if asked == NONE {
         Vec::new()
     } else {
-        format!("{asked:?}").replace(", short_leaves: false", "").replace(", as_translated: []", "").into_bytes()
+        format!("{asked:?}")
+            .replace(", short_leaves: false", "")
+            .replace(", leaf_pixels_fast: false", "")
+            .replace(", trunk_dry_fast: false", "")
+            .replace(", trunk_far_wind_fast: false", "")
+            .replace(", leaf_far_wind_fast: false", "")
+            .replace(", as_translated: []", "")
+            .into_bytes()
     }
 }
 
@@ -513,15 +567,21 @@ fn trims_of(asked: Asked, hash: u64) -> bool {
 /// Minimum projected bounding-sphere diameter in tenths of a render pixel for `SMALL_MESHLETS`: 0.5 px by itself (0.86 display px at 1440p Balanced), 0.2 to 4.0 px.
 const SMALL_TENTHS: (u32, u32, u32) = (5, 2, 40);
 
-fn small_tenths_of(said: Option<&str>) -> u32 {
-    let px = said.and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(SMALL_TENTHS.0 as f32 * 0.1);
+fn small_tenths_with(said: Option<&str>, fallback: f32) -> u32 {
+    let px = said.and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(fallback);
     (px.clamp(SMALL_TENTHS.1 as f32 * 0.1, SMALL_TENTHS.2 as f32 * 0.1) * 10.0).round() as u32
+}
+
+#[cfg(test)]
+fn small_tenths_of(said: Option<&str>) -> u32 {
+    small_tenths_with(said, SMALL_TENTHS.0 as f32 * 0.1)
 }
 
 fn small_tenths_configured() -> u32 {
     static TENTHS: OnceLock<u32> = OnceLock::new();
     *TENTHS.get_or_init(|| {
-        let tenths = small_tenths_of(std::env::var("XIAOHU_NATIVE_SMALL_MESHLETS_PX").ok().as_deref());
+        let fallback = crate::settings::optimised::tiny_plan().map_or(SMALL_TENTHS.0 as f32 * 0.1, |p| p.meshlet_px);
+        let tenths = small_tenths_with(std::env::var("XIAOHU_NATIVE_SMALL_MESHLETS_PX").ok().as_deref(), fallback);
         tracing::info!(
             "PC renderer: mesh groups smaller than {:.1} px on both axes of the main picture are culled (XIAOHU_NATIVE_SMALL_MESHLETS, XIAOHU_NATIVE_SMALL_MESHLETS_PX)",
             tenths as f32 * 0.1
@@ -838,7 +898,17 @@ fn pair_of(asked: Asked, pack: &Pack, mesh: u64, pixel: u64) -> Option<Pair> {
     // (A program that is named had its wide build before, and shall not lose it for the pair.)
     if (asked.wide_pairs || words && asked.pairs.names(mesh)) && asked.wide != Wide::No {
         for (i, (hash, stage, further)) in [(mesh, Stage::Mesh, further[0]), (pixel, Stage::Pixel, further[1])].into_iter().enumerate().filter(|(i, half)| forms[*i] == OWN_PAIR + half.2) {
-            if asked.short_leaves && hash == SHORT_LEAVES_MESH && stage == Stage::Mesh && further == 0 {
+            if (asked.short_leaves || asked.leaf_far_wind_fast) && hash == SHORT_LEAVES_MESH && stage == Stage::Mesh && further == 0 {
+                continue;
+            }
+            if asked.trunk_far_wind_fast && stage == Stage::Mesh && further == 0 && TRUNK_MESHES_WIND.contains(&hash) {
+                continue;
+            }
+            if stage == Stage::Pixel
+                && further == 0
+                && (asked.leaf_pixels_fast && LEAF_PIXELS_EARLY.contains(&hash)
+                    || asked.trunk_dry_fast && TRUNK_PIXELS_DRY.contains(&hash))
+            {
                 continue;
             }
             // (It binds what the wide build that stands alone does. The other half stays as it is if it has none.)
@@ -1145,6 +1215,10 @@ pub(super) mod tests {
         assert_eq!(there(&[("XIAOHU_NATIVE_SMALL_MESHLETS", "1")]), [true; 2]);
         assert_eq!(there(&[("XIAOHU_NATIVE_PC_PARTS", "small_meshlets,nothing:40")]), [true; 2]);
         assert_eq!(there(&[("XIAOHU_NATIVE_PC_PARTS", "small_meshlets"), ("XIAOHU_NATIVE_SMALL_MESHLETS", "0")]), [false; 2]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_TINY_SOONER", "2")]), [true; 2]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_TINY_SOONER", "2"), ("XIAOHU_NATIVE_SMALL_MESHLETS", "0")]), [false; 2]);
+        assert_eq!(small_tenths_with(None, 1.0), 10);
+        assert_eq!(small_tenths_with(Some("1.5"), 1.0), 15);
         assert_eq!([None, Some(""), Some("0.5"), Some("0.8"), Some("1.0"), Some("0.01"), Some("99"), Some("1e38"), Some("-1"), Some("nan"), Some("inf")].map(small_tenths_of), [5, 5, 5, 8, 10, 2, 40, 40, 2, 5, 5]);
         // Only main G-buffer phases allow sub-pixel culling; shadows, reflections, water, depth prepass, RT structures and unknown phases never do.
         for phase in [66, 67, 69, 70, 71, 73, 74, 75, 76, 77, 79, 82, 83, 84, 85] {
@@ -1436,5 +1510,219 @@ pub(super) mod tests {
         let line = reads_said_with_speed([10, 0], [0, 10], [6, 4], || unreachable!(), || 20, || 24.5).unwrap();
         assert!(!line.contains("small_meshlets"), "must not report static small_meshlets when off: {line}");
         assert!(line.contains("at speed (24.5 m/s): 6 single-object dispatches culled groups under 2.0 px and 4 kept baseline"), "{line}");
+    }
+
+    #[test]
+    fn leaf_pixels_fast_and_trunk_dry_fast_use_own_forms_for_their_pixel_hashes_alone() {
+        let (mesh_b, pixel_b) = (Data::of(MESH).written(), Data::of(PIXEL).written());
+        let (rigid_mesh, rigid_leaf) = (LEAVES[0].0, LEAF_PIXELS_EARLY[0]);
+        let (skinned_mesh, skinned_leaf) = (LEAVES[1].0, LEAF_PIXELS_EARLY[1]);
+        let (rigid_trunk_mesh, rigid_trunk) = (LEAVES[2].0, TRUNK_PIXELS_DRY[0]);
+        let (skinned_trunk_mesh, skinned_trunk) = (LEAVES[3].0, TRUNK_PIXELS_DRY[1]);
+        let base = says(&[]);
+        let leaf_on = says(&[("XIAOHU_NATIVE_PC_LEAF_PIXELS_FAST", "1")]);
+        let leaf_turns = says(&[("XIAOHU_NATIVE_PC_PARTS", "leaf_pixels_fast,nothing:60")]);
+        let trunk_on = says(&[("XIAOHU_NATIVE_PC_TRUNK_DRY_FAST", "1")]);
+        let trunk_turns = says(&[("XIAOHU_NATIVE_PC_PARTS", "trunk_dry_fast,nothing:60")]);
+        assert!(!base.leaf_pixels_fast && !base.trunk_dry_fast && !NONE.leaf_pixels_fast && !NONE.trunk_dry_fast);
+        assert!(leaf_on.leaf_pixels_fast && leaf_turns.leaf_pixels_fast && !leaf_on.trunk_dry_fast);
+        assert!(trunk_on.trunk_dry_fast && trunk_turns.trunk_dry_fast && !trunk_on.leaf_pixels_fast);
+        // Default key omits both `false` fields; enabling either separates the pipeline cache key.
+        let base_key = String::from_utf8(key_of(base)).unwrap();
+        assert!(!base_key.contains("leaf_pixels_fast") && !base_key.contains("trunk_dry_fast"));
+        assert_ne!(key_of(base), key_of(leaf_on));
+        assert_ne!(key_of(base), key_of(trunk_on));
+        // Only the targeted pixel hashes drop WIDE -> OWN; mesh hashes and untargeted pixels keep [WIDE, OWN].
+        assert_eq!(base.forms(rigid_leaf, Stage::Pixel, Some(rigid_mesh)), [WIDE, OWN]);
+        assert_eq!(leaf_on.forms(rigid_leaf, Stage::Pixel, Some(rigid_mesh)), [OWN]);
+        assert_eq!(leaf_on.forms(skinned_leaf, Stage::Pixel, Some(skinned_mesh)), [OWN]);
+        assert_eq!(leaf_on.forms(rigid_mesh, Stage::Mesh, None), [WIDE, OWN]);
+        assert_eq!(leaf_on.forms(rigid_trunk, Stage::Pixel, Some(rigid_trunk_mesh)), [WIDE, OWN]);
+        assert_eq!(trunk_on.forms(rigid_trunk, Stage::Pixel, Some(rigid_trunk_mesh)), [OWN]);
+        assert_eq!(trunk_on.forms(skinned_trunk, Stage::Pixel, Some(skinned_trunk_mesh)), [OWN]);
+        assert_eq!(trunk_on.forms(rigid_leaf, Stage::Pixel, Some(rigid_mesh)), [WIDE, OWN]);
+        // Explicit `=0` overrides `PC_PARTS`, and LEAVES=0 / AS_TRANSLATED / FAR_LEAVES take precedence.
+        assert!(!says(&[("XIAOHU_NATIVE_PC_PARTS", "leaf_pixels_fast"), ("XIAOHU_NATIVE_PC_LEAF_PIXELS_FAST", "0")]).leaf_pixels_fast);
+        assert!(says(&[("XIAOHU_NATIVE_PC_LEAF_PIXELS_FAST", "1"), ("XIAOHU_NATIVE_LEAVES", "0")]).forms(rigid_leaf, Stage::Pixel, Some(rigid_mesh)).is_empty());
+        assert!(says(&[("XIAOHU_NATIVE_PC_TRUNK_DRY_FAST", "1"), ("XIAOHU_NATIVE_AS_TRANSLATED", "47ec43235084505f")]).forms(rigid_trunk, Stage::Pixel, Some(rigid_trunk_mesh)).is_empty());
+        assert_eq!(
+            says(&[("XIAOHU_NATIVE_PC_LEAF_PIXELS_FAST", "1"), ("XIAOHU_NATIVE_FAR_LEAVES", "1")]).forms(rigid_leaf, Stage::Pixel, Some(rigid_mesh)),
+            [WIDE + FURTHER, OWN + FURTHER, WIDE, OWN]
+        );
+        // With WIDE_PAIRS=1, renewed pixel hashes keep OWN_PAIR / OWN rather than OWN_PAIR_WIDE.
+        let words = |part, end: &[u8]| [container(part, &[value("halves", 0, 1, 0xf)]), end.to_vec()].concat();
+        let pack = pack(
+            "nvidia-leaf-pixels-fast",
+            &[
+                (rigid_mesh, 4, 0, mesh_b.clone(), b"title's".to_vec()),
+                (rigid_mesh, 4, OWN, mesh_b.clone(), b"ours".to_vec()),
+                (rigid_mesh, 4, OWN_PAIR, vec![], words(b"OSG1", b"pair")),
+                (rigid_leaf, 2, 0, pixel_b.clone(), b"title's".to_vec()),
+                (rigid_leaf, 2, OWN, pixel_b.clone(), b"ours".to_vec()),
+                (rigid_leaf, 2, WIDE, pixel_b.clone(), b"ours, wide".to_vec()),
+                (rigid_leaf, 2, OWN_PAIR, vec![], words(b"ISG1", b"pair")),
+                (rigid_leaf, 2, OWN_PAIR_WIDE, vec![], words(b"ISG1", b"wide")),
+                (rigid_trunk_mesh, 4, 0, mesh_b.clone(), b"title's".to_vec()),
+                (rigid_trunk_mesh, 4, OWN, mesh_b, b"ours".to_vec()),
+                (rigid_trunk_mesh, 4, OWN_PAIR, vec![], words(b"OSG1", b"pair")),
+                (rigid_trunk, 2, 0, pixel_b.clone(), b"title's".to_vec()),
+                (rigid_trunk, 2, OWN, pixel_b.clone(), b"ours".to_vec()),
+                (rigid_trunk, 2, WIDE, pixel_b, b"ours, wide".to_vec()),
+                (rigid_trunk, 2, OWN_PAIR, vec![], words(b"ISG1", b"pair")),
+                (rigid_trunk, 2, OWN_PAIR_WIDE, vec![], words(b"ISG1", b"wide")),
+            ],
+        );
+        let wp = says(&[("XIAOHU_NATIVE_WIDE_PAIRS", "1")]);
+        let wp_leaf = says(&[("XIAOHU_NATIVE_WIDE_PAIRS", "1"), ("XIAOHU_NATIVE_PC_LEAF_PIXELS_FAST", "1")]);
+        let wp_trunk = says(&[("XIAOHU_NATIVE_WIDE_PAIRS", "1"), ("XIAOHU_NATIVE_PC_TRUNK_DRY_FAST", "1")]);
+        assert!(pair_of(wp, &pack, rigid_mesh, rigid_leaf).unwrap().codes[1].ends_with(b"wide"));
+        assert!(pair_of(wp_leaf, &pack, rigid_mesh, rigid_leaf).unwrap().codes[1].ends_with(b"pair"));
+        assert!(pair_of(wp, &pack, rigid_trunk_mesh, rigid_trunk).unwrap().codes[1].ends_with(b"wide"));
+        assert!(pair_of(wp_trunk, &pack, rigid_trunk_mesh, rigid_trunk).unwrap().codes[1].ends_with(b"pair"));
+    }
+
+    #[test]
+    fn pair_pack_actors_and_mesh_trim_savings_keep_translated_ground_and_respect_own_switches() {
+        assert_eq!([true, false].map(|by| pair_pack_actors_wanted(None, || by)), [true, false]);
+        assert_eq!([true, false].map(|by| pair_pack_actors_wanted(Some(" "), || by)), [true, false]);
+        for off in ["0", "off", "false", "no"] {
+            assert!(!pair_pack_actors_wanted(Some(off), || unreachable!()), "{off}");
+        }
+        for on in ["1", " On ", "true", "yes"] {
+            assert!(pair_pack_actors_wanted(Some(on), || unreachable!()), "{on}");
+        }
+        let from_savings = |maker, own: &'static [(&str, &str)]| {
+            Asked::by_itself(maker, false, |name| {
+                own.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned()).or_else(|| {
+                    if name == MESH_TRIM_SWITCH {
+                        Some("1".to_owned())
+                    } else if name == "XIAOHU_NATIVE_PAIR_PACK"
+                        && pair_pack_actors_wanted(own.iter().find(|(k, _)| *k == PAIR_PACK_ACTORS).map(|(_, v)| *v), || true)
+                    {
+                        Some("cars,people".to_owned())
+                    } else {
+                        None
+                    }
+                })
+            })
+        };
+        let on = from_savings(NVIDIA, &[]);
+        assert_eq!(on.pairs, Pairs::named("cars,people"));
+        assert!(on.trim && !on.ground && !on.needs_ground());
+        assert!(trims_of(on, CARS[0]) && trims_of(on, PEOPLE[0]) && trims_of(on, 0x1234));
+        assert_ne!(key_of(on), key_of(Asked::by_itself(NVIDIA, false, |_| None)));
+        assert_eq!(from_savings(0x1002, &[]), NONE);
+        assert_eq!(from_savings(NVIDIA, &[("XIAOHU_NATIVE_PAIR_PACK", "0")]).pairs, Pairs::No);
+        assert_eq!(from_savings(NVIDIA, &[(PAIR_PACK_ACTORS, "0")]).pairs, Pairs::No);
+        assert!(!from_savings(NVIDIA, &[(MESH_TRIM_SWITCH, "0")]).trim);
+        assert_eq!(from_savings(NVIDIA, &[("XIAOHU_NATIVE_PAIR_PACK", "1")]).pairs, Pairs::All);
+    }
+
+    #[test]
+    fn trunk_far_wind_fast_uses_own_forms_for_trunk_mesh_hashes_alone() {
+        let (mesh_b, pixel_b) = (Data::of(MESH).written(), Data::of(PIXEL).written());
+        let (rigid_mesh, rigid_trunk) = (TRUNK_MESHES_WIND[0], TRUNK_PIXELS_DRY[0]);
+        let (skinned_mesh, skinned_trunk) = (TRUNK_MESHES_WIND[1], TRUNK_PIXELS_DRY[1]);
+        let leaf_mesh = LEAVES[0].0;
+        let base = says(&[]);
+        let wind_on = says(&[("XIAOHU_NATIVE_PC_TRUNK_FAR_WIND_FAST", "1")]);
+        let wind_turns = says(&[("XIAOHU_NATIVE_PC_PARTS", "trunk_far_wind_fast,nothing:60")]);
+        assert!(!base.trunk_far_wind_fast && !NONE.trunk_far_wind_fast);
+        assert!(wind_on.trunk_far_wind_fast && wind_turns.trunk_far_wind_fast);
+        let base_key = String::from_utf8(key_of(base)).unwrap();
+        assert!(!base_key.contains("trunk_far_wind_fast"));
+        assert_ne!(key_of(base), key_of(wind_on));
+        assert_eq!(base.forms(rigid_mesh, Stage::Mesh, None), [WIDE, OWN]);
+        assert_eq!(wind_on.forms(rigid_mesh, Stage::Mesh, None), [OWN]);
+        assert_eq!(wind_on.forms(skinned_mesh, Stage::Mesh, None), [OWN]);
+        assert_eq!(wind_on.forms(leaf_mesh, Stage::Mesh, None), [WIDE, OWN]);
+        assert_eq!(wind_on.forms(rigid_trunk, Stage::Pixel, Some(rigid_mesh)), [WIDE, OWN]);
+        assert!(!says(&[("XIAOHU_NATIVE_PC_PARTS", "trunk_far_wind_fast"), ("XIAOHU_NATIVE_PC_TRUNK_FAR_WIND_FAST", "0")]).trunk_far_wind_fast);
+        assert!(says(&[("XIAOHU_NATIVE_PC_TRUNK_FAR_WIND_FAST", "1"), ("XIAOHU_NATIVE_LEAVES", "0")]).forms(rigid_mesh, Stage::Mesh, None).is_empty());
+        assert!(says(&[("XIAOHU_NATIVE_PC_TRUNK_FAR_WIND_FAST", "1"), ("XIAOHU_NATIVE_AS_TRANSLATED", "903776ba469c8bac")]).forms(rigid_mesh, Stage::Mesh, None).is_empty());
+        // GROUP_VOTE (`asks`) keeps priority on skinned trunk mesh `fe660f2d`.
+        assert_eq!(
+            says(&[("XIAOHU_NATIVE_PC_TRUNK_FAR_WIND_FAST", "1"), ("XIAOHU_NATIVE_GROUP_VOTE", "1")]).forms(skinned_mesh, Stage::Mesh, None),
+            [WIDE + FURTHER, OWN + FURTHER, WIDE, OWN]
+        );
+        // With WIDE_PAIRS=1, renewed trunk mesh hashes keep OWN_PAIR / OWN rather than OWN_PAIR_WIDE.
+        let words = |part, end: &[u8]| [container(part, &[value("halves", 0, 1, 0xf)]), end.to_vec()].concat();
+        let pack = pack(
+            "nvidia-trunk-far-wind",
+            &[
+                (rigid_mesh, 4, 0, mesh_b.clone(), b"title's".to_vec()),
+                (rigid_mesh, 4, OWN, mesh_b.clone(), b"ours".to_vec()),
+                (rigid_mesh, 4, WIDE, mesh_b.clone(), b"ours, wide".to_vec()),
+                (rigid_mesh, 4, OWN_PAIR, vec![], words(b"OSG1", b"pair")),
+                (rigid_mesh, 4, OWN_PAIR_WIDE, vec![], words(b"OSG1", b"wide")),
+                (rigid_trunk, 2, 0, pixel_b.clone(), b"title's".to_vec()),
+                (rigid_trunk, 2, OWN, pixel_b.clone(), b"ours".to_vec()),
+                (rigid_trunk, 2, OWN_PAIR, vec![], words(b"ISG1", b"pair")),
+                (skinned_mesh, 4, 0, mesh_b.clone(), b"title's".to_vec()),
+                (skinned_mesh, 4, OWN, mesh_b.clone(), b"ours".to_vec()),
+                (skinned_mesh, 4, WIDE, mesh_b, b"ours, wide".to_vec()),
+                (skinned_mesh, 4, OWN_PAIR, vec![], words(b"OSG1", b"pair")),
+                (skinned_mesh, 4, OWN_PAIR_WIDE, vec![], words(b"OSG1", b"wide")),
+                (skinned_trunk, 2, 0, pixel_b.clone(), b"title's".to_vec()),
+                (skinned_trunk, 2, OWN, pixel_b, b"ours".to_vec()),
+                (skinned_trunk, 2, OWN_PAIR, vec![], words(b"ISG1", b"pair")),
+            ],
+        );
+        let wp = says(&[("XIAOHU_NATIVE_WIDE_PAIRS", "1")]);
+        let wp_wind = says(&[("XIAOHU_NATIVE_WIDE_PAIRS", "1"), ("XIAOHU_NATIVE_PC_TRUNK_FAR_WIND_FAST", "1")]);
+        assert!(pair_of(wp, &pack, rigid_mesh, rigid_trunk).unwrap().codes[0].ends_with(b"wide"));
+        assert!(pair_of(wp_wind, &pack, rigid_mesh, rigid_trunk).unwrap().codes[0].ends_with(b"pair"));
+        assert!(pair_of(wp, &pack, skinned_mesh, skinned_trunk).unwrap().codes[0].ends_with(b"wide"));
+        assert!(pair_of(wp_wind, &pack, skinned_mesh, skinned_trunk).unwrap().codes[0].ends_with(b"pair"));
+    }
+
+    #[test]
+    fn leaf_far_wind_fast_uses_own_forms_for_skinned_leaf_mesh_alone() {
+        let (mesh_b, pixel_b) = (Data::of(MESH).written(), Data::of(PIXEL).written());
+        let (skinned_leaf_mesh, skinned_leaf_pixel) = (SHORT_LEAVES_MESH, LEAF_PIXELS_EARLY[1]);
+        let rigid_leaf_mesh = LEAVES[0].0;
+        let base = says(&[]);
+        let wind_on = says(&[("XIAOHU_NATIVE_PC_LEAF_FAR_WIND_FAST", "1")]);
+        let wind_turns = says(&[("XIAOHU_NATIVE_PC_PARTS", "leaf_far_wind_fast,nothing:60")]);
+        assert!(!base.leaf_far_wind_fast && !NONE.leaf_far_wind_fast);
+        assert!(wind_on.leaf_far_wind_fast && wind_turns.leaf_far_wind_fast);
+        let base_key = String::from_utf8(key_of(base)).unwrap();
+        assert!(!base_key.contains("leaf_far_wind_fast"));
+        assert_ne!(key_of(base), key_of(wind_on));
+        assert_eq!(base.forms(skinned_leaf_mesh, Stage::Mesh, None), [WIDE, OWN]);
+        assert_eq!(wind_on.forms(skinned_leaf_mesh, Stage::Mesh, None), [OWN]);
+        assert_eq!(wind_on.forms(rigid_leaf_mesh, Stage::Mesh, None), [WIDE, OWN]);
+        assert_eq!(wind_on.forms(skinned_leaf_pixel, Stage::Pixel, Some(skinned_leaf_mesh)), [WIDE, OWN]);
+        assert!(!says(&[("XIAOHU_NATIVE_PC_PARTS", "leaf_far_wind_fast"), ("XIAOHU_NATIVE_PC_LEAF_FAR_WIND_FAST", "0")]).leaf_far_wind_fast);
+        assert!(says(&[("XIAOHU_NATIVE_PC_LEAF_FAR_WIND_FAST", "1"), ("XIAOHU_NATIVE_LEAVES", "0")]).forms(skinned_leaf_mesh, Stage::Mesh, None).is_empty());
+        assert!(says(&[("XIAOHU_NATIVE_PC_LEAF_FAR_WIND_FAST", "1"), ("XIAOHU_NATIVE_AS_TRANSLATED", "89a622617919c92a")]).forms(skinned_leaf_mesh, Stage::Mesh, None).is_empty());
+        // GROUP_VOTE and FAR_LEAVES (`asks`) keep priority over `leaf_far_wind_fast`.
+        assert_eq!(
+            says(&[("XIAOHU_NATIVE_PC_LEAF_FAR_WIND_FAST", "1"), ("XIAOHU_NATIVE_GROUP_VOTE", "1")]).forms(skinned_leaf_mesh, Stage::Mesh, None),
+            [WIDE + FURTHER, OWN + FURTHER, WIDE, OWN]
+        );
+        assert_eq!(
+            says(&[("XIAOHU_NATIVE_PC_LEAF_FAR_WIND_FAST", "1"), ("XIAOHU_NATIVE_FAR_LEAVES", "1")]).forms(skinned_leaf_mesh, Stage::Mesh, None),
+            [WIDE + FURTHER, OWN + FURTHER, WIDE, OWN]
+        );
+        // With WIDE_PAIRS=1, renewed `89a62261` keeps OWN_PAIR / OWN rather than OWN_PAIR_WIDE.
+        let words = |part, end: &[u8]| [container(part, &[value("halves", 0, 1, 0xf)]), end.to_vec()].concat();
+        let pack = pack(
+            "nvidia-leaf-far-wind",
+            &[
+                (skinned_leaf_mesh, 4, 0, mesh_b.clone(), b"title's".to_vec()),
+                (skinned_leaf_mesh, 4, OWN, mesh_b.clone(), b"ours".to_vec()),
+                (skinned_leaf_mesh, 4, WIDE, mesh_b, b"ours, wide".to_vec()),
+                (skinned_leaf_mesh, 4, OWN_PAIR, vec![], words(b"OSG1", b"pair")),
+                (skinned_leaf_mesh, 4, OWN_PAIR_WIDE, vec![], words(b"OSG1", b"wide")),
+                (skinned_leaf_pixel, 2, 0, pixel_b.clone(), b"title's".to_vec()),
+                (skinned_leaf_pixel, 2, OWN, pixel_b, b"ours".to_vec()),
+                (skinned_leaf_pixel, 2, OWN_PAIR, vec![], words(b"ISG1", b"pair")),
+            ],
+        );
+        let wp = says(&[("XIAOHU_NATIVE_WIDE_PAIRS", "1")]);
+        let wp_wind = says(&[("XIAOHU_NATIVE_WIDE_PAIRS", "1"), ("XIAOHU_NATIVE_PC_LEAF_FAR_WIND_FAST", "1")]);
+        assert!(pair_of(wp, &pack, skinned_leaf_mesh, skinned_leaf_pixel).unwrap().codes[0].ends_with(b"wide"));
+        assert!(pair_of(wp_wind, &pack, skinned_leaf_mesh, skinned_leaf_pixel).unwrap().codes[0].ends_with(b"pair"));
     }
 }

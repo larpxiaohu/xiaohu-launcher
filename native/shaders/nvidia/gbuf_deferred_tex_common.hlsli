@@ -282,7 +282,13 @@ PsOutput main(PsInput inp)
 {
 #endif
     // --- User data & batched uniform descriptor-table loads ---
+#ifdef XIAOHU_TRUNK_DRY_FAST
+    uint live_word = ud[4].y;
+    bool dry_fast_on = (live_word & 1u) != 0u;
+    uint udShift = XIAOHU_HOST_ZERO(live_word >> 1u);
+#else
     uint udShift = XIAOHU_HOST_ZERO(ud[4].y);
+#endif
     uint4 ud2 = ud[2u + udShift];
     uint4 ud3 = ud[3u + udShift];
     uint t0 = ud2.x;
@@ -360,6 +366,12 @@ PsOutput main(PsInput inp)
     float4 cam44      = asfloat(buf_cam.Load4(raw_addr(cam_base, 0x0044u)));
     uint2  rainFlags  = buf_t0_640.Load2(raw_addr(t0_640_base, 0x0214u));
     uint   g64_1f8    = buf_t0_640.Load(raw_addr(t0_640_base, 0x01f8u));
+#ifdef XIAOHU_TRUNK_DRY_FAST
+    uint   g64_224    = buf_t0_640.Load(raw_addr(t0_640_base, 0x0224u));
+    float  wetLo      = f16tof32(g64_224 & 0xffffu);
+    float  wetHi      = f16tof32(g64_224 >> 16u);
+    float  wetScale   = mad(asfloat(0x3f010101u), 1.0f, -f16tof32(g64_1f8 >> 16u));
+#endif
 
     // Coalesced material CBV loads (cb_mat).
     float2 c20      = asfloat(cb_mat.Load2(cbv_addr(cb_mat_base, 0x0020u)));
@@ -392,50 +404,67 @@ PsOutput main(PsInput inp)
     Texture2D<float4> tex_spec   = ResourceDescriptorHeap[slot_spec];
     Texture2D<float4> tex_albedo = ResourceDescriptorHeap[slot_albedo];
     Texture2D<float4> tex_norm   = ResourceDescriptorHeap[slot_norm];
-    Texture2D<float4> tex_wet    = ResourceDescriptorHeap[slot_wet];
 
     float3 orm       = tex_orm.Sample(smp67, inp.uv0).xyz;
     float2 specRough = tex_spec.Sample(smp67, inp.uv0).xy;
     float3 albedoTex = tex_albedo.Sample(smp82, inp.uv0).xyz;
     float2 nmRaw     = tex_norm.Sample(smp75, inp.uv0).xy;
-    float2 wetUV     = mad(asfloat(rainFlags.y), camRay.xy - orig.xy, 0.5f);
-    float  wetSamp   = tex_wet.SampleLevel(smp66, wetUV, 0.0f).x;
 
-    // --- Rain / wetness shadow visibility (0x02b8..0x0408) ---
+    // --- Wetness map + rain shadow visibility (0x02b8..0x0408) ---
+    float wetSamp;
     float rainVis;
+#ifdef XIAOHU_TRUNK_DRY_FAST
+    // Draw-uniform dry skip: when objWetFlag blocks wetness, wetScale is zero/denorm,
+    // or both wet clamp bounds are zero, lmul guarantees wet == 0.0f bit-for-bit.
+    bool dry_skip = dry_fast_on && (!(objWetFlag <= 0.0f) || (abs(wetScale) < FLT_MIN)
+        || ((abs(wetLo) < FLT_MIN) && (abs(wetHi) < FLT_MIN)));
     [branch]
-    if ((rainFlags.x & 1u) == 0u)
+    if (dry_skip)
     {
-        float4 rA = asfloat(buf_t0_640.Load4(raw_addr(t0_640_base, 0x0094u)));
-        float2 rB = asfloat(buf_t0_640.Load2(raw_addr(t0_640_base, 0x00a4u)));
-        float u = mad(rA.x, relPos.x, rA.w);
-        float v = mad(rA.y, relPos.y, rB.x);
-        float z = saturate(mad(rA.z, relPos.z, rB.y));
-        Texture2D<float4> tex_rain_cmp = ResourceDescriptorHeap[table_slot(t0, 0x1460u)];
-        rainVis = tex_rain_cmp.SampleCmpLevelZero(s0, float2(u, v), z);
+        wetSamp = 0.0f;
+        rainVis = 0.0f;
     }
     else
+#endif
     {
-        float4 rA = asfloat(buf_t0_640.Load4(raw_addr(t0_640_base, 0x00acu)));
-        float2 rB = asfloat(buf_t0_640.Load2(raw_addr(t0_640_base, 0x00bcu)));
-        uint2  rPack = buf_t0_640.Load2(raw_addr(t0_640_base, 0x01d4u));
-        float u = mad(rA.x, relPos.x, rA.w);
-        float v = mad(rA.y, relPos.y, rB.x);
-        float z = saturate(mad(rA.z, relPos.z, rB.y));
-        Texture2D<float4> tex_rain = ResourceDescriptorHeap[table_slot(t0, 0x1440u)];
-        float sampZ = tex_rain.Sample(s1, float2(u, v)).x;
+        Texture2D<float4> tex_wet = ResourceDescriptorHeap[slot_wet];
+        float2 wetUV = mad(asfloat(rainFlags.y), camRay.xy - orig.xy, 0.5f);
+        wetSamp = tex_wet.SampleLevel(smp66, wetUV, 0.0f).x;
 
-        float s37_lo = f16tof32(rPack.y & 0xffffu);
-        float s37_hi = f16tof32(rPack.y >> 16u);
-        float s36_lo = f16tof32(rPack.x & 0xffffu);
-        float s36_hi = f16tof32(rPack.x >> 16u);
-        float s3_lo  = f16tof32(g64_1f8 & 0xffffu);
+        [branch]
+        if ((rainFlags.x & 1u) == 0u)
+        {
+            float4 rA = asfloat(buf_t0_640.Load4(raw_addr(t0_640_base, 0x0094u)));
+            float2 rB = asfloat(buf_t0_640.Load2(raw_addr(t0_640_base, 0x00a4u)));
+            float u = mad(rA.x, relPos.x, rA.w);
+            float v = mad(rA.y, relPos.y, rB.x);
+            float z = saturate(mad(rA.z, relPos.z, rB.y));
+            Texture2D<float4> tex_rain_cmp = ResourceDescriptorHeap[table_slot(t0, 0x1460u)];
+            rainVis = tex_rain_cmp.SampleCmpLevelZero(s0, float2(u, v), z);
+        }
+        else
+        {
+            float4 rA = asfloat(buf_t0_640.Load4(raw_addr(t0_640_base, 0x00acu)));
+            float2 rB = asfloat(buf_t0_640.Load2(raw_addr(t0_640_base, 0x00bcu)));
+            uint2  rPack = buf_t0_640.Load2(raw_addr(t0_640_base, 0x01d4u));
+            float u = mad(rA.x, relPos.x, rA.w);
+            float v = mad(rA.y, relPos.y, rB.x);
+            float z = saturate(mad(rA.z, relPos.z, rB.y));
+            Texture2D<float4> tex_rain = ResourceDescriptorHeap[table_slot(t0, 0x1440u)];
+            float sampZ = tex_rain.Sample(s1, float2(u, v)).x;
 
-        float invD1 = safe_rcp_posinf(mad(s37_lo, 1.0f, -s37_hi));
-        float invD2 = safe_rcp_posinf(mad(s36_lo, 1.0f, -s3_lo));
-        float t1_r = saturate(lmul(invD1, mad(z - sampZ, 1.0f, -s37_hi)));
-        float e1 = exp2(mad(asfloat(0xbfb8aa3bu) * t1_r, s36_hi, 0.0f));
-        rainVis = saturate(lmul(invD2, mad(e1, 1.0f, -s3_lo)));
+            float s37_lo = f16tof32(rPack.y & 0xffffu);
+            float s37_hi = f16tof32(rPack.y >> 16u);
+            float s36_lo = f16tof32(rPack.x & 0xffffu);
+            float s36_hi = f16tof32(rPack.x >> 16u);
+            float s3_lo  = f16tof32(g64_1f8 & 0xffffu);
+
+            float invD1 = safe_rcp_posinf(mad(s37_lo, 1.0f, -s37_hi));
+            float invD2 = safe_rcp_posinf(mad(s36_lo, 1.0f, -s3_lo));
+            float t1_r = saturate(lmul(invD1, mad(z - sampZ, 1.0f, -s37_hi)));
+            float e1 = exp2(mad(asfloat(0xbfb8aa3bu) * t1_r, s36_hi, 0.0f));
+            rainVis = saturate(lmul(invD2, mad(e1, 1.0f, -s3_lo)));
+        }
     }
 
     // --- TBN reconstruction & normalization (0x0118..0x04f0) ---
@@ -590,7 +619,9 @@ PsOutput main(PsInput inp)
     float4 g130_13c   = asfloat(buf_t0_6e0.Load4(raw_addr(t0_6e0_base, 0x0130u)));
     float2 g140_144   = asfloat(buf_t0_6e0.Load2(raw_addr(t0_6e0_base, 0x0140u)));
     float  g64_e8     = asfloat(buf_t0_640.Load(raw_addr(t0_640_base, 0x00e8u)));
+#ifndef XIAOHU_TRUNK_DRY_FAST
     uint   g64_224    = buf_t0_640.Load(raw_addr(t0_640_base, 0x0224u));
+#endif
     uint   g_frameIdx = buf_t0_6e0.Load(raw_addr(t0_6e0_base, 0x05f0u));
     float2 g6c0       = asfloat(buf_t0_6e0.Load2(raw_addr(t0_6e0_base, 0x06c0u)));
     uint   voxFlags   = buf_t0_120.Load(raw_addr(t0_120_base, 0x0028u));
@@ -610,8 +641,12 @@ PsOutput main(PsInput inp)
 
     // Wetness factor.
     float upMask = saturate(asfloat(0x3fc4ec4fu) * mad(-g64_e8, 1.0f, N_raw.z));
+#ifdef XIAOHU_TRUNK_DRY_FAST
+    float wetClamp = med3_f32(wetSamp, wetLo, wetHi);
+#else
     float wetClamp = med3_f32(wetSamp, f16tof32(g64_224 & 0xffffu), f16tof32(g64_224 >> 16u));
     float wetScale = mad(asfloat(0x3f010101u), 1.0f, -f16tof32(g64_1f8 >> 16u));
+#endif
     float wetProd = lmul(lmul_lhs(upMask, lmul(wetClamp, rainVis)), wetScale);
     float wet = select(objWetFlag <= 0.0f, wetProd, 0.0f);
     float dryBias = saturate(10.0f * (-wet) + 1.0f);

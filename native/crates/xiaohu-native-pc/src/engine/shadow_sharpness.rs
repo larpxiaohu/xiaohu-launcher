@@ -16,7 +16,7 @@ use xiaohu_native_loader::{DetourError, near_data, patch};
 use super::parts::SHADOW_SHARPNESS;
 
 const SWITCH: &str = "XIAOHU_NATIVE_SHADOW_SHARPNESS";
-/// With `=1`: four times as narrow. And the least and the most a number can ask for.
+/// With `=1`: `100^0.30` (~3.98, about four times as narrow). And the least and the most a number can ask for (`50`: ten times as narrow).
 const USUAL: f32 = 30.0;
 const LEAST: f32 = 5.0;
 const MOST: f32 = 50.0;
@@ -131,6 +131,7 @@ mod tests {
     fn the_sun_gets_narrower_and_is_the_titles_with_nothing() {
         assert_eq!((SUN, width(0.0).to_bits()), (0.5f32.to_radians().to_bits(), SUN));
         assert!((width(MOST) * 10.0 - f32::from_bits(SUN)).abs() < 1e-7);
+        assert!((f32::from_bits(SUN) / width(USUAL) - 3.981_071_7).abs() < 1e-4);
         assert!(width(LEAST) > width(USUAL) && width(USUAL) > width(MOST));
     }
 

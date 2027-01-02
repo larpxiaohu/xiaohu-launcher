@@ -39,6 +39,7 @@ use crate::engine::faces;
 
 /// The engine's queues: the one for graphics, four for dispatches alone.
 pub(crate) const QUEUES: usize = 5;
+const _: () = assert!(QUEUES + 1 < super::mapper::QUEUE_SLOTS);
 /// How often words are looked at that no signal of a batch tells of (milliseconds).
 const LOOK: u32 = 1;
 
@@ -52,6 +53,8 @@ const UNSENT: Duration = Duration::from_millis(20);
 const REFUSED: Duration = Duration::from_millis(100);
 /// The most something is held back for a list that went on ([`Held`]): should that never come, it costs a moment and not the game.
 const HELD: Duration = Duration::from_millis(500);
+/// Bounded GPU wait limit for the dedicated sixth compute queue (`sun_tiled_queue`): if it does not finish in time, CPU-signal its fence and fall back.
+const SIXTH_LIMIT: Duration = Duration::from_millis(500);
 
 #[cfg(test)]
 thread_local! {
@@ -106,6 +109,10 @@ pub(crate) enum Order {
     Note { address: u64, value: u32 },
     /// The list of ours with this number went on over this place, where the engine closed its own for one of another kind. It runs later.
     Over(u64, Option<Kinds>),
+    /// Run a compute list on the dedicated sixth queue after the graphics work before it (`sun_tiled_queue`).
+    Beside { open: Open, slot: u64 },
+    /// Make the graphics queue wait for any pending sixth-queue work before the commands that follow (`sun_tiled_queue`).
+    JoinBeside(Option<u64>),
 }
 
 /// The most a thread sleeps on a word before it looks again by itself (milliseconds): should nobody wake it, that costs a moment and not the game.
@@ -226,6 +233,8 @@ struct Going {
     group: Vec<Option<ID3D12CommandList>>,
     ran: Vec<(usize, Vec<u64>, Vec<u32>)>,
     notes: Vec<(u64, u32)>,
+    /// `sun_tiled_queue` block ids joined on the graphics queue in this batch.
+    joined_slots: Vec<u64>,
     signalled: u64,
     /// The list that went on over a place of the engine's and has not run yet ([`Order::Over`]).
     over: Option<(u64, Option<Kinds>)>,
@@ -241,6 +250,7 @@ struct Landing {
     /// The pairs that are free again, and what was in them ([`Open::marks`], [`Open::calls`]).
     ran: Vec<(usize, Vec<u64>, Vec<u32>)>,
     notes: Vec<(u64, u32)>,
+    joined_slots: Vec<u64>,
     word: Arc<Word>,
     value: u64,
 }
@@ -252,6 +262,79 @@ struct Card {
     done: ID3D12Fence,
     going: Mutex<Going>,
     landing: Mutex<VecDeque<Landing>>,
+}
+
+/// One submission on the dedicated sixth compute queue awaiting completion (`sun_tiled_queue`).
+struct SixthLanding {
+    n: u64,
+    pair: usize,
+    slot: u64,
+}
+
+#[derive(Default)]
+struct SixthState {
+    ready_val: u64,
+    signalled: u64,
+    /// Most recent sixth-queue submission `(done_val, slot)` not yet joined by queue 0.
+    unjoined: Option<(u64, u64)>,
+    /// Highest sixth-queue submission `(ready_val, done_val, started_at)` still in flight on GPU.
+    /// `started_at` begins only after `sixth.ready` completes on GPU so pre-tiled graphics stalls never trigger a false timeout.
+    in_flight: Option<(u64, u64, Option<Instant>)>,
+    /// Set if the bounded watchdog had to CPU-signal `done` (prevents recycling a potentially in-flight allocator or its ring memory).
+    timed_out: bool,
+}
+
+/// Advances the bounded sixth-queue watchdog: only arms the timeout clock once `sixth.ready` has completed on GPU.
+fn sixth_watchdog_step(ready_done: u64, ready_val: u64, started: Option<Instant>, now: Instant, limit: Duration) -> (Option<Instant>, bool) {
+    if ready_done < ready_val {
+        return (None, false);
+    }
+    let since = started.unwrap_or(now);
+    (Some(since), now.saturating_duration_since(since) >= limit)
+}
+
+/// Dedicated sixth compute queue for `CS_ShadowRenderTiled*` (`sun_tiled_queue`).
+struct Sixth {
+    queue: ID3D12CommandQueue,
+    /// Graphics -> sixth handoff fence.
+    ready: ID3D12Fence,
+    /// Sixth -> graphics completion fence (also monitored by `Submission::work`).
+    done: ID3D12Fence,
+    state: Mutex<SixthState>,
+    landing: Mutex<VecDeque<SixthLanding>>,
+}
+
+impl Sixth {
+    fn new(device: &ID3D12Device, retry: bool) -> Result<Self, String> {
+        let desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+            ..Default::default()
+        };
+        let make_fence = |what: &'static str| -> Result<ID3D12Fence, String> {
+            // SAFETY: plain D3D12 fence creation.
+            let f = if retry {
+                super::promise::again(|| unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) })
+            } else {
+                unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            };
+            f.map_err(err(what))
+        };
+        // SAFETY: plain D3D12 compute queue creation at normal priority.
+        let queue: ID3D12CommandQueue = if retry {
+            super::promise::again(|| unsafe { device.CreateCommandQueue(&desc) })
+        } else {
+            unsafe { device.CreateCommandQueue(&desc) }
+        }
+        .map_err(err("a sixth compute queue for tiled shadows"))?;
+        Ok(Self {
+            queue,
+            ready: make_fence("a handoff fence for the sixth queue")?,
+            done: make_fence("a completion fence for the sixth queue")?,
+            state: Mutex::default(),
+            landing: Mutex::default(),
+        })
+    }
 }
 
 /// Since the start.
@@ -303,6 +386,12 @@ pub(crate) struct Submission {
     any_held: AtomicBool,
     /// Whether any queue may have lists buffered by [`crate::engine::parts::SUBMIT_BATCH`].
     any_buffered: AtomicBool,
+    /// Dedicated sixth compute queue for `CS_ShadowRenderTiled*` (`sun_tiled_queue`), created only when wanted and eligible.
+    sixth: Option<Sixth>,
+    /// Whether the sixth queue has a submission not yet joined on queue 0.
+    any_sixth_unjoined: AtomicBool,
+    /// Whether the sixth queue has a submission still executing on GPU (watched by [`Self::check_sixth_timeout`]).
+    any_sixth_inflight: AtomicBool,
     /// So many times [`Self::anew`] is refused.
     #[cfg(test)]
     refuses: AtomicU32,
@@ -354,8 +443,24 @@ impl Submission {
             };
             card(queue.map_err(err("a queue for dispatches"))?, 1)
         };
+        let cards = [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?];
+        let sixth = if super::sun_tiled_queue::wanted_and_eligible() {
+            match Sixth::new(device, retry) {
+                Ok(s) => {
+                    super::sun_tiled_queue::init(device, &cards[0].queue, &s.queue);
+                    Some(s)
+                }
+                Err(why) => {
+                    tracing::warn!("sun's tiled shadows on 6th queue: could not create queue: {why}");
+                    crate::engine::parts::SUN_TILED_QUEUE.is_not("the sixth compute queue could not be made");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Submission {
-            cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?],
+            cards,
             device: device.cast().map_err(err("a device that waits for several fences"))?,
             mapper,
             pairs: Mutex::default(),
@@ -368,6 +473,9 @@ impl Submission {
             any_wasted: AtomicBool::new(false),
             any_held: AtomicBool::new(false),
             any_buffered: AtomicBool::new(false),
+            sixth,
+            any_sixth_unjoined: AtomicBool::new(false),
+            any_sixth_inflight: AtomicBool::new(false),
             #[cfg(test)]
             refuses: AtomicU32::new(0),
         })
@@ -496,6 +604,97 @@ impl Submission {
                     } else if wasted {
                         // (It went on over an earlier place, too, and was thrown away since.)
                         self.release_held(which, &mut g, false);
+                    }
+                }
+                Order::Beside { open, slot } => {
+                    let kind = {
+                        let pair = &mut lock(&self.pairs)[open.number];
+                        pair.sent = true;
+                        pair.kind
+                    };
+                    let (Some(sixth), Ok(list)) = (&self.sixth, open.list.cast::<ID3D12CommandList>()) else {
+                        super::sun_tiled_queue::clear_active_slot(slot);
+                        super::sun_tiled_queue::stops("sixth compute queue was unavailable for a tiled-shadow list");
+                        self.counts.wrong.fetch_add(1, Relaxed);
+                        self.discard(open);
+                        continue;
+                    };
+                    if which != 0 || kind != 1 {
+                        super::sun_tiled_queue::clear_active_slot(slot);
+                        super::sun_tiled_queue::stops("tiled-shadow list had the wrong queue or list kind");
+                        self.counts.wrong.fetch_add(1, Relaxed);
+                        self.discard(open);
+                        continue;
+                    }
+                    if self.any_sixth_unjoined.load(Acquire) {
+                        self.join_sixth(which, &mut g, None, true);
+                    }
+                    if !g.held.is_empty() {
+                        g.over = None;
+                        self.release_held(which, &mut g, false);
+                    } else if g.over.is_some() {
+                        self.stands_between(&mut g, "the sixth compute queue", &self.counts.between);
+                    }
+                    self.flush(which, &mut g);
+                    let mut s = lock(&sixth.state);
+                    if s.timed_out {
+                        drop(s);
+                        super::sun_tiled_queue::clear_active_slot(slot);
+                        self.discard(open);
+                        continue;
+                    }
+                    s.ready_val += 1;
+                    let ready_val = s.ready_val;
+                    // SAFETY: graphics queue signals the handoff fence after the pre-tiled list.
+                    if let Err(why) = unsafe { card.queue.Signal(&sixth.ready, ready_val) } {
+                        drop(s);
+                        super::sun_tiled_queue::clear_active_slot(slot);
+                        super::sun_tiled_queue::stops(&format!("graphics handoff signal failed: {why}"));
+                        self.discard(open);
+                        continue;
+                    }
+                    porter::everything();
+                    let _ = self.mapper.before_queue(&sixth.queue, QUEUES);
+                    // SAFETY: sixth compute queue waits on graphics handoff fence, then executes the tiled-shadow compute list.
+                    if let Err(why) = unsafe { sixth.queue.Wait(&sixth.ready, ready_val) } {
+                        drop(s);
+                        super::sun_tiled_queue::clear_active_slot(slot);
+                        super::sun_tiled_queue::stops(&format!("sixth-queue handoff wait failed: {why}"));
+                        self.discard(open);
+                        continue;
+                    }
+                    super::listing::ran(open.name, QUEUES);
+                    super::rays::ran(open.name);
+                    super::handed::over(open.name);
+                    super::neural::ran(open.name);
+                    super::generate::ran(open.name);
+                    // SAFETY: closed compute command list not reused until `sixth.done` reaches `done_val`.
+                    unsafe { sixth.queue.ExecuteCommandLists(&[Some(list)]) };
+                    s.signalled += 1;
+                    let done_val = s.signalled;
+                    // SAFETY: sixth queue signals its own completion fence.
+                    if let Err(why) = unsafe { sixth.queue.Signal(&sixth.done, done_val) } {
+                        s.timed_out = true;
+                        drop(s);
+                        super::sun_tiled_queue::clear_active_slot(slot);
+                        super::sun_tiled_queue::stops(&format!("sixth-queue completion signal failed: {why}"));
+                        // Leave allocator unrecycled because `ExecuteCommandLists` may still hold it, while letting `still()` complete.
+                        let pair = &mut lock(&self.pairs)[open.number];
+                        (pair.begun, pair.sent) = (false, false);
+                        continue;
+                    }
+                    lock(&sixth.landing).push_back(SixthLanding { n: done_val, pair: open.number, slot });
+                    s.unjoined = Some((done_val, slot));
+                    s.in_flight = Some((ready_val, done_val, None));
+                    self.any_sixth_unjoined.store(true, Release);
+                    self.any_sixth_inflight.store(true, Release);
+                    drop(s);
+                    // SAFETY: ours; wake the worker thread to monitor `sixth.done` and the bounded timeout.
+                    let _ = unsafe { SetEvent(self.signals.wake.0) };
+                }
+                Order::JoinBeside(slot) => {
+                    if which == 0 {
+                        self.join_sixth(which, &mut g, slot, slot.is_none());
                     }
                 }
             }
@@ -639,6 +838,10 @@ impl Submission {
 
     /// Flushes any lists buffered on any queue by `SUBMIT_BATCH` (called before Present and idle drains).
     pub(crate) fn flush_all(&self) {
+        if self.any_sixth_unjoined.load(Acquire) {
+            let mut g = lock(&self.cards[0].going);
+            self.join_sixth(0, &mut g, None, true);
+        }
         if !self.any_buffered.swap(false, AcqRel) {
             return;
         }
@@ -646,6 +849,88 @@ impl Submission {
             let mut g = lock(&self.cards[which].going);
             self.flush(which, &mut g);
         }
+    }
+
+    /// Joins any unjoined sixth-queue submission onto graphics queue `which` (bounded by [`Self::check_sixth_timeout`]).
+    fn join_sixth(&self, which: usize, g: &mut Going, expected_slot: Option<u64>, fallback: bool) {
+        let Some(sixth) = &self.sixth else { return };
+        let pending = {
+            let mut s = lock(&sixth.state);
+            let taken = s.unjoined.take();
+            if taken.is_some() {
+                self.any_sixth_unjoined.store(false, Release);
+            }
+            taken
+        };
+        let Some((done_val, slot)) = pending else { return };
+        if !g.held.is_empty() {
+            // Do not strand held signals behind a sixth-queue wait (matches `Order::Wait` cycle prevention).
+            g.over = None;
+            self.release_held(which, g, false);
+        } else if g.over.is_some() {
+            self.stands_between(g, "the sixth compute queue", &self.counts.between);
+        }
+        self.flush(which, g);
+        // SAFETY: graphics queue waits for the sixth queue's fence (unblocked by CPU signal if `SIXTH_LIMIT` elapses).
+        if let Err(why) = unsafe { self.cards[which].queue.Wait(&sixth.done, done_val) } {
+            super::sun_tiled_queue::stops(&format!("graphics wait on sixth queue failed: {why}"));
+        }
+        super::sun_tiled_queue::note_joined(fallback);
+        if !fallback && expected_slot == Some(slot) {
+            g.joined_slots.push(slot);
+        }
+    }
+
+    /// Enforces [`SIXTH_LIMIT`] on any in-flight sixth-queue submission so a stalled sixth queue can never hang graphics.
+    /// The 500 ms clock starts only once `sixth.ready` has completed on GPU so long graphics stalls/loads/alt-tab never
+    /// CPU-signal `sixth.done` before the sixth queue has executed.
+    /// Returns `true` while a sixth-queue submission is still in flight on GPU.
+    fn check_sixth_timeout(&self) -> bool {
+        let Some(sixth) = &self.sixth else { return false };
+        if !self.any_sixth_inflight.load(Acquire) {
+            return false;
+        }
+        let mut s = match sixth.state.try_lock() {
+            Ok(s) => s,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return true,
+        };
+        let Some((ready_val, n, started)) = s.in_flight else {
+            self.any_sixth_inflight.store(false, Release);
+            return false;
+        };
+        // SAFETY: plain fence queries.
+        let done = unsafe { sixth.done.GetCompletedValue() };
+        if done == u64::MAX || done >= n {
+            s.in_flight = None;
+            self.any_sixth_inflight.store(false, Release);
+            return false;
+        }
+        // SAFETY: plain fence query.
+        let ready_done = unsafe { sixth.ready.GetCompletedValue() };
+        if ready_done == u64::MAX {
+            s.in_flight = None;
+            self.any_sixth_inflight.store(false, Release);
+            return false;
+        }
+        let (next_started, expired) = sixth_watchdog_step(ready_done, ready_val, started, Instant::now(), SIXTH_LIMIT);
+        if !expired {
+            if next_started != started {
+                s.in_flight = Some((ready_val, n, next_started));
+            }
+            return true;
+        }
+        s.in_flight = None;
+        s.unjoined = None;
+        s.timed_out = true;
+        self.any_sixth_inflight.store(false, Release);
+        self.any_sixth_unjoined.store(false, Release);
+        drop(s);
+        super::sun_tiled_queue::note_timeout();
+        super::sun_tiled_queue::stops("sixth compute queue did not finish within 500 ms");
+        // SAFETY: CPU-signalling our own fence unblocks any waiting graphics queue immediately.
+        let _ = unsafe { sixth.done.Signal(n) };
+        false
     }
 
     fn flush(&self, which: usize, g: &mut Going) {
@@ -657,7 +942,7 @@ impl Submission {
         // (What these lists read is there.)
         porter::everything();
         // (If that fails the device is gone, and the next call says it.)
-        if self.mapper.before(queue).unwrap_or(false) && which == 0 {
+        if self.mapper.before_queue(queue, which).unwrap_or(false) && which == 0 {
             super::gaps::waits_for_memory();
         }
         if which == 0 {
@@ -683,8 +968,8 @@ impl Submission {
         g.signalled += 1;
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
-        let (ran, notes) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes));
-        lock(&self.cards[which].landing).push_back(Landing { n, ran, notes, word: word.clone(), value });
+        let (ran, notes, joined_slots) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes), std::mem::take(&mut g.joined_slots));
+        lock(&self.cards[which].landing).push_back(Landing { n, ran, notes, joined_slots, word: word.clone(), value });
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
         let _ = unsafe { self.cards[which].queue.Signal(&self.cards[which].done, n) };
@@ -725,7 +1010,15 @@ impl Submission {
                 Err(_) => format!("{done}, and somebody is just handing it work"),
             }
         };
-        let far: Vec<String> = self.cards.iter().map(queue).collect();
+        let mut far: Vec<String> = self.cards.iter().map(queue).collect();
+        if let Some(sixth) = &self.sixth {
+            // SAFETY: a plain query.
+            let done = unsafe { sixth.done.GetCompletedValue() };
+            far.push(match sixth.state.try_lock() {
+                Ok(s) => format!("6th: {done} of {}", s.signalled),
+                Err(_) => format!("6th: {done}, busy"),
+            });
+        }
         // SAFETY: a plain query.
         let there = unsafe { self.device.GetDeviceRemovedReason() }.map_or_else(|why| format!("is gone: {why}"), |()| "is there".into());
         format!("the card {there}, and its queues have come to signal {}", far.join("; "))
@@ -749,10 +1042,51 @@ impl Submission {
         };
         format!("{}; {inflight}", self.how_far())
     }
+    fn land_sixth(&self) -> u64 {
+        let Some(sixth) = &self.sixth else { return 0 };
+        // SAFETY: plain fence query.
+        let done = unsafe { sixth.done.GetCompletedValue() };
+        if done == u64::MAX {
+            return u64::MAX;
+        }
+        let timed_out = {
+            let mut s = lock(&sixth.state);
+            if s.in_flight.is_some_and(|(_, n, _)| done >= n) {
+                s.in_flight = None;
+                self.any_sixth_inflight.store(false, Release);
+            }
+            s.timed_out
+        };
+        loop {
+            let l = {
+                let mut landing = lock(&sixth.landing);
+                if landing.front().is_none_or(|l| l.n > done) {
+                    break;
+                }
+                landing.pop_front().expect("just seen")
+            };
+            super::sun_tiled_queue::compute_landed(l.slot);
+            if timed_out {
+                // Watchdog CPU-signalled `done` while GPU may still hold this allocator and its dynamic ring memory: mark done for `still()` without recycling either.
+                let pair = &mut lock(&self.pairs)[l.pair];
+                (pair.begun, pair.sent) = (false, false);
+            } else {
+                super::rings::landed(l.pair);
+                self.give_back(l.pair);
+            }
+        }
+        done
+    }
+
     pub(crate) fn land(&self) -> [u64; QUEUES] {
+        self.land_with_sixth().0
+    }
+
+    fn land_with_sixth(&self) -> ([u64; QUEUES], u64) {
         // SAFETY: plain queries. (A device that is gone says all ones: nothing of it matters any more.)
         let done: [u64; QUEUES] = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
-        if done.contains(&u64::MAX) {
+        let sixth_done = self.land_sixth();
+        if done.contains(&u64::MAX) || sixth_done == u64::MAX {
             super::crash::stops();
             // Before any list goes back and is begun anew: what the runtime kept is read as it stood when the card stopped.
             super::crash::told(&self.device);
@@ -781,6 +1115,9 @@ impl Submission {
                     }
                 }
                 if card.kind == 0 {
+                    for &slot in &l.joined_slots {
+                        super::sun_tiled_queue::graphics_joined_landed(slot);
+                    }
                     super::lead::done(l.n);
                     super::stages::done(l.n);
                     super::hold::lists_done(l.n);
@@ -789,20 +1126,30 @@ impl Submission {
                 l.word.reached(l.value);
             }
         }
-        done
+        (done, sixth_done)
     }
 
     /// Follows the queues until the process ends.
     pub(crate) fn work(&self) {
+        crate::system::cores::prefer_fast();
         // SAFETY: this thread's own. (The engine's threads wait for what it writes.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        let fences: [Option<ID3D12Fence>; QUEUES] = std::array::from_fn(|which| Some(self.cards[which].done.clone()));
+        let mut fences: [Option<ID3D12Fence>; QUEUES + 1] = [const { None }; QUEUES + 1];
+        for which in 0..QUEUES {
+            fences[which] = Some(self.cards[which].done.clone());
+        }
+        let fence_count = if let Some(sixth) = &self.sixth {
+            fences[QUEUES] = Some(sixth.done.clone());
+            QUEUES + 1
+        } else {
+            QUEUES
+        };
         /// How long the next present has to say so itself: it knows more of what was going on.
         const PRESENTS: Duration = Duration::from_secs(3);
         let mut gone: Option<Instant> = None;
         loop {
-            let done = self.land();
-            if done.contains(&u64::MAX) {
+            let (done, sixth_done) = self.land_with_sixth();
+            if done.contains(&u64::MAX) || sixth_done == u64::MAX {
                 let since = *gone.get_or_insert_with(|| {
                     tracing::error!("PC renderer: nothing that was sent to the card comes back{}", super::crash::told(&self.device));
                     Instant::now()
@@ -818,18 +1165,25 @@ impl Submission {
             }
             let held = self.lets_go();
             let network = self.lets_faces_go();
-            let next = done.map(|d| d + 1);
+            let sixth_waiting = self.check_sixth_timeout();
+            let mut next = [0u64; QUEUES + 1];
+            for which in 0..QUEUES {
+                next[which] = done[which] + 1;
+            }
+            if self.sixth.is_some() {
+                next[QUEUES] = sixth_done + 1;
+            }
             // SAFETY: fences and an event that live as long as `self`; as many values as fences. (It is set at once if one is there by now.)
             let asked = unsafe {
                 self.device.SetEventOnMultipleFenceCompletion(
                     fences.as_ptr(),
                     next.as_ptr(),
-                    QUEUES as u32,
+                    fence_count as u32,
                     D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY,
                     self.signals.wake.0,
                 )
             };
-            let limit = if asked.is_err() || held || self.signals.any_late() {
+            let limit = if asked.is_err() || held || sixth_waiting || self.signals.any_late() {
                 LOOK
             } else if network {
                 faces::LOOK
@@ -946,8 +1300,13 @@ impl Submission {
     /// What the engine's list had in it when it began anew.
     pub(crate) fn forgotten(&self, orders: Vec<Order>) {
         for order in orders {
-            if let Order::Run(open) = order {
-                self.lost(open, &self.counts.stale);
+            match order {
+                Order::Run(open) => self.lost(open, &self.counts.stale),
+                Order::Beside { open, slot } => {
+                    super::sun_tiled_queue::clear_active_slot(slot);
+                    self.lost(open, &self.counts.stale);
+                }
+                _ => {}
             }
         }
     }
@@ -1043,6 +1402,24 @@ impl Lists for Submission {
         match unsafe { objects::List::at(token) } {
             Some(list) => list.put(Order::Run(open)),
             None => self.lost(open, &self.counts.nowhere),
+        }
+    }
+
+    fn send_beside(&self, open: Open, token: usize, slot: u64) {
+        // SAFETY: the list a context of the engine's has open.
+        match unsafe { objects::List::at(token) } {
+            Some(list) => list.put(Order::Beside { open, slot }),
+            None => {
+                super::sun_tiled_queue::clear_active_slot(slot);
+                self.lost(open, &self.counts.nowhere);
+            }
+        }
+    }
+
+    fn join_beside(&self, token: usize, slot: Option<u64>) {
+        // SAFETY: the list a context of the engine's has open.
+        if let Some(list) = unsafe { objects::List::at(token) } {
+            list.put(Order::JoinBeside(slot));
         }
     }
 

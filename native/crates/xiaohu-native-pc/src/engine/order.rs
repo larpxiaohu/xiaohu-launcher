@@ -90,7 +90,7 @@ use std::time::{Duration, Instant};
 
 use super::light_halves::{self, Half};
 use super::own_core;
-use super::parts::{EARLY_LONG, FAST_CORES, FULL_PC, OWN_CORE, RANK_CACHE, SHORT_FIRST, STREAM_YIELD, TAIL_FIRST};
+use super::parts::{EARLY_LONG, FAST_CORES, FULL_PC, OWN_CORE, RANK_CACHE, SHORT_FIRST, STREAM_YIELD, TAIL_FIRST, WORKERS_YIELD_RECORD};
 use crate::system::cores;
 use xiaohu_native_game::hooks::{Hooks, PhaseRing};
 use windows::Win32::System::Threading::{
@@ -274,6 +274,20 @@ static STATE: OnceLock<State> = OnceLock::new();
 /// The engine's functions these stand in for.
 static RECORD: AtomicUsize = AtomicUsize::new(0);
 static MADE: AtomicUsize = AtomicUsize::new(0);
+/// Latest completed world-recording frame packed as `(done_us: u32, span_us: u32)` for [`super::threads_async`]'s live CPU-limit guard,
+/// plus a monotonic sequence counter so the guard processes each recorded frame at most once.
+static LAST_RECORDING: AtomicU64 = AtomicU64::new(0);
+static RECORDING_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Minimum jobs in a frame to count as a world frame (menus and loading screens have ~12–14 jobs).
+const WORLD_JOBS: u32 = 25;
+
+const fn pack_recording(done_us: u32, span_us: u32) -> u64 {
+    ((done_us as u64) << 32) | span_us as u64
+}
+
+const fn unpack_recording(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
+}
 
 /// A job that waits.
 #[derive(Clone, Copy, Debug, Default)]
@@ -809,24 +823,33 @@ pub(crate) fn stream_yield_active() -> bool {
         && gate_yields(GATE.load(Acquire))
 }
 
+/// Number of recording threads currently inside `State::record` (`0..=8`, tracked whenever `STREAM_YIELD` or `WORKERS_YIELD_RECORD` is in place).
+#[inline]
+pub(super) fn recording_active() -> u32 {
+    GATE.load(Relaxed) & RECORDING_MASK
+}
+
 /// Marks a recording thread active in `GATE` and drops it when the job finishes (or unwinds).
-struct RecordingGuard;
+struct RecordingGuard {
+    stream_yield: bool,
+}
 
 fn enter_recording() -> Option<RecordingGuard> {
-    if !STREAM_YIELD.is_in_place() {
+    let stream_yield = STREAM_YIELD.is_in_place();
+    if !stream_yield && !WORKERS_YIELD_RECORD.is_in_place() {
         return None;
     }
     let prev = GATE.fetch_add(1, AcqRel);
-    if (prev & RECORDING_MASK) == 0 && (prev & WAITER_MASK) == 0 && STREAM_YIELD.works() && crate::render::frames::of_the_world() {
+    if stream_yield && (prev & RECORDING_MASK) == 0 && (prev & WAITER_MASK) == 0 && STREAM_YIELD.works() && crate::render::frames::of_the_world() {
         xiaohu_native_sound::set_packets_yield(true);
     }
-    Some(RecordingGuard)
+    Some(RecordingGuard { stream_yield })
 }
 
 impl Drop for RecordingGuard {
     fn drop(&mut self) {
         let prev = GATE.fetch_sub(1, AcqRel);
-        if (prev & RECORDING_MASK) == 1 {
+        if self.stream_yield && (prev & RECORDING_MASK) == 1 {
             xiaohu_native_sound::set_packets_yield(false);
             // SAFETY: static 4-byte atomic; wakes background streaming threads once the last recording job finishes.
             unsafe { WakeByAddressAll(GATE.as_ptr().cast()) };
@@ -1012,6 +1035,11 @@ impl State {
         // (Not what lies between two worlds.)
         if done == 0 || now - before > 1_000_000 {
             return;
+        }
+        if jobs >= WORLD_JOBS {
+            let span = (now - before).min(u64::from(u32::MAX)) as u32;
+            LAST_RECORDING.store(pack_recording(done, span), Relaxed);
+            RECORDING_SEQ.fetch_add(1, Release);
         }
         if lit[1] != 0 {
             self.pays.frame(lit[1].saturating_sub(others));
@@ -1408,6 +1436,16 @@ pub(crate) fn recorded() -> Option<crate::render::stages::Recorded> {
     })
 }
 
+/// Latest completed world frame's `(seq, done_us, span_us)` (`None` until a world frame of at least [`WORLD_JOBS`] jobs finishes recording).
+pub(super) fn last_recording() -> Option<(u64, u32, u32)> {
+    let seq = RECORDING_SEQ.load(Acquire);
+    if seq == 0 {
+        return None;
+    }
+    let (done, span) = unpack_recording(LAST_RECORDING.load(Relaxed));
+    (done > 0 && span > 0).then_some((seq, done, span))
+}
+
 /// The render phase this thread is recording right now (`None`: outside `RenderPhases::invoke`).
 #[inline]
 pub(crate) fn phase() -> Option<u32> {
@@ -1491,6 +1529,11 @@ extern "system" fn record(what: usize) -> u64 {
     }
 }
 
+/// Whether long recording jobs are steered to fast cores: explicit `XIAOHU_NATIVE_PC_FAST_CORES` (or `PC_PARTS`) goes first, else hybrid placement.
+fn fast_cores_wanted(part_wanted: bool, explicit_fast_cores: bool, hybrid_on: bool) -> bool {
+    part_wanted || (hybrid_on && !explicit_fast_cores)
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), String> {
@@ -1515,7 +1558,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         let _ = EARLY_LONG.on();
     }
     let _ = STREAM_YIELD.on();
-    if on && FAST_CORES.wanted() {
+    if on && fast_cores_wanted(FAST_CORES.wanted(), std::env::var_os("XIAOHU_NATIVE_PC_FAST_CORES").is_some(), cores::hybrid_on()) {
         if cores::fast().is_empty() {
             FAST_CORES.is_not("this processor has no slow cores beside six fast ones or more");
         } else {
@@ -1564,6 +1607,11 @@ mod tests {
         if std::env::var_os(SHORT_JOBS_SWITCH).is_none() {
             assert_eq!(short_ones_too(), xiaohu_native_core::few::twelve_or_fewer());
         }
+        // Hybrid placement enables fast-core steering for long recording jobs unless explicitly overridden off.
+        assert!(!fast_cores_wanted(false, false, false));
+        assert!(fast_cores_wanted(true, true, false));
+        assert!(fast_cores_wanted(false, false, true));
+        assert!(!fast_cores_wanted(false, true, true));
     }
 
     #[test]
@@ -2406,5 +2454,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2));
         s.record(Took { kind: 67, ahead: false }, None, || ());
         assert!(s.kinds[67].ready.load(Relaxed) >= 1_500, "used per-thread taken=0, not clobbered 50_000");
+    }
+
+    #[test]
+    fn recording_duration_and_span_pack_without_loss() {
+        for (done, span) in [(1, 1), (4_600, 22_400), (11_800, 14_400), (u32::MAX, u32::MAX)] {
+            assert_eq!(unpack_recording(pack_recording(done, span)), (done, span));
+        }
     }
 }

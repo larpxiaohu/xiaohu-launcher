@@ -818,27 +818,21 @@ fn rain_now(fx_override: f32, prev: i32, next: i32, wet_kind: bool, preset_rain:
         || (preset_rain.is_finite() && preset_rain > 0.0)
 }
 
-/// Whether it is raining in the title's weather state (forced rain FX, a rainy base weather, or a cycle type with wet kind/preset).
-/// Called once per frame when `enlarged_rest` is active; returns `false` if the build or table is unavailable.
-pub(super) fn is_raining(base: usize) -> bool {
-    if base == 0 || crate::title::BUILD != IMAGE {
-        return false;
+/// Resolves active weather slots with `OVERRIDE_TYPE_IDX > FORCE_TYPE_IDX > OVER_TYPE_IDX` precedence before falling back to
+/// dynamic/script slots (matching [`Site::active_blend`]), so forced clear weather is not poisoned by a stale rainy or foggy cycle.
+fn effective_weather_slots([override_idx, force_idx, over_idx, script_prev, script_next, prev, next]: [i32; 7]) -> [i32; 7] {
+    if override_idx >= 0 {
+        [override_idx, -1, -1, -1, -1, -1, -1]
+    } else if force_idx >= 0 {
+        [force_idx, -1, -1, -1, -1, -1, -1]
+    } else if over_idx >= 0 {
+        [over_idx, -1, -1, -1, -1, -1, -1]
+    } else {
+        [script_prev, script_next, prev, next, -1, -1, -1]
     }
-    // SAFETY: verified build image mapped at `base`; globals are aligned 4-byte scalars.
-    let (fx, active) = unsafe {
-        (
-            f32::from_bits(word(base + RAIN_FX_OVERRIDE)),
-            [
-                word(base + OVERRIDE_TYPE_IDX) as i32,
-                word(base + FORCE_TYPE_IDX) as i32,
-                word(base + OVER_TYPE_IDX) as i32,
-                word(base + SCRIPT_TRANS_PREV) as i32,
-                word(base + SCRIPT_TRANS_NEXT) as i32,
-                word(base + PREV_TYPE_IDX) as i32,
-                word(base + NEXT_TYPE_IDX) as i32,
-            ],
-        )
-    };
+}
+
+fn is_raining_slots(base: usize, fx: f32, active: [i32; 7]) -> bool {
     if rain_now(fx, -1, -1, false, 0.0) || active.into_iter().any(is_rainy_base_idx) {
         return true;
     }
@@ -872,6 +866,30 @@ pub(super) fn is_raining(base: usize) -> bool {
         }
     }
     false
+}
+
+/// Whether it is raining in the title's weather state (forced rain FX, a rainy base weather, or a cycle type with wet kind/preset).
+/// Called once per frame when `enlarged_rest` is active; returns `false` if the build or table is unavailable.
+pub(super) fn is_raining(base: usize) -> bool {
+    if base == 0 || crate::title::BUILD != IMAGE {
+        return false;
+    }
+    // SAFETY: verified build image mapped at `base`; globals are aligned 4-byte scalars.
+    let (fx, active) = unsafe {
+        (
+            f32::from_bits(word(base + RAIN_FX_OVERRIDE)),
+            [
+                word(base + OVERRIDE_TYPE_IDX) as i32,
+                word(base + FORCE_TYPE_IDX) as i32,
+                word(base + OVER_TYPE_IDX) as i32,
+                word(base + SCRIPT_TRANS_PREV) as i32,
+                word(base + SCRIPT_TRANS_NEXT) as i32,
+                word(base + PREV_TYPE_IDX) as i32,
+                word(base + NEXT_TYPE_IDX) as i32,
+            ],
+        )
+    };
+    is_raining_slots(base, fx, active)
 }
 
 fn safe_read<const N: usize>(at: usize) -> Option<[u8; N]> {
@@ -939,6 +957,53 @@ pub(super) fn is_raining_or_foggy(base: usize) -> bool {
         .filter_map(|idx| usize::try_from(idx).ok().filter(|&i| i < count as usize))
         .any(|i| safe_kind(table, i).is_some_and(is_foggy_kind));
     FOGGY.set((key, foggy));
+    foggy
+}
+
+/// As [`is_raining_or_foggy`], honoring `OVERRIDE_TYPE_IDX > FORCE_TYPE_IDX > OVER_TYPE_IDX` precedence before falling back
+/// to dynamic/script slots so forced dry weather is not poisoned by a stale rainy or foggy cycle.
+pub(super) fn is_raining_or_foggy_effective(base: usize) -> bool {
+    if base == 0 || crate::title::BUILD != IMAGE {
+        return false;
+    }
+    // SAFETY: verified build image mapped at `base`; globals are aligned 4-byte scalars.
+    let (fx, raw) = unsafe {
+        (
+            f32::from_bits(word(base + RAIN_FX_OVERRIDE)),
+            [
+                word(base + OVERRIDE_TYPE_IDX) as i32,
+                word(base + FORCE_TYPE_IDX) as i32,
+                word(base + OVER_TYPE_IDX) as i32,
+                word(base + SCRIPT_TRANS_PREV) as i32,
+                word(base + SCRIPT_TRANS_NEXT) as i32,
+                word(base + PREV_TYPE_IDX) as i32,
+                word(base + NEXT_TYPE_IDX) as i32,
+            ],
+        )
+    };
+    let active = effective_weather_slots(raw);
+    if is_raining_slots(base, fx, active) {
+        return true;
+    }
+    // SAFETY: verified build image mapped at `base`.
+    let (count, table) = unsafe { (word(base + WEATHER_TYPE_COUNT), pointer(base + WEATHER_TYPES_PTR)) };
+    thread_local! {
+        static FOGGY_EFFECTIVE: std::cell::Cell<((usize, u32, [i32; 7]), bool)> = const { std::cell::Cell::new(((0, 0, [-1; 7]), false)) };
+    }
+    if table == 0 || count == 0 || count > MAX_TYPES || !table.is_multiple_of(align_of::<AtomicUsize>()) {
+        FOGGY_EFFECTIVE.set(((0, 0, [-1; 7]), false));
+        return false;
+    }
+    let key = (table, count, active);
+    let (cached_key, cached_foggy) = FOGGY_EFFECTIVE.get();
+    if cached_key == key {
+        return cached_foggy;
+    }
+    let foggy = active
+        .into_iter()
+        .filter_map(|idx| usize::try_from(idx).ok().filter(|&i| i < count as usize))
+        .any(|i| safe_kind(table, i).is_some_and(is_foggy_kind));
+    FOGGY_EFFECTIVE.set((key, foggy));
     foggy
 }
 
@@ -1379,5 +1444,20 @@ mod tests {
         cache.clear();
         assert!(cache.check(types.table, 8, true));
         assert_eq!(cache.probes, before_clear + 1);
+    }
+
+    #[test]
+    fn effective_weather_slots_honors_override_and_force_precedence() {
+        // Override beats force, over, script and rainy dynamic slots.
+        assert_eq!(effective_weather_slots([0, 8, 10, 8, 11, 8, 12]), [0, -1, -1, -1, -1, -1, -1]);
+        // Force beats over and stale rainy dynamic slots.
+        assert_eq!(effective_weather_slots([-1, 0, 8, 10, 11, 8, 12]), [0, -1, -1, -1, -1, -1, -1]);
+        // Over beats dynamic slots.
+        assert_eq!(effective_weather_slots([-1, -1, 1, 8, 10, 8, 12]), [1, -1, -1, -1, -1, -1, -1]);
+        // Without override/force/over, all script and dynamic slots remain active.
+        assert_eq!(effective_weather_slots([-1, -1, -1, 2, 8, 0, 10]), [2, 8, 0, 10, -1, -1, -1]);
+        // Forced rain still reports rainy, and forced sunny clears stale rainy dynamic slots.
+        assert!(!effective_weather_slots([-1, 0, -1, -1, -1, 8, 10]).into_iter().any(is_rainy_base_idx));
+        assert!(effective_weather_slots([-1, 8, -1, -1, -1, 0, 1]).into_iter().any(is_rainy_base_idx));
     }
 }

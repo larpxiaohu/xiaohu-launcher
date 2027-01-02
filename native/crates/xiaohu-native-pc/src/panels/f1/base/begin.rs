@@ -44,6 +44,7 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("map_key_speed", "XIAOHU_NATIVE_KEY_STICK_MENU", &[]),
     ("picture_grade", "XIAOHU_NATIVE_PICTURE_GRADE", &[]),
     ("deband", "XIAOHU_NATIVE_DEBAND", &[]),
+    ("far_car_shadows", crate::engine::mends::FAR_CAR_SHADOWS, &[]),
     ("fg_backend", "XIAOHU_NATIVE_FG_BACKEND", &[("auto", ""), ("ngx", ""), ("xiaohu-native", "ngx")]),
 ];
 
@@ -196,7 +197,7 @@ const CHOOSE_PROGRAMS: [&str; 8] = [
 /// "Better light without ray tracing" is with them so that either choice of the player's is kept, and is on by itself once
 /// `crate::engine::parts::RAYLESS_LIGHT_BY_ITSELF` says so: not yet.
 ///
-/// "Extra fps" since 4.3.1, with "Fastest" ([`extra_by_itself`]).
+/// "Extra fps" since 4.3.1, with "Faster" since 4.3.3 ("Fastest" until 4.3.2), on NVIDIA's cards alone ([`extra_by_itself`]).
 ///
 /// "Reflex timing" since 4.3.1, with "More fps" on NVIDIA's cards.
 pub(crate) const BY_THEMSELVES: [&str; 8] = ["more_shaders", "faster_rays", "shorter_waits", "light_halves", SIMPLER, RAYLESS, super::extra_fps::ROW, TIMING];
@@ -230,10 +231,14 @@ fn simpler_by_itself(preset: Option<&str>, farther: bool) -> bool {
     !farther && !preset.is_some_and(|name| ["veryhigh", "max", "pro", "photo"].contains(&name.trim()))
 }
 
-/// Whether "Extra fps" is on where nobody chose: on every card, but not for who chose the best picture or more of what is far, as [`simpler_by_itself`] has it.
-/// Known once [`before_settings`] has read what the player has.
+/// Whether "Extra fps" is on where nobody chose: on NVIDIA's cards alone (on others "Faster" does nothing), and not for who chose the best picture or more of
+/// what is far, as [`simpler_by_itself`] has it. Known once [`before_settings`] has read what the player has.
 pub(super) fn extra_by_itself() -> bool {
-    super::extra_fps::BY_ITSELF && SIMPLER_HERE.load(Relaxed)
+    extra_by_itself_on(nvidia_draws(), SIMPLER_HERE.load(Relaxed))
+}
+
+fn extra_by_itself_on(nvidia: bool, simpler: bool) -> bool {
+    nvidia && super::extra_fps::BY_ITSELF && simpler
 }
 
 /// What [`is_by_itself`] goes by.
@@ -256,7 +261,7 @@ fn is_by_itself(row: &str, here: Here) -> bool {
         "light_halves" => crate::engine::light_halves::BY_ITSELF,
         RAYLESS => crate::engine::parts::RAYLESS_LIGHT_BY_ITSELF,
         SIMPLER => SIMPLER_HERE.load(Relaxed),
-        super::extra_fps::ROW => extra_by_itself(),
+        super::extra_fps::ROW => extra_by_itself_on(here.nvidia, SIMPLER_HERE.load(Relaxed)),
         TIMING => here.nvidia,
         _ => false,
     }
@@ -339,6 +344,17 @@ pub(crate) fn before_compiling(settings: &Path) {
         let limited = effective_card_memory(there.memory, std::env::var("XIAOHU_NATIVE_CARD_BUDGET_MB").ok().as_deref());
         if saves_wider(own_word(CARD_SET), there.card.as_deref(), limited) {
             give(NORMALS, "1", WIDER_WHY);
+        }
+    }
+    if xiaohu_native_core::switch::on(FULL_CARD_1440P)
+        && !sixty_will_count(settings)
+        && crate::render::limit::eight_gb_pack_word() != Some(false)
+        && own_word(CARD_SET) != Some(false)
+    {
+        let there = crate::settings::before_load(settings, |_| false);
+        let limited = effective_card_memory(there.memory, std::env::var("XIAOHU_NATIVE_CARD_BUDGET_MB").ok().as_deref());
+        if fills_the_card_1440p(there.card.as_deref(), limited, there.output, there.scale, there.rays) {
+            give(NORMALS, "1", FULL_CARD_1440P_WHY);
         }
     }
     if !crate::settings::has_rays(settings) || sixty_takes_the_rays(settings) {
@@ -559,6 +575,17 @@ pub(super) const EIGHT_GB_PACK_VARS: [(&str, &str); 5] = [
 ];
 /// From so many points a frame on, 3440x1440 whole among them: the same number as the menu's notice for such a card has (`fits.rs`).
 const MANY_POINTS: f64 = 4_500_000.0;
+/// `XIAOHU_NATIVE_FULL_CARD_1440P=1` (off by default): lowers the 10–12 GB ray-traced full-card threshold from `4.5M` points
+/// (`3440x1440` native) to `3.5M` (`2560x1440` native DLAA = `3.69M`, staying above 1440p Quality `1.64M`) and turns on only the
+/// zero-visual-loss memory savers (`CARD_SET`, `FIXED_ROOM_SMALL`, `KEPT_BY_ROOM`, `SMALL_ONES`, `SPARSE_FRAMES_COPY`,
+/// `SPACE_AHEAD_GO_BACK`, `SHOWN_IN_ONE` without FG) plus `NGX_PRIORITY` so DLAA's ~440 MiB stays resident above cold files.
+pub(super) const FULL_CARD_1440P: &str = "XIAOHU_NATIVE_FULL_CARD_1440P";
+pub(super) const FULL_CARD_1440P_WHY: &str = "1440p native ray-traced zero-loss memory savings on a 10 to 12 GB card";
+/// Covers 2560x1440 native (`3,686,400` points) while staying above 1440p Quality (`1,638,720`) and 1080p native (`2,073,600`).
+const MANY_POINTS_1440P: f64 = 3_500_000.0;
+/// Zero-visual-loss subset of [`FULL_CARD`] (omits `VRAM_HEADROOM` so shown textures keep full mip detail).
+pub(super) const FULL_CARD_LOSSLESS: [&str; 3] = ["XIAOHU_NATIVE_CARD_SET", "XIAOHU_NATIVE_FIXED_ROOM_SMALL", "XIAOHU_NATIVE_KEPT_BY_ROOM"];
+pub(super) const NGX_PRIORITY: &str = "XIAOHU_NATIVE_NGX_PRIORITY";
 
 /// Effective card memory taking `XIAOHU_NATIVE_CARD_BUDGET_MB` into account for early startup checks.
 pub(super) fn effective_card_memory(memory: u64, budget_mb: Option<&str>) -> u64 {
@@ -589,6 +616,13 @@ pub(super) fn fills_the_card(card: Option<&str>, memory: u64, output: Option<(u3
     let points = output.map_or(0.0, |(w, h)| f64::from(w) * f64::from(h)) * scale.unwrap_or(0.0).clamp(0.0, 1.0).powi(2);
     let nvidias = card.is_some_and(|name| ["NVIDIA", "GeForce"].iter().any(|word| name.contains(word)));
     nvidias && rays && (9 << 30..25 << 29).contains(&memory) && points >= MANY_POINTS
+}
+
+/// As [`fills_the_card`], from [`MANY_POINTS_1440P`] (`2560x1440` native) on.
+pub(super) fn fills_the_card_1440p(card: Option<&str>, memory: u64, output: Option<(u32, u32)>, scale: Option<f64>, rays: bool) -> bool {
+    let points = output.map_or(0.0, |(w, h)| f64::from(w) * f64::from(h)) * scale.unwrap_or(0.0).clamp(0.0, 1.0).powi(2);
+    let nvidias = card.is_some_and(|name| ["NVIDIA", "GeForce"].iter().any(|word| name.contains(word)));
+    nvidias && rays && (9 << 30..25 << 29).contains(&memory) && points >= MANY_POINTS_1440P
 }
 
 /// `XIAOHU_NATIVE_TEN_GB_SAVES=1` (off by itself): one of NVIDIA's cards sold with 10 or 11 GB (RTX 3080, 2080 Ti) gets [`FULL_CARD`] and [`SMALL_ONES`] at
@@ -662,7 +696,7 @@ pub(crate) fn before_settings(settings: &Path) {
             match beside {
                 Beside::NotThere => {}
                 Beside::GoesOn => tracing::info!(
-                    "menu: 60 fps: Ray Reconstruction is on. With ray tracing it makes the pictures in place of DLSS model K and takes about 1 to 3 ms of each frame more at 2560x1440 on an RTX 4070 or 5070 and faster ones, more on smaller ones (F1 > Picture > Ray Reconstruction, or XIAOHU_NATIVE_FPS60_RR_RESTS=1: it rests)"
+                    "menu: 60 fps: Ray Reconstruction is on. With ray tracing it makes the pictures in place of DLSS model K and takes about 4 ms a frame more at 2560x1440 on an RTX 4070 (51 instead of 64 fps with DLSS Quality, 58 with Balanced), more on smaller cards (F1 > Picture > Ray Reconstruction, or XIAOHU_NATIVE_FPS60_RR_RESTS=1: it rests)"
                 ),
                 Beside::Rests if his.contains(&RECONSTRUCTION) => {}
                 Beside::Rests => give(RECONSTRUCTION, "0", "60 fps, and Ray Reconstruction rests"),
@@ -783,28 +817,37 @@ fn write(settings: &Path, kept: &BTreeMap<String, String>) {
 /// The last run had the title's compute beside its draws, more detail far away or the lighting on two threads (`crate::engine::threads_async`), and was cut
 /// short. Whether that was why or not, its row is off from here on, in the file too, until the player turns it on again. (What somebody says outside goes before the row, as ever.)
 fn off_after_a_bad_end(settings: &Path, kept: &mut BTreeMap<String, String>) {
-    use crate::engine::threads_async::{FAR_DETAIL, LIGHT_HALVES, are_left_out, ended_badly};
+    use crate::engine::threads_async::{FAR_DETAIL, INTEL_TRY, LIGHT_HALVES, are_left_out, ended_badly};
     let rows = ended_badly(settings);
     if rows.is_empty() {
         return;
     }
-    let off = || rows.iter().map(|row| ((*row).to_owned(), "0".to_owned()));
-    kept.extend(off());
-    for &row in &rows {
-        let (had, name) = match row {
-            FAR_DETAIL => ("more detail far away", "More detail far away"),
-            LIGHT_HALVES => ("the lighting on two threads", "Lighting on two threads"),
-            _ => ("the game's compute beside its draws", "Light beside drawing"),
-        };
-        tracing::warn!("menu: the last run had {had} and did not end well: the row \"{name}\" is off until somebody turns it on again");
+    if rows.contains(&INTEL_TRY) {
+        crate::settings::note_lost_intel_try(settings);
+        tracing::warn!(
+            "menu: the last run had Intel hybrid thread placement on by itself and did not end well: it stays off for this version (XIAOHU_NATIVE_INTEL_TRY=1: turn it back on)"
+        );
     }
-    match super::super::menu_file(settings) {
-        Ok(mut file) => {
-            file.extend(off());
-            write(settings, &file);
+    let menu_rows: Vec<&'static str> = rows.iter().copied().filter(|&row| row != INTEL_TRY).collect();
+    if !menu_rows.is_empty() {
+        let off = || menu_rows.iter().map(|row| ((*row).to_owned(), "0".to_owned()));
+        kept.extend(off());
+        for &row in &menu_rows {
+            let (had, name) = match row {
+                FAR_DETAIL => ("more detail far away", "More detail far away"),
+                LIGHT_HALVES => ("the lighting on two threads", "Lighting on two threads"),
+                _ => ("the game's compute beside its draws", "Light beside drawing"),
+            };
+            tracing::warn!("menu: the last run had {had} and did not end well: the row \"{name}\" is off until somebody turns it on again");
         }
-        // (It must not be written over then.)
-        Err(why) => tracing::warn!("menu: its file cannot be read, so the row is off for this start alone: {why}"),
+        match super::super::menu_file(settings) {
+            Ok(mut file) => {
+                file.extend(off());
+                write(settings, &file);
+            }
+            // (It must not be written over then.)
+            Err(why) => tracing::warn!("menu: its file cannot be read, so the row is off for this start alone: {why}"),
+        }
     }
     are_left_out(rows);
 }
@@ -837,6 +880,13 @@ fn today(kept: &mut BTreeMap<String, String>) -> bool {
 pub(crate) fn rows(settings: &Path) {
     let mut kept = with_todays_names(settings, super::super::menu_values(settings));
     off_after_a_bad_end(settings, &mut kept);
+    if !cfg!(test) && crate::settings::was_lost_intel_try_at(settings) {
+        give(
+            xiaohu_native_core::processors::INTEL_TRY_SWITCH,
+            "0",
+            "Intel hybrid thread placement went off after a run of this version did not end well",
+        );
+    }
     let mods = super::super::mods_of(&kept);
     crate::engine::threads_async::beside_mods(mods.plain || mods.vise);
     // (What the player has in Classic, where this menu's file says nothing. It stays out of that file.)
@@ -1050,6 +1100,11 @@ mod tests {
         }
         assert_eq!(start("language = de\nlight_halves = 1\n"), ["", "", "de"]);
         assert_eq!(menu_values(&settings).get(LIGHT_HALVES).map(String::as_str), Some("1"), "once");
+        // Automatic Intel hybrid placement records lost-intel.txt without writing an unknown row into menu_style.ini.
+        notes(&at, &[crate::engine::threads_async::INTEL_TRY]).unwrap();
+        assert_eq!(start("language = de\n"), ["", "", "de"]);
+        assert!(crate::settings::was_lost_intel_try_at(&settings));
+        assert!(!menu_values(&settings).contains_key(crate::engine::threads_async::INTEL_TRY));
         std::fs::remove_dir_all(&at).unwrap();
     }
 
@@ -1113,14 +1168,17 @@ mod tests {
             // (With every card: what it brings runs only where ray tracing is off.)
             assert_eq!(is_by_itself(RAYLESS, here), crate::engine::parts::RAYLESS_LIGHT_BY_ITSELF);
             assert_eq!(is_by_itself(TIMING, here), here.nvidia);
+            assert_eq!(is_by_itself(super::super::extra_fps::ROW, here), extra_by_itself_on(here.nvidia, SIMPLER_HERE.load(Relaxed)));
             assert!(["second_queue", "far_detail", "leaner_objects", "rt_faster"].iter().all(|row| !is_by_itself(row, here)));
         }
-        // Their rows are Off and On, and name what the parts read.
+        assert_eq!([extra_by_itself_on(true, true), extra_by_itself_on(false, true), extra_by_itself_on(true, false)], [true, false, false]);
+        // Their rows are Off and On, and name what the parts read; each default token exists in its row's values.
         for row in BY_THEMSELVES {
             let of = &super::super::super::extra::STARTS[super::super::super::extra::start(row).unwrap()];
             assert_eq!((of.first, of.values[0].0, of.values[1].0), (variable_of(row), "0", "1"), "{row}");
-            assert_eq!(of.values.last().unwrap().0, value_by_itself(row), "{row}");
+            assert!(of.values.iter().any(|(value, _)| *value == value_by_itself(row)), "{row}");
         }
+        assert_eq!([value_by_itself(super::super::extra_fps::ROW), value_by_itself(SIMPLER)], ["1", "2"]);
     }
 
     /// "Small things sooner" is on where nobody chose, but not for who wants the best picture or more of what is far.

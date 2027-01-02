@@ -32,7 +32,7 @@ $wantFns = @(
     'Invoke-PrepareAndApplyUpdate',
     'Get-UpdateSourceList', 'Invoke-UpdateSourceRequest', 'Read-UpdateSource', 'New-UpdateSourceOffer', 'Get-UpdateSourceAnswer',
     'Get-UpdateSourceKept', 'Set-UpdateSourceKept', 'Invoke-CheckUpdateSources', 'Invoke-PrepareAndApplyUpdateOffers',
-    'Test-ShouldAutoCheckUpdate', 'Get-UpdateCheckStamp', 'Read-LauncherIni', 'Write-LauncherIni', 'Write-AtomicUtf8File',
+    'Test-ShouldAutoCheckUpdate', 'Set-LastUpdateCheckUtc', 'Get-UpdateCheckStamp', 'Get-UpdateOfferTitle', 'Test-UpdateOfferDismissed', 'Read-LauncherIni', 'Write-LauncherIni', 'Write-AtomicUtf8File',
     'Clear-UpdateUnfinished', 'Install-UpdateFiles', 'Get-DroppedShaderFiles', 'Get-StrayCameraSuiteSource', 'Read-ReleaseManifestEntries',
     'Test-ExtractedManifestHashes', 'Test-IsProtectedUserDataPath', 'Test-IsDeferredUpdatePath', 'Get-UpdateApplyPlan',
     'Expand-UpdateZipSafely', 'New-UpdateSwapHelperCmd'
@@ -42,9 +42,9 @@ foreach ($stmt in $ast.EndBlock.Statements) {
         . ([scriptblock]::Create($stmt.Extent.Text))
     }
     # The list as it is shipped, and its time limit.
-    if ($stmt -is [Management.Automation.Language.AssignmentStatementAst] -and $stmt.Left.Extent.Text -in '$UpdateSources', '$UpdateSourceTimeoutMs') { . ([scriptblock]::Create($stmt.Extent.Text)) }
+    if ($stmt -is [Management.Automation.Language.AssignmentStatementAst] -and $stmt.Left.Extent.Text -in '$UpdateSources', '$UpdateSourceTimeoutMs', '$UpdateCheckCooldownMinutes', '$UpdateCheckHourlyMinutes', '$UpdateAutoTimeoutMs') { . ([scriptblock]::Create($stmt.Extent.Text)) }
 }
-$UpdateCheckIniKey = 'update_last_check_utc'; $UpdateCheckIntervalHours = 24.0; $IniName = 'launcher.ini'; $CameraSuiteFolder = 'camera-suite'
+$UpdateCheckIniKey = 'update_last_check_utc'; $CameraSuiteCheckIniKey = 'camera_suite_last_check_utc'; $UpdateCheckIntervalHours = 24.0; $IniName = 'launcher.ini'; $CameraSuiteFolder = 'camera-suite'
 $script:ReadOnlyMode = $false
 
 # 1. GitHub API HTTP 403 rate limit -> automatic /releases/latest redirect fallback
@@ -216,7 +216,9 @@ $srv = [PowerShell]::Create()
             try {
                 if ($head -match '^\w+ /good') { $Seen.Head = $head; & $send "HTTP/1.1 200 OK`r`nContent-Length: 2`r`nConnection: close`r`n`r`n{}" }
                 elseif ($head -match '^\w+ /gone') { & $send "HTTP/1.1 404 Not Found`r`nContent-Length: 0`r`nConnection: close`r`n`r`n" }
+                elseif ($head -match '^\w+ /limit') { & $send "HTTP/1.1 403 Forbidden`r`nContent-Length: 0`r`nConnection: close`r`n`r`n" }
                 elseif ($head -match '^\w+ /away') { & $send "HTTP/1.1 302 Found`r`nLocation: https://evil.example.invalid/`r`nContent-Length: 0`r`nConnection: close`r`n`r`n" }
+                elseif ($head -match '^\w+ /latest') { & $send "HTTP/1.1 302 Found`r`nLocation: https://github.com/larpxiaohu/xiaohu-launcher/releases/tag/v4.9.9`r`nContent-Length: 0`r`nConnection: close`r`n`r`n" }
                 elseif ($head -match '^\w+ /drip') { & $send $open; for ($i = 0; $i -lt 100 -and -not $Seen.Stop; $i++) { & $send ' '; Start-Sleep -Milliseconds 100 } }
                 elseif ($head -match '^\w+ /flood') { & $send $open; $x = 'x' * 60000; for ($i = 0; $i -lt 2000 -and -not $Seen.Stop; $i++) { & $send $x } }
                 else { for ($i = 0; $i -lt 40 -and -not $Seen.Stop; $i++) { Start-Sleep -Milliseconds 100 } }
@@ -235,6 +237,14 @@ try {
     $r = & $req 'flood' 5000; Say (-not $r.Ok -and $r.Error -match 'too much') "an answer without end is cut off ($($took.flood) ms)"
     $r = & $req 'drip' 1000; Say (-not $r.Ok -and $took.drip -lt 3000) "a host that sends a letter now and then is left after the time limit of 1000 ms ($($took.drip) ms)"
     $r = & $req 'mute' 1000; Say (-not $r.Ok -and $took.mute -lt 3000) "a host that says nothing is left after the time limit of 1000 ms ($($took.mute) ms)"
+    $r403 = Invoke-UpdateHttpGetText -Url "http://127.0.0.1:$port/limit" -TimeoutMs 5000
+    Say (-not $r403.Ok -and $r403.StatusCode -eq 403 -and -not $r403.Offline) 'Invoke-UpdateHttpGetText unwraps HTTP 403 WebException instead of reporting offline'
+    $rRed = Resolve-LatestReleaseByRedirect -LatestPageUrl "http://127.0.0.1:$port/latest" -TimeoutMs 5000
+    Say ($rRed.Ok -and $rRed.Tag -ceq 'v4.9.9') 'Resolve-LatestReleaseByRedirect resolves HTTP 302 Location tag over real HTTP'
+    $rFb = Invoke-CheckReleaseUpdate -LocalVersion '4.3.3' -ApiUrl "http://127.0.0.1:$port/limit" -LatestPageUrl "http://127.0.0.1:$port/latest"
+    Say ($rFb.Ok -and $rFb.HasUpdate -and $rFb.ViaRedirect -and $rFb.RemoteVersion -ceq '4.9.9') 'Invoke-CheckReleaseUpdate falls back to /releases/latest on real HTTP 403'
+    $cw = [Diagnostics.Stopwatch]::StartNew(); $rMute = Invoke-UpdateHttpGetText -Url "http://127.0.0.1:$port/mute" -TimeoutMs 400
+    Say (-not $rMute.Ok -and $rMute.Offline -and $cw.ElapsedMilliseconds -lt 2500) "Invoke-UpdateHttpGetText aborts silent host after timeout ($($cw.ElapsedMilliseconds) ms)"
 } finally { $seen.Stop = $true; [void]$run.AsyncWaitHandle.WaitOne(6000); $listener.Stop(); $srv.Dispose() }
 
 # A home in false hands: it can shout a high number, but what it hands out is refused and the package of the other home goes in.
@@ -282,7 +292,7 @@ if ($kg) {
 # 5. All 11 launcher locales carry every launcher.update.* key with matching placeholders
 $locDir = Join-Path $repo 'locales'
 if ([IO.Directory]::Exists($locDir)) {
-    $wantKeys = @('launcher.update.open_page', 'launcher.update.title_scanner', 'launcher.update.scanner_took', 'launcher.update.fallback_fail', 'launcher.update.via_redirect')
+    $wantKeys = @('launcher.update.open_page', 'launcher.update.title_scanner', 'launcher.update.scanner_took', 'launcher.update.fallback_fail', 'launcher.update.via_redirect', 'launcher.ui.update_prompt', 'launcher.new.frame.update.prompt', 'launcher.new.frame.update.now', 'launcher.new.frame.update.later')
     $marks = { param([string]$s) (@([regex]::Matches($s, '\{\d\}') | ForEach-Object { $_.Value } | Sort-Object -Unique)) -join '' }
     $enObj = ([IO.File]::ReadAllText((Join-Path $locDir 'en.json'), [Text.Encoding]::UTF8)) | ConvertFrom-Json
     $enMap = @{}
@@ -298,6 +308,41 @@ if ([IO.Directory]::Exists($locDir)) {
         }
     }
     Say ($badLocs.Count -eq 0) "all 11 locales carry all $($wantKeys.Count) launcher.update.* keys with matching placeholders$(if ($badLocs.Count) { ": $($badLocs -join ', ')" })"
+}
+
+# 7. Every-start 10-minute cooldown, hourly check, unwritable launcher.ini fallback, prompt title, per-session Later dismissal.
+$tBase = [DateTime]::SpecifyKind([DateTime]::new(2027, 1, 2, 14, 0, 0), [DateTimeKind]::Utc)
+$cdDir = Join-Path $Work ('upd-cd-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+[void][IO.Directory]::CreateDirectory($cdDir)
+try {
+    Say ($UpdateCheckCooldownMinutes -eq 10.0 -and $UpdateCheckHourlyMinutes -eq 60.0 -and $UpdateAutoTimeoutMs -gt 0 -and $UpdateAutoTimeoutMs -le 8000) "shipped intervals and auto timeout are 10m / 60m / ${UpdateAutoTimeoutMs}ms"
+    $null = Set-LastUpdateCheckUtc $cdDir $tBase
+    $iniCd = Read-LauncherIni $cdDir
+    $skip3m = -not (Test-ShouldAutoCheckUpdate $iniCd $tBase.AddMinutes(3))
+    $run11m = Test-ShouldAutoCheckUpdate $iniCd $tBase.AddMinutes(11)
+    $null = Set-LastUpdateCheckUtc $cdDir $tBase $CameraSuiteCheckIniKey
+    $dailyStill = (-not (Test-ShouldAutoCheckUpdate (Read-LauncherIni $cdDir) $tBase.AddHours(3) $CameraSuiteCheckIniKey)) -and (Test-ShouldAutoCheckUpdate (Read-LauncherIni $cdDir) $tBase.AddHours(25) $CameraSuiteCheckIniKey)
+    Say ($skip3m -and $run11m -and $dailyStill) 'startup check rests 10 min (not 24h) while daily camera-suite key stays 24h'
+
+    # Hourly check + unwritable/read-only launcher.ini: in-memory timestamp still throttles hourly ticks and unread ini still checks on startup.
+    $hrSkip = -not (Test-ShouldAutoCheckUpdate $iniCd $tBase.AddMinutes(30) $UpdateCheckIniKey $UpdateCheckHourlyMinutes $tBase)
+    $hrDue = Test-ShouldAutoCheckUpdate $iniCd $tBase.AddMinutes(61) $UpdateCheckIniKey $UpdateCheckHourlyMinutes $tBase
+    $iniRoPath = Join-Path $cdDir $IniName
+    [IO.File]::SetAttributes($iniRoPath, [IO.FileAttributes]::ReadOnly)
+    $roCaught = $false
+    try { $null = Set-LastUpdateCheckUtc $cdDir $tBase.AddMinutes(15) } catch { $roCaught = $true }
+    [IO.File]::SetAttributes($iniRoPath, [IO.FileAttributes]::Normal)
+    $memGuardsRo = (-not (Test-ShouldAutoCheckUpdate $iniCd $tBase.AddMinutes(40) $UpdateCheckIniKey $UpdateCheckHourlyMinutes $tBase.AddMinutes(15))) -and (Test-ShouldAutoCheckUpdate @{ '?unread' = '1' } $tBase.AddMinutes(15))
+    Say ($hrSkip -and $hrDue -and $roCaught -and $memGuardsRo) 'hourly interval respects 60 min and falls back to in-memory timestamp when launcher.ini is read-only'
+
+    # Waiting update stamp + prompt text + per-session Later dismissal.
+    $stSame = Get-UpdateCheckStamp @{ Ok = $true; HasUpdate = $false } $tBase
+    $stNew = Get-UpdateCheckStamp @{ Ok = $true; HasUpdate = $true } $tBase
+    $nextStartAfterLater = Test-ShouldAutoCheckUpdate @{ $UpdateCheckIniKey = $stNew.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } $tBase.AddMinutes(2)
+    $nextStartSame = Test-ShouldAutoCheckUpdate @{ $UpdateCheckIniKey = $stSame.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } $tBase.AddMinutes(2)
+    Say ($nextStartAfterLater -and (-not $nextStartSame) -and (Get-UpdateOfferTitle '4.3.4') -ceq 'Xiaohu 4.3.4 is out. Download now?' -and (Get-UpdateOfferTitle 'v4.3.4') -ceq 'Xiaohu 4.3.4 is out. Download now?' -and (Test-UpdateOfferDismissed '4.3.4' '4.3.4') -and (-not (Test-UpdateOfferDismissed '4.3.4' '4.3.5')) -and (-not (Test-UpdateOfferDismissed '' '4.3.4'))) 'prompt wording, Later dismissal for current session only, and next-start re-offer work'
+} finally {
+    if ([IO.Directory]::Exists($cdDir)) { Remove-Item -LiteralPath $cdDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 if ($bad -gt 0) { Write-Host "$bad FAILED"; exit 1 }

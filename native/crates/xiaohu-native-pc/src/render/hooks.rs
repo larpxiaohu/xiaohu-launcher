@@ -450,8 +450,13 @@ extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
         // (Where something stood between all the same, ours ends at that change of kind.)
         let change = if which == 2 { change_of_kind(first, second as u32) } else { None };
         let goes_on = if change.is_some_and(ends_at) { 0 } else { lists_go_on() };
-        let waited_for = ends_there(which, crate::engine::threads_async::kept(), goes_on, change.is_some());
+        let beside = crate::engine::threads_async::kept();
+        let over_notes = which == 4 && crate::engine::parts::LISTS_OVER_NOTES.on();
+        let waited_for = ends_there_with(which, beside, goes_on, change.is_some(), over_notes);
         if matches!(which, 2 | 4) && !waited_for {
+            if which == 4 && beside && goes_on == 3 && over_notes {
+                NOTES_KEPT.fetch_add(1, Relaxed);
+            }
             // SAFETY: a call of the engine's with a context this thread has.
             unsafe { r.goes_on(which == 2, change) };
         } else {
@@ -501,13 +506,27 @@ pub(super) fn is_another(now: u32, kind: u32) -> bool {
 }
 
 /// Whether our list ends where the engine closes its own for one of another kind (`which` 2; `parts`: whether that is one, [`change_of_kind`]), or has a word written for the processor
-/// (4) with queues of the card's `beside` the draws. `goes_on`: [`lists_go_on`].
-pub(super) fn ends_there(which: u32, beside: bool, goes_on: u8, parts: bool) -> bool {
+/// (4) with queues of the card's `beside` the draws. `goes_on`: [`lists_go_on`]. `over_notes`: [`crate::engine::parts::LISTS_OVER_NOTES`] lets `goes_on == 3` (which holds
+/// signals and batch ends until our list has run) also stay open across `which == 4` (`Order::Note`, CPU-only 32-bit progress notes written in `Submission::land()`).
+pub(super) fn ends_there_with(which: u32, beside: bool, goes_on: u8, parts: bool, over_notes: bool) -> bool {
     match which {
         2 => parts && goes_on == 0,
-        4 => beside && goes_on != 2,
+        4 => beside && goes_on != 2 && !(over_notes && goes_on == 3),
         _ => false,
     }
+}
+
+#[cfg(test)]
+pub(super) fn ends_there(which: u32, beside: bool, goes_on: u8, parts: bool) -> bool {
+    ends_there_with(which, beside, goes_on, parts, false)
+}
+
+/// How many mid-segment graphics list ends at `which == 4` (`Order::Note`) were spared by [`crate::engine::parts::LISTS_OVER_NOTES`] since the last log line.
+static NOTES_KEPT: AtomicU64 = AtomicU64::new(0);
+
+fn notes_kept_line() -> Option<String> {
+    let n = NOTES_KEPT.swap(0, Relaxed);
+    (n > 0).then(|| format!("lists over processor notes: {n} mid-segment ends spared (XIAOHU_NATIVE_PC_LISTS_OVER_NOTES=0: end)"))
 }
 
 /// `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=1` (`3` by itself, `0`: not): with the title's compute on queues of its own, too, our lists go on where the
@@ -1444,6 +1463,18 @@ impl State {
         if let Some(line) = super::renewed::short_leaves_line() {
             tracing::info!("PC renderer: {line}");
         }
+        if let Some(line) = super::renewed::leaf_pixels_line() {
+            tracing::info!("PC renderer: {line}");
+        }
+        if let Some(line) = super::renewed::trunk_dry_line() {
+            tracing::info!("PC renderer: {line}");
+        }
+        if let Some(line) = super::renewed::trunk_far_wind_line() {
+            tracing::info!("PC renderer: {line}");
+        }
+        if let Some(line) = super::renewed::leaf_far_wind_line() {
+            tracing::info!("PC renderer: {line}");
+        }
         stood("the driver");
         if let Some(line) = super::work::line() {
             tracing::info!("PC renderer: {line}");
@@ -1589,19 +1620,31 @@ fn others_lines() {
         ("body detail at speed", crate::engine::body_detail::speed_line),
         ("the light caches", crate::engine::probe_rest::line),
         ("the light caches' change checks", super::gi_pace::line),
+        ("light cache spread", super::gi_pace::spread_line),
         ("the light of the place", crate::engine::probe_rest::place_line),
         ("the light around", crate::engine::gather_rest::line),
         ("gather_drive", crate::engine::gather_rest::drive_line),
         ("gather_pace", crate::engine::gather_rest::pace_line),
+        ("gather_1440_rest", crate::engine::gather_rest::gather_1440_line),
+        ("gather_wide_rest", crate::engine::gather_rest::wide_rest_line),
+        ("gather_rest_rr", crate::engine::gather_rest::rr_line),
+        ("gather_rest_dead", super::gather_rest::dead_line),
+        ("gather_quarter", super::gather_quarter::line),
+        ("gather_active_fast", super::gather_fast::line),
         ("the reflections", crate::engine::mirror_rest::line),
         ("mirror_drive", crate::engine::mirror_rest::drive_line),
         ("mirror_turn", crate::engine::mirror_rest::turn_line),
+        ("mirror_wide", crate::engine::mirror_rest::wide_line),
+        ("the reflections' fast resolve", super::mirror_rest::resolve_fast_line),
+        ("rested opaque reflection dead chain", super::mirror_rest::dead_line),
         ("dry reflections at speed", crate::engine::mirror_rest::dry_speed_line),
         ("sky with rest", crate::engine::gather_rest::sky_with_rest_line),
         ("reflection rays", crate::engine::refl_rays::line),
         ("reflection depth", super::reflection_depth::line),
         ("the light on glass and smoke", super::smoke_light::line),
         ("the fog", crate::engine::fog_rest::line),
+        ("the fog's fast carry", super::fog_rest::carry_fast_line),
+        ("fog march at native size", crate::settings::fog_cap::line),
         ("the sky", crate::engine::sky_rest::line),
         ("the weather", crate::engine::weather_told::line),
         ("the lamps' maps", crate::engine::lamp_budget::line),
@@ -1610,11 +1653,14 @@ fn others_lines() {
         ("lazy meshlet culling", crate::engine::meshlet_cull_lazy::line),
         ("face and cloth networks", crate::engine::face_reach::line),
         ("faces at speed", crate::engine::face_reach::speed_line),
+        ("faces off-screen", crate::engine::face_reach::offscreen_line),
         ("the beats", crate::engine::beats::line),
+        ("beats balance", crate::engine::beats::balance_line),
         ("the sun's far maps", crate::engine::cascade_rest::line),
         ("what was hidden", super::history_rest::line),
         ("the far lights' shadows without rays", super::far_lit::line),
         ("the reflections without rays", super::rayless_refl::line),
+        ("rested ray hit shading and bins", super::rested_hit_bins::line),
         ("the probes' shine without rays", super::probes_shine::line),
         ("sky shade without rays", super::recorder::estimate::sky_shade_line),
         ("the alpha light volume without rays", super::alpha_gi_rest::line),
@@ -1624,15 +1670,33 @@ fn others_lines() {
         ("the enlarged depth", super::light::line),
         ("the colour tables", super::tables_rest::line),
         ("the exposure and local contrast", super::exposure_rest::line),
+        ("the exposure's picture", super::exposure_direct::line),
         ("what is hidden", crate::engine::hidden_wide::line),
         ("the sun's shadows", crate::engine::sun_form::line),
+        ("the sun's shadow", crate::engine::sun_every_other::line),
         ("the sun's tiles", super::sun_chequered::line),
+        ("the local-exposure brightness grid", super::bilateral_grid::line),
+        ("the sun's tiled queue", super::sun_tiled_queue::line),
+        ("lists over processor notes", notes_kept_line),
+        ("shader bin offsets", super::shader_bins::line),
+        ("screen probes spatial filter", super::spatial_filter::line),
+        ("screen-space bent cones", super::bent_cones::line),
+        ("screen probes eval rays", super::eval_rays::line),
+        ("gi barriers", super::gi_barriers::line),
+        ("the material masks", super::material_masks::line),
+        ("projected decals' classifier", super::proj_decal::line),
+        ("empty indirect draws", super::empty_draw::line),
+        ("alpha transmission blur", super::alpha_blur::line),
         ("the sun's prop culling", super::sun_prop_cull::line),
         ("the lamps' squares", super::recorder::lamp_squares::line),
+        ("tiled lighting without lamps", super::recorder::tiled_nolamp::line),
+        ("the lamps' fast squares", super::recorder::lamp_squares::fast_line),
         ("far trees' shadows", super::shadow_rests::line),
         ("the world's objects", crate::engine::object_room::line),
         ("textures at speed", crate::engine::at_speed::line),
         ("anisotropy at speed", super::samplers::speed_line),
+        ("anisotropy at speed (free)", super::samplers::speed_free_line),
+        ("native samplers", super::samplers::native_line),
         ("mirror decals at speed", super::mirror_decals::line),
         ("post effects at speed", super::post_at_speed::line),
         ("at speed", crate::engine::motion_rest::line),
@@ -1642,6 +1706,7 @@ fn others_lines() {
         ("simpler shadows", crate::engine::shadow_simpler::line),
         ("trees at speed", crate::engine::trees_at_speed::line),
         ("simpler rays", crate::engine::ray_gather::simpler_line),
+        ("ray refit cull", || STATE.get().and_then(|s| s.r.rays.cull_line())),
         ("Reflex", super::reflex::line),
         ("Reflex's frames", super::reflex_frames::line),
         ("Anti-Lag 2", super::antilag::line),

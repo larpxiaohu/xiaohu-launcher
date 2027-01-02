@@ -27,10 +27,76 @@ use std::time::{Duration, Instant};
 
 use super::bedside;
 use super::own_core::Rest;
-use super::parts::{FEW_AWAKE, FEW_LOOK, GAP_AWAKE, LOOK_FREE, LOOK_RESTS, WAKES};
+use super::parts::{FEW_AWAKE, FEW_LOOK, GAP_AWAKE, GPU_BOUND_REST, LOOK_FREE, LOOK_RESTS, WAKES, WORKERS_YIELD_RECORD};
 
 mod few_awake;
 mod look_free;
+
+/// Above twelve processors, lets workers sleep at once while the card holds ticks back (`XIAOHU_NATIVE_PC_GPU_BOUND_REST=1`, off by itself).
+mod gpu_bound_rest {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+    use super::GPU_BOUND_REST;
+
+    /// Pre-tick GPU-wait slack (ms) at or above which workers stop spinning.
+    const REST_FROM_MS: f32 = 4.5;
+    /// Slack (ms) below which workers immediately resume normal spinning (`2.5 ms` hysteresis absorbs the `~1.0-1.5 ms` tick-time delta).
+    const REST_UNDER_MS: f32 = 2.0;
+    /// Sentinel for `SAID[2]` when no Reflex hold reading is active (`None`).
+    const NO_HOLD: u32 = u32::MAX;
+
+    static RESTING: AtomicBool = AtomicBool::new(false);
+    /// Frames rested, total frames seen, and last observed hold in tenths of a millisecond (or [`NO_HOLD`]).
+    static SAID: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(NO_HOLD)];
+
+    #[inline]
+    pub(super) fn resting() -> bool {
+        RESTING.load(Relaxed) && GPU_BOUND_REST.works()
+    }
+
+    pub(super) fn should_rest(was: bool, hold_ms: Option<f32>) -> bool {
+        let Some(hold) = hold_ms.filter(|h| h.is_finite()) else { return false };
+        if was { hold >= REST_UNDER_MS } else { hold >= REST_FROM_MS }
+    }
+
+    pub(super) fn frame() {
+        if !GPU_BOUND_REST.is_in_place() {
+            return;
+        }
+        let hold = crate::render::reflex::holds();
+        let rest = should_rest(RESTING.load(Relaxed), hold);
+        RESTING.store(rest, Relaxed);
+        SAID[0].fetch_add(u32::from(rest), Relaxed);
+        SAID[1].fetch_add(1, Relaxed);
+        let tenths = hold.filter(|h| h.is_finite() && *h >= 0.0).map_or(NO_HOLD, |h| (h * 10.0).round() as u32);
+        SAID[2].store(tenths, Relaxed);
+    }
+
+    pub(super) fn line() -> Option<String> {
+        GPU_BOUND_REST.is_in_place().then(|| {
+            let [rested, all] = [0, 1].map(|n| SAID[n].swap(0, Relaxed));
+            let last = SAID[2].load(Relaxed);
+            let hold = if last == NO_HOLD { "none".to_string() } else { format!("{:.1} ms", f64::from(last) / 10.0) };
+            format!(
+                "gpu bound rest: in {rested} of the last {all} frames the card held ticks (>= {REST_FROM_MS:.1} ms, or >= {REST_UNDER_MS:.1} since) \
+                 and workers slept at once; last hold {hold}"
+            )
+        })
+    }
+
+    pub(super) fn install(said: bool, look_on: bool) {
+        if !GPU_BOUND_REST.wanted() {
+            return;
+        }
+        if said {
+            return GPU_BOUND_REST.is_not("XIAOHU_NATIVE_PC_JOB_LOOK says how they look on");
+        }
+        if !look_on {
+            return GPU_BOUND_REST.is_not("its workers sleep at once as it is");
+        }
+        GPU_BOUND_REST.is_there("its workers sleep at once while the card holds ticks back");
+    }
+}
 
 /// A call in the engine's code, and the function it is to.
 struct Call {
@@ -438,9 +504,11 @@ pub(crate) fn frame(took: Duration) {
     }
 }
 
-/// A frame was shown, of the world's or not: the workers ask whether the processors are full ([`look_free`]).
+/// A frame was shown, of the world's or not: the workers ask whether the processors are full ([`look_free`]) or held by the card (`gpu_bound_rest`).
 pub(crate) fn any_frame() {
     look_free::frame();
+    look_free::quiet_frame();
+    gpu_bound_rest::frame();
 }
 
 /// What the workers did, for the log.
@@ -453,6 +521,8 @@ pub(crate) fn lines() -> Vec<String> {
     };
     lines.extend(few_awake::line());
     lines.extend(look_free::line());
+    lines.extend(look_free::quiet_line());
+    lines.extend(gpu_bound_rest::line());
     // (Where the threads are: a processor of several pieces, and which of them Windows rests.)
     lines.extend(crate::system::cores::line());
     lines
@@ -464,17 +534,44 @@ fn all_of(what: What) -> u64 {
     counts.iter().flat_map(|c| &c.0).map(|turn| turn[what as usize].load(Relaxed)).sum()
 }
 
-/// Look parameters for a worker that found no job: during the gap graph with `GAP_AWAKE` active, stay awake up to `gap_look`
-/// (capped by processor count so spinning workers do not starve other threads on 4 to 8 threads).
+/// Look parameters while recording threads actively record a frame (`WORKERS_YIELD_RECORD`):
+/// - `0` active recorders (simulation / gap): unchanged `base`;
+/// - `1..=3` active recorders: cap to `<= 10 us` and `<= 2` concurrent lookers so bursty jobs keep low latency without burning cores;
+/// - `>= 4` active recorders: sleep at once so the 13 `ABOVE_NORMAL` workers never steal cores or SMT siblings from parallel recording.
 #[inline]
-const fn effective_look(base: Look, full: bool, gap_awake: bool, gap_look: Look) -> Look {
+const fn record_yield_look(base: Look, active_recorders: u32) -> Look {
+    if active_recorders >= 4 {
+        SLEEP_AT_ONCE
+    } else if active_recorders >= 1 {
+        Look {
+            micros: if base.micros < 10 { base.micros } else { 10 },
+            at_once: if base.at_once < 2 { base.at_once } else { 2 },
+        }
+    } else {
+        base
+    }
+}
+
+/// Look parameters for a worker that found no job, combining `GAP_AWAKE`, `look_free`/`gpu_bound_rest`, and `WORKERS_YIELD_RECORD`.
+#[inline]
+const fn effective_look_for(base: Look, full: bool, gap_awake: bool, gap_look: Look, yield_rec: bool, active_recorders: u32) -> Look {
     if gap_awake {
         Look { micros: if base.micros > gap_look.micros { base.micros } else { gap_look.micros }, at_once: gap_look.at_once }
     } else if full {
         SLEEP_AT_ONCE
+    } else if yield_rec {
+        record_yield_look(base, active_recorders)
     } else {
         base
     }
+}
+
+/// Look parameters for a worker that found no job: during the gap graph with `GAP_AWAKE` active, stay awake up to `gap_look`
+/// (capped by processor count so spinning workers do not starve other threads on 4 to 8 threads).
+#[cfg(test)]
+#[inline]
+const fn effective_look(base: Look, full: bool, gap_awake: bool, gap_look: Look) -> Look {
+    effective_look_for(base, full, gap_awake, gap_look, false, 0)
 }
 
 /// In place of the engine's function where a worker asks its own pool.
@@ -489,10 +586,12 @@ unsafe extern "system" fn next(pool: *const Pool) -> usize {
             let gap_awake = GAP_AWAKE.is_in_place() && super::gap::runs_now() && GAP_AWAKE.works();
             let turn = state.now.load(Relaxed);
             let base = state.look(turn);
-            let full = look_free::full();
-            let look = effective_look(base, full, gap_awake, state.gap_look);
+            let full = look_free::full() || look_free::quiet_now() || gpu_bound_rest::resting();
+            let yield_rec = WORKERS_YIELD_RECORD.is_in_place() && WORKERS_YIELD_RECORD.works();
+            let active_recorders = if yield_rec { super::order::recording_active() } else { 0 };
+            let look = effective_look_for(base, full, gap_awake, state.gap_look, yield_rec, active_recorders);
             if look.micros > 0 {
-                let normal_micros = if full { 0 } else { base.micros };
+                let normal_micros = if full { 0 } else if yield_rec { record_yield_look(base, active_recorders).micros } else { base.micros };
                 // SAFETY: as above.
                 MINE.with(|mine| unsafe { look_on(state, look, gap_awake.then_some(normal_micros), pool, take, |what, n| mine.add(turn, what, n)) })
             } else {
@@ -673,8 +772,14 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if LOOK_FREE.wanted() {
             LOOK_FREE.is_not("XIAOHU_NATIVE_PC_JOB_WAKE_GRADED is active");
         }
+        if GPU_BOUND_REST.wanted() {
+            GPU_BOUND_REST.is_not("XIAOHU_NATIVE_PC_JOB_WAKE_GRADED is active");
+        }
         if GAP_AWAKE.wanted() {
             GAP_AWAKE.is_not("XIAOHU_NATIVE_PC_JOB_WAKE_GRADED is active");
+        }
+        if WORKERS_YIELD_RECORD.wanted() {
+            WORKERS_YIELD_RECORD.is_not("XIAOHU_NATIVE_PC_JOB_WAKE_GRADED is active");
         }
         let others = ["XIAOHU_NATIVE_PC_WARM_WAKES", "XIAOHU_NATIVE_PC_JOB_LOOK", "XIAOHU_NATIVE_PC_JOB_TAIL", SLEEP_SMALL];
         for other in others.into_iter().filter(|name| std::env::var_os(name).is_some()) {
@@ -722,7 +827,19 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         }
     }
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
-    look_free::install(said, looks.iter().any(|look| look.micros > 0));
+    let looks_on = looks.iter().any(|look| look.micros > 0);
+    look_free::install(said, looks_on);
+    look_free::quiet_install(said, looks_on);
+    gpu_bound_rest::install(said, looks_on);
+    if WORKERS_YIELD_RECORD.wanted() {
+        if said {
+            WORKERS_YIELD_RECORD.is_not("XIAOHU_NATIVE_PC_JOB_LOOK says how they look on");
+        } else if !looks_on {
+            WORKERS_YIELD_RECORD.is_not("its workers sleep at once as it is");
+        } else {
+            WORKERS_YIELD_RECORD.is_there("its workers yield looking while recording threads run");
+        }
+    }
     let _ = STATE.set(State { by_part, tail_only, ..State::new(base, looks) });
     TAKE.store(base + ASKS.to, Release);
     // SAFETY: by contract; the bytes are compared, and ours take and give what the engine's do.
@@ -978,5 +1095,48 @@ mod tests {
         let job = unsafe { look_on(&state, Look { micros: 60_000, at_once: 2 }, Some(0), &pools[0], take, |_, _| {}) };
         assert_eq!(job, 0);
         assert!(begun.elapsed() < Duration::from_millis(5));
+    }
+
+    #[test]
+    fn gpu_bound_rest_hysteresis_sleeps_when_held_and_resumes_immediately_when_cpu_tight() {
+        // Enters resting only at >= 4.5 ms pre-tick GPU-wait slack.
+        assert_eq!([None, Some(f32::NAN), Some(0.0), Some(2.0), Some(4.4), Some(4.5), Some(12.5)].map(|h| gpu_bound_rest::should_rest(false, h)), [false, false, false, false, false, true, true]);
+        // Once resting, stays asleep down to 2.0 ms (2.5 ms hysteresis band), resuming immediately below 2.0 ms or when Reflex is inactive.
+        assert_eq!([Some(12.5), Some(4.5), Some(2.0), Some(1.9), Some(0.0), None, Some(f32::NAN)].map(|h| gpu_bound_rest::should_rest(true, h)), [true, true, true, false, false, false, false]);
+        // Integrates cleanly with GAP_AWAKE taking precedence over gpu-bound rest.
+        let wide = gap_awake_look(16);
+        assert_eq!(effective_look(USUAL, true, false, wide), SLEEP_AT_ONCE);
+        assert_eq!(effective_look(USUAL, true, true, wide), wide);
+        // Off by default unless explicitly asked for.
+        if std::env::var_os("XIAOHU_NATIVE_PC_GPU_BOUND_REST").is_none() && std::env::var_os("XIAOHU_NATIVE_PC_PARTS").is_none() {
+            gpu_bound_rest::frame();
+            assert!(!gpu_bound_rest::resting() && gpu_bound_rest::line().is_none());
+        }
+    }
+
+    #[test]
+    fn workers_yield_record_throttles_spinning_while_recording_threads_run() {
+        let wide = gap_awake_look(16);
+        let narrow = Look { micros: 5, at_once: 1 };
+        // 0 active recorders: unchanged (full speed for simulation & gap graph).
+        assert_eq!(record_yield_look(USUAL, 0), USUAL);
+        assert_eq!(record_yield_look(narrow, 0), narrow);
+        // 1..=3 active recorders: capped to <= 10 us and <= 2 concurrent lookers without raising a smaller base.
+        for n in 1..=3 {
+            assert_eq!(record_yield_look(USUAL, n), Look { micros: 10, at_once: 2 }, "n={n}");
+            assert_eq!(record_yield_look(narrow, n), narrow, "n={n}");
+        }
+        // >= 4 active recorders: sleep at once so recording threads keep full cores & SMT siblings.
+        for n in [4, 5, 8] {
+            assert_eq!(record_yield_look(USUAL, n), SLEEP_AT_ONCE, "n={n}");
+            assert_eq!(record_yield_look(narrow, n), SLEEP_AT_ONCE, "n={n}");
+        }
+        // GAP_AWAKE and full take precedence; yield_rec == false leaves base untouched.
+        assert_eq!(effective_look_for(USUAL, false, false, wide, false, 8), USUAL);
+        assert_eq!(effective_look_for(USUAL, false, false, wide, true, 0), USUAL);
+        assert_eq!(effective_look_for(USUAL, false, false, wide, true, 2), Look { micros: 10, at_once: 2 });
+        assert_eq!(effective_look_for(USUAL, false, false, wide, true, 4), SLEEP_AT_ONCE);
+        assert_eq!(effective_look_for(USUAL, true, false, wide, true, 0), SLEEP_AT_ONCE);
+        assert_eq!(effective_look_for(USUAL, false, true, wide, true, 6), wide);
     }
 }

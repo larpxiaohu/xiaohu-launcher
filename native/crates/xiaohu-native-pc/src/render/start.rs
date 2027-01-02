@@ -191,7 +191,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     super::rr::raw_is_there(pack.any_raw());
     let most = std::env::var("XIAOHU_NATIVE_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
-    let threads = pipeline_threads(std::env::var("XIAOHU_NATIVE_PC_PIPELINE_THREADS").ok().as_deref(), xiaohu_native_core::processors::usable());
+    let threads = pipeline_threads(std::env::var("XIAOHU_NATIVE_PC_PIPELINE_THREADS").ok().as_deref(), xiaohu_native_core::few::counted());
     tracing::info!("PC renderer: {threads} threads make pipelines (XIAOHU_NATIVE_PC_PIPELINE_THREADS=auto: by the processors)");
     let pipelines = Pipelines::with(&device, pack.clone(), super::filling::threads_in_play(threads), compiled)?.at_most(most).without(broken(&device, folder.as_deref()).map(|broken| if super::filling::amds_compiler() { broken.in_play() } else { broken })).guarded(without_it);
     let pipelines = if super::defer::on() { pipelines.resting(super::defer::others_rest).deferring(frames::world_drawn) } else { pipelines };
@@ -270,15 +270,24 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     };
     {
         let f = files.clone();
-        thread("pc-files".into(), Box::new(move || f.work()))?;
+        thread("pc-files".into(), Box::new(move || {
+            crate::system::cores::prefer_slow();
+            f.work();
+        }))?;
     }
     for i in 0..LOAD_THREADS {
         let f = files.clone();
-        thread(format!("pc-loads-{i}"), Box::new(move || f.work_loads()))?;
+        thread(format!("pc-loads-{i}"), Box::new(move || {
+            crate::system::cores::prefer_slow();
+            f.work_loads();
+        }))?;
     }
     {
         let f = files.clone();
-        thread("pc-keeps".into(), Box::new(move || f.work_keeps()))?;
+        thread("pc-keeps".into(), Box::new(move || {
+            crate::system::cores::prefer_slow();
+            f.work_keeps();
+        }))?;
     }
     // (The functions in place of its streaming name textures by handles, and write views of them without the device.)
     if !handles::answer(files, Writer::new(views, r.engine.views)) {
@@ -288,6 +297,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let (known, r) = (known(places), r.clone());
         // (Behind what draws wait for, on the threads that make those.)
         thread("pc-met".into(), Box::new(move || {
+            crate::system::cores::prefer_slow();
             let make = |of: &_| drop(r.programs.pipelines.prepare(of, false));
             // (With `XIAOHU_NATIVE_PC_RENDER_RELATIVES=1` one after the other, and the forms that fade.)
             let one_by_one = (super::relative::on() && !super::filling::amds_compiler()).then(|| {
@@ -317,8 +327,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     {
         let (r, lists) = (r.clone(), lists.clone());
         let mut tell = std::env::var("XIAOHU_NATIVE_PC_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
+        let keep_device = (driver::keeps_wanted() && tell.is_none()).then(|| device.clone());
         let turns = move || {
             let (mut driver_last, mut threads) = (None, thread_times::asked());
+            let (mut world_since, mut committed) = (None, false);
             for turn in 0u64.. {
                 std::thread::sleep(TURN);
                 if turn.is_multiple_of(5) {
@@ -330,6 +342,20 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 if let Some(Err(why)) = tell.as_ref().map(driver::learnt_nothing) {
                     tracing::warn!(why, "PC renderer: the driver goes on learning");
                     tell = None;
+                }
+                if let Some(dev) = keep_device.as_ref().filter(|_| !committed && frames::world_drawn()) {
+                    let since = *world_since.get_or_insert_with(Instant::now);
+                    if driver::should_commit_midplay(Some(since), Instant::now(), committed) {
+                        committed = true;
+                        match driver::commit_learnt(dev, Duration::ZERO) {
+                            Ok(out) => tracing::info!(
+                                "PC renderer: committed driver background shader measurements (mid-play, further_desired={}; {}=1)",
+                                out.further_desired,
+                                driver::KEEPS_SWITCH,
+                            ),
+                            Err(why) => tracing::warn!(why, "PC renderer: could not commit driver background shader measurements"),
+                        }
+                    }
                 }
                 // SAFETY: a draw has a pipeline in its list, or is through with it, within microseconds; or the title stands still for good.
                 unsafe { r.programs.turn(&|when| lists.through(when)) };
@@ -356,6 +382,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         crate::engine::parts::SHADER_KIN.is_there("creation-order sibling shaders are preloaded from disk before first draw");
         let (r, lists, known_before) = (r.clone(), known(places), before.clone());
         let follow = move || {
+            crate::system::cores::prefer_slow();
             // SAFETY: plain priority call on the worker thread itself.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             r.programs.follow(|| {
@@ -374,6 +401,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     {
         let (r, before) = (r.clone(), before.clone());
         let by_place = move || {
+            crate::system::cores::prefer_slow();
             // SAFETY: plain priority call on the worker thread itself.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             let pipelines = &r.programs.pipelines;
@@ -402,6 +430,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         // (A run as on a PC that never played: what this one drew with is written down as always, and not made ahead.)
         let before = if crate::system::ram::on("XIAOHU_NATIVE_PC_RENDER_OWN_DRAWN") { before } else { Vec::new() };
         let ahead = move || {
+            crate::system::cores::prefer_slow();
             r.programs.ahead(&before);
             let began = Instant::now();
             let [usual, missing, more] = r.programs.usual(&before, crate::system::ram::now());
@@ -457,11 +486,17 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     if r.textures.wants_mirror_ahead() {
         let textures = r.textures.clone();
-        thread("pc-mirror-ahead".into(), Box::new(move || textures.work_mirror_ahead()))?;
+        thread("pc-mirror-ahead".into(), Box::new(move || {
+            crate::system::cores::prefer_slow();
+            textures.work_mirror_ahead();
+        }))?;
     }
     if r.programs.brings_neighbours() {
         let r = r.clone();
-        thread("pc-beside".into(), Box::new(move || r.programs.work_beside()))?;
+        thread("pc-beside".into(), Box::new(move || {
+            crate::system::cores::prefer_slow();
+            r.programs.work_beside();
+        }))?;
     }
     super::scribe::start().and_then(|()| super::porter::start()).map_err(|e| format!("PC renderer: a thread: {e}"))?;
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;

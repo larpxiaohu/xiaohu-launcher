@@ -3,7 +3,7 @@ use super::super::careful::{self, Part};
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Place, Program as Step, SMALL_HEAD, TOP, Waits};
 use super::super::records;
 use super::*;
-use crate::engine::parts::{RAY_BUILDS_FAST, RAY_FAR_BEAT, RAY_LENGTHS_KEPT};
+use crate::engine::parts::{RAY_BUILDS_FAST, RAY_FAR_BEAT, RAY_LENGTHS_KEPT, RAY_REFIT_CULL};
 use crate::system::pieces;
 
 /// Room for builds to work in, at first. A build that needs more gets it.
@@ -637,14 +637,26 @@ impl Recorder {
                     && all.may_be_updated(top, b.flags, flags)
                     && (top || all.source_submitted(job.to, self.number))
             });
-        // (Far away: every second or third time. What is there is whole and is what its kept triangles are of.)
-        if !top && again && RAY_FAR_BEAT.on() && all.rests(job.to) {
+        // (Far away, behind the camera, or tiny: every second to fourth time. What is there is whole and is what its kept triangles are of.)
+        let skip_refit = if !top && again {
+            if RAY_REFIT_CULL.on() {
+                !crate::script_watch::cutscene_plays() && all.cull_rests(job.to)
+            } else if RAY_FAR_BEAT.on() {
+                all.rests(job.to)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if skip_refit {
             return Ok(());
         }
         // Skip `GetRaytracingAccelerationStructurePrebuildInfo` on identical bottom-level `PERFORM_UPDATE` refits when enabled:
         // for `!top`, `before.sum == sum` guarantees geometry count, flags, formats, and vertex/index counts match.
+        let scratch_cache_on = all.scratch_cache();
         let cache_on = all.refit_cache();
-        let (update_scratch, notes) = if cache_on && !top && again && let Some(b) = before && b.update_scratch != 0 {
+        let (update_scratch, notes) = if scratch_cache_on && !top && again && let Some(b) = before && b.update_scratch != 0 {
             (b.update_scratch, b.update_scratch.max(256).next_multiple_of(256))
         } else {
             // (Asked now: what the engine was told once may have been for fewer instances.)
@@ -672,7 +684,15 @@ impl Recorder {
         if top && job.of.count != 0 && instances == 0 {
             return Err("a structure whose instances are nowhere".into());
         }
-        if top && RAY_FAR_BEAT.on() && let Some((first, many)) = all.far_window(job.of.count) {
+        if top && RAY_REFIT_CULL.on() && let Some((first, many)) = all.cull_window(job.of.count) {
+            let mut these = [[0u32; 16]; rays::FAR_CULL_PIECE];
+            let from = r.space.title_address(job.of.at + 64 * u64::from(first));
+            // SAFETY: our own words, as many as are asked for; the engine is through with the descriptions.
+            if unsafe { r.space.read(from, these.as_mut_ptr().cast(), 64 * many as u64) } {
+                all.cull_seen(job.of.count, &these[..many]);
+            }
+        }
+        if top && !RAY_REFIT_CULL.on() && RAY_FAR_BEAT.on() && let Some((first, many)) = all.far_window(job.of.count) {
             let mut these = [[0u32; 16]; rays::FAR_PIECE];
             let from = r.space.title_address(job.of.at + 64 * u64::from(first));
             // SAFETY: our own words, as many as are asked for; the engine is through with the descriptions.
@@ -767,6 +787,9 @@ impl Recorder {
             all.built_on(job.to, self.number);
             if RAY_FAR_BEAT.is_in_place() {
                 all.far_anew(job.to);
+            }
+            if RAY_REFIT_CULL.is_in_place() {
+                all.cull_anew(job.to);
             }
         }
         if keeps_lengths {

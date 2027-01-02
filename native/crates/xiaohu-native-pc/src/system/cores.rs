@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::SystemInformation::*;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets, THREAD_SET_LIMITED_INFORMATION,
@@ -209,6 +209,72 @@ pub(crate) fn anywhere() {
         let there = behind(pieces, elsewhere);
         // SAFETY: a wish for this thread, with names Windows gave.
         unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), there.as_ptr(), there.len() as u32) };
+    }
+}
+
+/// Whether hybrid P/E-core placement (`XIAOHU_NATIVE_HYBRID_CORES` or Intel hybrid default) is active on this PC.
+pub(crate) fn hybrid_on() -> bool {
+    xiaohu_native_core::processors::hybrid_cores_on()
+}
+
+/// Slow-core Windows CPU-set IDs when [`hybrid_on`] is active; empty otherwise.
+pub(crate) fn slow() -> &'static [u32] {
+    xiaohu_native_core::processors::hybrid_slow_ones()
+}
+
+/// Softly steers the calling critical-path thread to fast cores when [`hybrid_on`] is active.
+pub(crate) fn prefer_fast() -> bool {
+    xiaohu_native_core::processors::prefer_current_thread(xiaohu_native_core::processors::hybrid_fast_ones())
+}
+
+/// Softly steers the calling background thread to slow cores when [`hybrid_on`] is active; a true no-op otherwise
+/// (leaves dual-CCD AMD `cores=ccd` behavior unchanged for threads that did not call [`anywhere`]).
+pub(crate) fn prefer_slow() {
+    if hybrid_on() {
+        xiaohu_native_core::processors::prefer_current_thread(slow());
+    }
+}
+
+/// Softly steers `thread` (a live thread handle with `THREAD_SET_LIMITED_INFORMATION`) to fast cores when [`hybrid_on`] is active.
+pub(crate) fn prefer_thread_fast(thread: HANDLE) -> bool {
+    let ids = xiaohu_native_core::processors::hybrid_fast_ones();
+    if ids.is_empty() || thread.is_null() {
+        return false;
+    }
+    // SAFETY: live thread handle with limited-information rights, and Windows CPU-set IDs.
+    unsafe { SetThreadSelectedCpuSets(thread, ids.as_ptr(), ids.len() as u32) != 0 }
+}
+
+/// Sets or clears (`ids.is_empty()`) a thread's selected CPU sets on a live thread handle.
+pub(crate) fn set_thread_preference(thread: HANDLE, ids: &[u32]) -> bool {
+    if thread.is_null() {
+        return false;
+    }
+    // SAFETY: live thread handle; empty slice passes null/0 to clear the thread's wish.
+    unsafe {
+        if ids.is_empty() {
+            SetThreadSelectedCpuSets(thread, std::ptr::null(), 0) != 0
+        } else {
+            SetThreadSelectedCpuSets(thread, ids.as_ptr(), ids.len() as u32) != 0
+        }
+    }
+}
+
+/// Background work that already called [`anywhere`]: steers to slow cores when [`hybrid_on`] is active, else keeps [`anywhere`] for dual-CCD CPUs.
+pub(crate) fn background() {
+    if hybrid_on() {
+        xiaohu_native_core::processors::prefer_current_thread(slow());
+    } else {
+        anywhere();
+    }
+}
+
+/// Temporarily clears a background thread's slow-core wish so it can run on any core while a foreground draw waits for it.
+pub(crate) fn clear_preference() {
+    if hybrid_on() {
+        xiaohu_native_core::processors::clear_current_thread_preference();
+    } else {
+        anywhere();
     }
 }
 
@@ -431,5 +497,16 @@ mod tests {
         let all = aside(Some(usize::MAX));
         assert!(!all.is_empty() && puts_aside(me, &all) && !puts_aside(0, &all));
         assert_eq!(aside(Some(1)), all[all.len() - 1..]);
+    }
+
+    #[test]
+    fn hybrid_helpers_handle_empty_and_null_and_stay_noops_when_off() {
+        if !hybrid_on() {
+            assert!(slow().is_empty());
+            assert!(!prefer_fast());
+            prefer_slow();
+        }
+        assert!(!prefer_thread_fast(std::ptr::null_mut()));
+        assert!(!set_thread_preference(std::ptr::null_mut(), &[]));
     }
 }

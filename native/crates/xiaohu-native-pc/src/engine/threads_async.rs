@@ -37,8 +37,9 @@
 //! A state record is longer then, and whoever looks for what lies behind its rows asks [`row_bytes`].
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
 use xiaohu_native_game::subrender_async::{AsyncSlots, ByContext, async_slots};
 
@@ -71,15 +72,21 @@ struct Pc {
     few_too: bool,
     /// [`GENERATED_TOO`] is said: generated pictures do not.
     generated_too: bool,
+    /// [`MODS_TOO`] is said: mods switched on in the menu do not (with the [`LOOKS_FOR`]-frame guard).
+    mods_too: bool,
     /// An RTX 30 and an RTX 50, by name.
     rtx_30: bool,
     rtx_50: bool,
+    /// [`RTX_30_TOO`] / [`RTX_50_TOO`] are active (on by themselves from [`LEAST_MB`] on, `=0` takes each series back out).
+    rtx_30_too: bool,
+    rtx_50_too: bool,
     /// What [`MORE_PCS`] says.
     also: Also,
 }
 
 /// `XIAOHU_NATIVE_SECOND_QUEUE_FOR=<words>`: the rule holds for these PCs too, so that the queue is on by itself there if all the rest of it holds. Words with
-/// commas between: `mods`, `rtx30`, `rtx50` (both from [`LEAST_MB`] on, as the RTX 40), `rayless`. Nothing by itself: none of them has been measured.
+/// commas between: `mods`, `rtx30`, `rtx50` (both from [`LEAST_MB`] on, as the RTX 40; on by themselves since 4.3.3 via [`RTX_30_TOO`]/[`RTX_50_TOO`]),
+/// `rayless`. Nothing by itself.
 ///
 /// * `mods`: they were left out because some look for the title's queue by a list that goes out, and might find one for compute. So with them no pass goes
 ///   there before the world has been drawn for [`LOOKS_FOR`] frames, and again for as long after a mod came in play ([`mod_came`]).
@@ -130,17 +137,32 @@ fn also() -> Also {
 /// (`XIAOHU_NATIVE_PC_PARTS=second_queue,nothing:60`, rays on) has shown that it wins there as well: then this becomes the rule.
 const FEW_TOO: &str = "XIAOHU_NATIVE_SECOND_QUEUE_FEW";
 
-/// `XIAOHU_NATIVE_SECOND_QUEUE_GENERATED=1`: a start that asks for generated pictures has it by itself too, if the rest of the rule holds. Off by itself. It was
-/// left out there by reasoning, not by a run: the window's queue has the same high rank. Two runs of 28 Dec 2026 with it (RTX 4070, DLSS 2x, 1920x1080, the last
-/// minute of one drive) had 60.0 and 60.2 real frames a second, four without it 55.6 to 58.1, and the pictures came no less evenly; a third with it, whose lists had
-/// names besides, had 55.8. What settles it are turns in one drive (`XIAOHU_NATIVE_PC_PARTS=second_queue,nothing:60` with generated pictures).
+/// `XIAOHU_NATIVE_SECOND_QUEUE_GENERATED=0`: turns off the second queue by itself when generated pictures are on. On by itself with rays on
+/// ([`GENERATED_HAVE_IT`]): rays off stays excluded because [`RAYLESS_HAVE_IT`] is `false` (on 1 Jan 2027 rays-off + 2x FG was 0.13 ms worse).
+/// With rays on, the compute queues offload 2+ ms; if generated pictures come less evenly beside the high-priority compute queues,
+/// `XIAOHU_NATIVE_SECOND_QUEUE_RANK=usual` lowers compute queue priority.
 const GENERATED_TOO: &str = "XIAOHU_NATIVE_SECOND_QUEUE_GENERATED";
 
-/// **Measured, and they stay `false`** (released 4.3.1, RTX 4070, 1 Jan 2027, whole runs). The launcher has who is new play without rays and with a picture made
-/// between every two, and this queue wins nothing there: 55.5 and 55.7 real frames a second with it, 56.1 and 55.9 without; and with no pictures made 0.04 ms.
-/// (By reading nothing was against it, NEXT-NEWPLAYER-QUEUE.md.)
+/// `XIAOHU_NATIVE_SECOND_QUEUE_MODS=0`: turns off the second queue by itself when the menu's mods are on. On by itself ([`MODS_HAVE_IT`]) with the
+/// [`LOOKS_FOR`]-frame quiet window (`keep`, `mod_came`) so mods that hook `ExecuteCommandLists` see only graphics lists while capturing the queue.
+const MODS_TOO: &str = "XIAOHU_NATIVE_SECOND_QUEUE_MODS";
+
+/// `XIAOHU_NATIVE_SECOND_QUEUE_RTX30=0`: takes RTX 30 cards (`>= LEAST_MB`, incl. 10 GB RTX 3080 at ~10,053 MB) back out of automatic second-queue selection.
+/// On by itself ([`RTX_30_HAVE_IT`]) with rays on and the same bad-end safety net (`runs-beside.txt`, `lost_lately`) as RTX 40.
+const RTX_30_TOO: &str = "XIAOHU_NATIVE_SECOND_QUEUE_RTX30";
+
+/// `XIAOHU_NATIVE_SECOND_QUEUE_RTX50=0`: takes RTX 50 cards (`>= LEAST_MB`) back out of automatic second-queue selection.
+/// On by itself ([`RTX_50_HAVE_IT`]) with rays on and the same bad-end safety net (`runs-beside.txt`, `lost_lately`) as RTX 40.
+const RTX_50_TOO: &str = "XIAOHU_NATIVE_SECOND_QUEUE_RTX50";
+
+/// `RAYLESS_HAVE_IT` stays `false` (measured 1 Jan 2027, 4.3.1, RTX 4070: rays off + 2x was 55.5/55.7 vs 56.1/55.9 real fps; rays off alone 0.04 ms).
+/// `GENERATED_HAVE_IT` and `MODS_HAVE_IT` each have their own switch (`=0` strikes each independently); both still require rays on and the measured card class.
+/// `RTX_30_HAVE_IT` and `RTX_50_HAVE_IT` extend that class to RTX 30 and RTX 50 from [`LEAST_MB`] on (`=0` takes each series out independently).
 const RAYLESS_HAVE_IT: bool = false;
-const GENERATED_HAVE_IT: bool = false;
+const GENERATED_HAVE_IT: bool = true;
+const MODS_HAVE_IT: bool = true;
+const RTX_30_HAVE_IT: bool = true;
+const RTX_50_HAVE_IT: bool = true;
 
 /// `XIAOHU_NATIVE_SECOND_QUEUE_RANK=usual`: the queues for the title's compute have the rank of the one for its draws, and no more the higher one of the window's own queue
 /// (`render/screen.rs`, `Front`), for the case that generated pictures come less evenly beside them. By itself they go first, and only so were they measured.
@@ -162,11 +184,11 @@ fn ranks_first(said: Option<&str>) -> bool {
     !said.is_some_and(|word| word.trim().eq_ignore_ascii_case("usual"))
 }
 
-/// The PCs on which it is on by itself once [`BY_ITSELF`] says so: the class it was measured on, and no other.
+/// The PCs on which it is on by itself once [`BY_ITSELF`] says so: RTX 30, 40 and 50 from [`LEAST_MB`] on, with rays.
 fn is_for(pc: Pc) -> bool {
-    let kind = pc.rtx_40 || (pc.rtx_30 && pc.also.rtx_30) || (pc.rtx_50 && pc.also.rtx_50);
+    let kind = pc.rtx_40 || (pc.rtx_30 && (pc.rtx_30_too || pc.also.rtx_30)) || (pc.rtx_50 && (pc.rtx_50_too || pc.also.rtx_50));
     let card = kind && pc.card.is_some_and(|(maker, memory)| maker == NVIDIA && memory >= LEAST_MB);
-    card && (!pc.few || pc.few_too) && (pc.rays || pc.also.rayless) && (!pc.generates || pc.generated_too) && (!pc.mods || pc.also.mods)
+    card && (!pc.few || pc.few_too) && (pc.rays || pc.also.rayless) && (!pc.generates || pc.generated_too) && (!pc.mods || pc.mods_too || pc.also.mods)
 }
 
 /// Why it is on or off.
@@ -220,9 +242,26 @@ fn this_pc() -> Pc {
         let rtx_50 = !rtx_40 && crate::render::is_rtx_40_or_50(&name);
         let few_too = xiaohu_native_core::switch::on(FEW_TOO);
         let generated_too = if GENERATED_HAVE_IT { xiaohu_native_core::switch::default_on(GENERATED_TOO) } else { xiaohu_native_core::switch::on(GENERATED_TOO) };
-        let pc = Pc { card: crate::render::first_card(), rtx_40, few: super::parts::few(), rays, generates, mods: MODS.load(Ordering::Relaxed), few_too, generated_too, rtx_30, rtx_50, also: also() };
+        let mods_too = if MODS_HAVE_IT { xiaohu_native_core::switch::default_on(MODS_TOO) } else { xiaohu_native_core::switch::on(MODS_TOO) };
+        let rtx_30_too = if RTX_30_HAVE_IT { xiaohu_native_core::switch::default_on(RTX_30_TOO) } else { xiaohu_native_core::switch::on(RTX_30_TOO) };
+        let rtx_50_too = if RTX_50_HAVE_IT { xiaohu_native_core::switch::default_on(RTX_50_TOO) } else { xiaohu_native_core::switch::on(RTX_50_TOO) };
+        let pc = Pc { card: crate::render::first_card(), rtx_40, few: super::parts::few(), rays, generates, mods: MODS.load(Ordering::Relaxed), few_too, generated_too, mods_too, rtx_30, rtx_50, rtx_30_too, rtx_50_too, also: also() };
         let here = if is_for(pc) { "on this PC" } else { "but not on this PC" };
         tracing::info!("recording threads: where nobody chose, the title's compute goes beside its draws, {here} ({pc:?}; {BY_ITSELF}=0: nowhere)");
+        if is_for(pc) {
+            if pc.rtx_30 && (pc.rtx_30_too || pc.also.rtx_30) {
+                tracing::info!("recording threads: the title's compute goes beside its draws on this RTX 30 ({RTX_30_TOO}=0: not)");
+            }
+            if pc.rtx_50 && (pc.rtx_50_too || pc.also.rtx_50) {
+                tracing::info!("recording threads: the title's compute goes beside its draws on this RTX 50 ({RTX_50_TOO}=0: not)");
+            }
+            if pc.generates && pc.generated_too {
+                tracing::info!("recording threads: the title's compute goes beside its draws with generated pictures and rays on ({GENERATED_TOO}=0: not; {RANK}=usual: usual queue rank)");
+            }
+            if pc.mods && (pc.mods_too || pc.also.mods) {
+                tracing::info!("recording threads: the title's compute goes beside its draws with mods on, after {LOOKS_FOR} frames of the world ({MODS_TOO}=0: not)");
+            }
+        }
         pc
     })
 }
@@ -257,18 +296,24 @@ pub(crate) fn by_itself() -> bool {
 
 // ---- After a bad end ----------------------------------------------------------------------------------------------------------------------
 
-/// The rows that go off after a bad end, as the menu's file names them: this one, "More detail far away" ([`super::far_detail`]), and "Lighting on two threads"
-/// ([`super::light_halves`]).
+/// The rows and auto-enabled features that go off after a bad end: `second_queue`, "More detail far away" ([`super::far_detail`]),
+/// "Lighting on two threads" ([`super::light_halves`]), and automatic Intel hybrid thread placement ([`INTEL_TRY`], cleared after [`INTEL_PROBATION`]).
 pub(crate) const BESIDE: &str = "second_queue";
 pub(crate) const FAR_DETAIL: &str = "far_detail";
 pub(crate) const LIGHT_HALVES: &str = "light_halves";
+pub(crate) const INTEL_TRY: &str = "intel_try";
+/// First-minutes probation window for automatic Intel hybrid placement: a crash, hang, or device loss during this window turns it off for this version;
+/// surviving past it removes [`INTEL_TRY`] from `runs-beside.txt` so later unrelated exits do not disable it.
+const INTEL_PROBATION: Duration = Duration::from_secs(300);
 /// Beside the settings: this version's number and under it those rows, while a run goes on that has one because of the row or by itself. Where the file is still
 /// there at the next start, that run was cut short: a crash, a lost card, a picture that stood still, a PC that went down, or somebody who ended the process by force. (Nobody can tell
 /// the last of these from the ones before.)
 const RUNS: &str = "runs-beside.txt";
 const VERSION: &str = include_str!("../../../../../VERSION");
-/// That file, once this run has written it, and the rows in it.
-static NOTED: OnceLock<(PathBuf, Vec<&str>)> = OnceLock::new();
+/// That file, once this run has written it, and the rows still in it.
+static NOTED: Mutex<Option<(PathBuf, Vec<&'static str>)>> = Mutex::new(None);
+/// True while automatic Intel hybrid placement is still inside its first-minutes probation window.
+static INTEL_IN_PROBATION: AtomicBool = AtomicBool::new(false);
 /// The rows that went off at this start.
 static LEFT_OUT: OnceLock<Vec<&str>> = OnceLock::new();
 
@@ -282,6 +327,29 @@ fn note(rows: &[&str]) -> String {
     [&[VERSION.trim()][..], rows].concat().join("\n")
 }
 
+/// Whether automatic Intel hybrid thread placement is still inside its first-minutes probation window (for `render/crash.rs`).
+pub(crate) fn intel_in_probation() -> bool {
+    INTEL_IN_PROBATION.load(Ordering::Relaxed)
+}
+
+fn clear_intel_note() {
+    INTEL_IN_PROBATION.store(false, Ordering::Relaxed);
+    let mut guard = NOTED.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((file, rows)) = guard.as_mut() else { return };
+    let before = rows.len();
+    rows.retain(|&row| row != INTEL_TRY);
+    if rows.len() == before {
+        return;
+    }
+    if rows.is_empty() {
+        let _ = std::fs::remove_file(file.as_path());
+        *guard = None;
+    } else {
+        let _ = std::fs::write(file.as_path(), note(rows));
+    }
+    tracing::info!("processors: Intel hybrid placement ran cleanly past its first {} s", INTEL_PROBATION.as_secs());
+}
+
 /// The game begins. (Who asks for it outside, or has it take turns, is trying something: such a run leaves no note.)
 pub(crate) fn begins(data: &Path) {
     let by_row = crate::panels::set_by_rows();
@@ -293,12 +361,25 @@ pub(crate) fn begins(data: &Path) {
     let far = super::far_detail::bundled() && by_row.contains(&super::far_detail::BUNDLE);
     // (Where it is on by itself its variable comes from the menu, too: `panels/f1/base/begin.rs`, `rows`.)
     let halves = super::light_halves::are_there() && by_row.contains(&super::light_halves::SWITCH);
-    let rows: Vec<_> = [(kept() && chosen, BESIDE), (far, FAR_DETAIL), (halves, LIGHT_HALVES)].into_iter().filter_map(|(has, row)| has.then_some(row)).collect();
+    let intel = xiaohu_native_core::processors::intel_try_by_itself();
+    let rows: Vec<_> = [(kept() && chosen, BESIDE), (far, FAR_DETAIL), (halves, LIGHT_HALVES), (intel, INTEL_TRY)]
+        .into_iter()
+        .filter_map(|(has, row)| has.then_some(row))
+        .collect();
     if rows.is_empty() {
         return;
     }
     match notes(data, &rows) {
-        Ok(file) => _ = NOTED.set((file, rows)),
+        Ok(file) => {
+            *NOTED.lock().unwrap_or_else(PoisonError::into_inner) = Some((file, rows));
+            if intel {
+                INTEL_IN_PROBATION.store(true, Ordering::Relaxed);
+                let _ = std::thread::Builder::new().name("pc-intel-watch".into()).spawn(|| {
+                    std::thread::sleep(INTEL_PROBATION);
+                    clear_intel_note();
+                });
+            }
+        }
         Err(e) => tracing::warn!("menu: the next start will not know how a run with {} ended: {e}", rows.join(" and ")),
     }
 }
@@ -306,18 +387,27 @@ pub(crate) fn begins(data: &Path) {
 /// The process ends with this code. A good end is the game's own, the window's, the console's, or Windows signing out.
 pub(crate) fn ended(code: u32) {
     const BY_THE_CONSOLE: u32 = 0xC000_013A;
-    if [0, BY_THE_CONSOLE].contains(&code)
-        && let Some((file, _)) = NOTED.get()
-    {
-        let _ = std::fs::remove_file(file);
+    if [0, BY_THE_CONSOLE].contains(&code) {
+        INTEL_IN_PROBATION.store(false, Ordering::Relaxed);
+        if let Some((file, _)) = NOTED.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = std::fs::remove_file(file);
+        }
     }
 }
 
-/// The run ends, and the title's compute beside its draws is not why, nor is the lighting on two threads: they go out of the note. (Behind a crash too, so
-/// nothing is waited for.) More detail far away stays in it: some of these ends are for want of memory, and it takes more of that.
+/// The run ends, and the title's compute beside its draws is not why, nor is the lighting on two threads or Intel hybrid placement: they go out of the note.
+/// (Behind a crash too, so nothing is waited for.) More detail far away stays in it: some of these ends are for want of memory, and it takes more of that.
 pub(crate) fn has_no_part_in_it() {
-    if let Some((file, rows)) = NOTED.get() {
-        let _ = if rows.contains(&FAR_DETAIL) { std::fs::write(file, note(&[FAR_DETAIL])) } else { std::fs::remove_file(file) };
+    INTEL_IN_PROBATION.store(false, Ordering::Relaxed);
+    let Ok(mut guard) = NOTED.try_lock() else { return };
+    if let Some((file, rows)) = guard.as_mut() {
+        if rows.contains(&FAR_DETAIL) {
+            rows.retain(|&row| row == FAR_DETAIL);
+            let _ = std::fs::write(file.as_path(), note(rows));
+        } else {
+            let _ = std::fs::remove_file(file.as_path());
+            *guard = None;
+        }
     }
 }
 
@@ -335,7 +425,7 @@ pub(crate) fn ended_badly(settings: &Path) -> Vec<&'static str> {
     if lines.next() != Some(VERSION.trim()) {
         return Vec::new();
     }
-    lines.filter_map(|line| [BESIDE, FAR_DETAIL, LIGHT_HALVES].into_iter().find(|row| *row == line)).collect()
+    lines.filter_map(|line| [BESIDE, FAR_DETAIL, LIGHT_HALVES, INTEL_TRY].into_iter().find(|row| *row == line)).collect()
 }
 
 /// These rows are off since this start.
@@ -875,9 +965,9 @@ pub(super) fn keep(base: usize) -> Result<(), String> {
             Err(e) => SECOND_QUEUE.is_not(&format!("the passes of a frame at title+{TAKES_OVER:#x} not taken over: {e}; it is on all the time")),
         }
     }
-    if also().mods && MODS.load(Ordering::Relaxed) {
+    if MODS.load(Ordering::Relaxed) {
         LOOKS.store(LOOKS_FOR, Ordering::Relaxed);
-        tracing::info!("async compute: mods are on: nothing goes there before the world has been drawn for {LOOKS_FOR} frames ({MORE_PCS})");
+        tracing::info!("async compute: mods are on: nothing goes there before the world has been drawn for {LOOKS_FOR} frames ({MODS_TOO}=0: without it)");
     }
     let _ = KEPT.set(());
     tracing::info!(
@@ -919,11 +1009,11 @@ const LOOKS_FOR: u32 = 600;
 /// Those that are left.
 static LOOKS: AtomicU32 = AtomicU32::new(0);
 
-/// A mod has been switched on or loaded in play: it looks now. Only where [`MORE_PCS`] has `mods`.
+/// A mod has been switched on or loaded in play: it looks now, so compute stays on the graphics queue for [`LOOKS_FOR`] world frames.
 pub(crate) fn mod_came() {
-    if kept() && also().mods {
+    if kept() {
         LOOKS.store(LOOKS_FOR, Ordering::Relaxed);
-        tracing::info!("async compute: a mod came: the title's compute stays beside its draws for {LOOKS_FOR} frames ({MORE_PCS})");
+        tracing::info!("async compute: a mod came: the title's compute stays beside its draws for {LOOKS_FOR} frames ({MODS_TOO}=0: without it)");
     }
 }
 
@@ -940,6 +1030,203 @@ fn still_looks(left: &AtomicU32, world: bool) -> bool {
 
 /// None goes there any more in this run ([`stops`]).
 static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// `XIAOHU_NATIVE_SECOND_QUEUE_CPU_GUARD` (unset: on by itself **only** for processors admitted by the six-core rule [`super::parts::by_six_cores`],
+/// off everywhere else so `fast > 12` and 8-fast-core hybrids that already had the second queue are untouched; `=0`: always off; `=1`: force on).
+/// When recording finishes late (the processor is the limit, not the card), [`taken_over`] holds title compute passes on the graphics queue;
+/// widened hysteresis (`5.0 ms` hold / `7.0 ms` rest) exceeds the ~2.3 ms Q2-off feedback shift, and repeated re-trips latch off for the rest of the run.
+const CPU_GUARD: &str = "XIAOHU_NATIVE_SECOND_QUEUE_CPU_GUARD";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuEdge {
+    SteppedBack,
+    Resumed,
+    Latched,
+}
+
+struct CpuGuard {
+    last_seq: u64,
+    ema_done_ms: f32,
+    ema_span_ms: f32,
+    paused: bool,
+    latched: bool,
+    streak: u32,
+    backoff: u32,
+    trips_in_window: u32,
+    since_resume: u32,
+}
+
+impl CpuGuard {
+    const MIN_SPAN_MS: f32 = 2.0;
+    const MAX_SAMPLE_MS: f32 = 60.0;
+    const HOLD_GPU_BOUND_MS: f32 = 2.0;
+    /// Must exceed the ~2.3 ms shift in `hold` caused by stepping compute back (+1.3 ms GPU, -1.0 ms CPU).
+    const HOLD_RESUME_MS: f32 = 5.0;
+    const LATE_REST_MS: f32 = 3.0;
+    const LATE_SHARE: f32 = 0.65;
+    const DOMINANT_SHARE: f32 = 0.72;
+    /// Must exceed the ~2.3 ms shift in `rest` caused by stepping compute back.
+    const CALM_REST_MS: f32 = 7.0;
+    const CALM_SHARE: f32 = 0.50;
+    const TRIP_FRAMES: u32 = 60;
+    const RESUME_FRAMES: u32 = 300;
+    const MAX_BACKOFF: u32 = 8;
+    const CALM_RESET_FRAMES: u32 = 3600;
+    /// Re-tripping this many times within `CALM_RESET_FRAMES` latches compute beside draws for the rest of the run to prevent periodic swinging.
+    const LATCH_TRIPS: u32 = 3;
+
+    const fn new() -> CpuGuard {
+        CpuGuard {
+            last_seq: 0,
+            ema_done_ms: 0.0,
+            ema_span_ms: 0.0,
+            paused: false,
+            latched: false,
+            streak: 0,
+            backoff: 1,
+            trips_in_window: 0,
+            since_resume: Self::CALM_RESET_FRAMES,
+        }
+    }
+
+    fn step(&mut self, world: bool, sample: Option<(u64, u32, u32)>, hold_ms: Option<f32>) -> (bool, Option<CpuEdge>) {
+        if self.latched {
+            return (true, None);
+        }
+        if !world {
+            self.streak = 0;
+            return (self.paused, None);
+        }
+        let Some((seq, done_us, span_us)) = sample else {
+            return (self.paused, None);
+        };
+        if seq == self.last_seq {
+            return (self.paused, None);
+        }
+        self.last_seq = seq;
+        let span_ms = (span_us as f32 / 1000.0).min(Self::MAX_SAMPLE_MS);
+        if span_ms < Self::MIN_SPAN_MS {
+            return (self.paused, None);
+        }
+        let done_ms = (done_us as f32 / 1000.0).min(span_ms);
+        if self.ema_span_ms == 0.0 {
+            self.ema_done_ms = done_ms;
+            self.ema_span_ms = span_ms;
+        } else {
+            self.ema_done_ms += (done_ms - self.ema_done_ms) * (1.0 / 16.0);
+            self.ema_span_ms += (span_ms - self.ema_span_ms) * (1.0 / 16.0);
+        }
+        let rest_ms = (self.ema_span_ms - self.ema_done_ms).max(0.0);
+        let share = self.ema_done_ms / self.ema_span_ms.max(1.0);
+        let hold = hold_ms.filter(|h| h.is_finite() && *h >= 0.0);
+        if !self.paused {
+            self.since_resume = self.since_resume.saturating_add(1);
+            if self.since_resume >= Self::CALM_RESET_FRAMES {
+                self.backoff = 1;
+                self.trips_in_window = 0;
+            }
+            let gpu_held = hold.is_some_and(|h| h >= Self::HOLD_GPU_BOUND_MS);
+            let late = !gpu_held && ((rest_ms <= Self::LATE_REST_MS && share >= Self::LATE_SHARE) || share >= Self::DOMINANT_SHARE);
+            if late {
+                self.streak += 1;
+                if self.streak >= Self::TRIP_FRAMES {
+                    self.paused = true;
+                    self.streak = 0;
+                    if self.since_resume < Self::CALM_RESET_FRAMES {
+                        self.trips_in_window = self.trips_in_window.saturating_add(1);
+                        self.backoff = (self.backoff * 2).min(Self::MAX_BACKOFF);
+                    } else {
+                        self.trips_in_window = 1;
+                    }
+                    if self.trips_in_window >= Self::LATCH_TRIPS {
+                        self.latched = true;
+                        return (true, Some(CpuEdge::Latched));
+                    }
+                    return (true, Some(CpuEdge::SteppedBack));
+                }
+            } else {
+                self.streak = self.streak.saturating_sub(1);
+            }
+        } else {
+            let calm = hold.is_some_and(|h| h >= Self::HOLD_RESUME_MS) || (rest_ms >= Self::CALM_REST_MS && share <= Self::CALM_SHARE);
+            if calm {
+                self.streak += 1;
+                if self.streak >= Self::RESUME_FRAMES * self.backoff {
+                    self.paused = false;
+                    self.streak = 0;
+                    self.since_resume = 0;
+                    return (false, Some(CpuEdge::Resumed));
+                }
+            } else {
+                self.streak = self.streak.saturating_sub(1);
+            }
+        }
+        (self.paused, None)
+    }
+}
+
+static CPU_GUARD_STATE: Mutex<CpuGuard> = Mutex::new(CpuGuard::new());
+static CPU_PAUSED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static CPU_STEP_BACKS: AtomicU64 = AtomicU64::new(0);
+
+const fn cpu_guard_wanted_with(explicit: Option<bool>, by_six_cores: bool) -> bool {
+    match explicit {
+        Some(on) => on,
+        None => by_six_cores,
+    }
+}
+
+fn cpu_guard_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let explicit = std::env::var_os(CPU_GUARD).is_some().then(|| xiaohu_native_core::switch::on(CPU_GUARD));
+        cpu_guard_wanted_with(explicit, super::parts::by_six_cores())
+    })
+}
+
+fn cpu_guard_paused(world: bool) -> bool {
+    if !cpu_guard_wanted() || SECOND_QUEUE.turns() {
+        return false;
+    }
+    let mut guard = CPU_GUARD_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (paused, edge) = guard.step(world, super::order::last_recording(), crate::render::reflex::holds());
+    let (done, span) = (guard.ema_done_ms, guard.ema_span_ms);
+    drop(guard);
+    if paused {
+        CPU_PAUSED_FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
+    match edge {
+        Some(CpuEdge::SteppedBack) => {
+            CPU_STEP_BACKS.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                "async compute: recording is late (done {done:.1} ms of {span:.1}, {:.1} ms free): compute stays beside draws until the card is the limit again ({CPU_GUARD}=0: keep on)",
+                (span - done).max(0.0)
+            );
+        }
+        Some(CpuEdge::Resumed) => {
+            tracing::info!(
+                "async compute: recording has room again (done {done:.1} ms of {span:.1}, {:.1} ms free): compute goes back to its own queues",
+                (span - done).max(0.0)
+            );
+        }
+        Some(CpuEdge::Latched) => {
+            CPU_STEP_BACKS.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                "async compute: recording stayed near the limit across retries (done {done:.1} ms of {span:.1}): compute stays beside draws for the rest of this run ({CPU_GUARD}=0: keep on)"
+            );
+        }
+        None => {}
+    }
+    paused
+}
+
+fn cpu_guard_said(paused: u64, trips: u64) -> String {
+    if trips == 0 {
+        String::new()
+    } else {
+        format!("; cpu guard: stepped back {paused} frames ({trips} times)")
+    }
+}
 
 /// Something went wrong that would leave a pass out in every frame: from the next frame on all of them are on the graphics queue, for the rest of the run.
 /// (`why` is said once. Without queues of its own there is nothing to stop.)
@@ -964,13 +1251,14 @@ extern "system" fn taken_over() {
         super::faces::goes(live.base, goes & super::faces::KIND != 0);
         // (Whether it goes next is said at the end: it is never held back and given again.)
         let now = super::faces::with(now, false);
-        let looks = still_looks(&LOOKS, crate::render::frames::world_drawn());
-        let next = allowed_next(now, &HELD_BACK, SECOND_QUEUE.works() && !STOPPED.load(Ordering::Relaxed) && !looks);
+        let world = crate::render::frames::world_drawn();
+        let looks = still_looks(&LOOKS, world);
+        let cpu_late = cpu_guard_paused(world);
+        let next = allowed_next(now, &HELD_BACK, SECOND_QUEUE.works() && !STOPPED.load(Ordering::Relaxed) && !looks && !cpu_late);
         // (What stays back is held back too: it may go again when its turn is over.)
         let next = match without() {
             Some(w) if next != 0 => {
                 let (stands, runs) = more_now();
-                let world = crate::render::frames::world_drawn();
                 let more = more_goes(stands, runs, made(live.base), world);
                 if world && runs & !more != 0 {
                     tell_of_unmade(runs & !more);
@@ -1100,6 +1388,39 @@ const WATER: u32 = 0x200;
 static WATER_FRAMES: AtomicU32 = AtomicU32::new(0);
 /// `XIAOHU_NATIVE_SECOND_QUEUE_MORE_ANY_CARD=1`: those parts on a card that is not NVIDIA's, too.
 const MORE_ANY_CARD: &str = "XIAOHU_NATIVE_SECOND_QUEUE_MORE_ANY_CARD";
+/// `XIAOHU_NATIVE_SECOND_QUEUE_MORE` (on by itself on NVIDIA cards with queues of their own; `=0` takes all four back; `XIAOHU_NATIVE_SAVINGS=0`
+/// takes them back too; each kind's own `XIAOHU_NATIVE_SECOND_QUEUE_MORE_<hex>=0` takes that kind back alone): lets the four safe remaining kinds
+/// of the title's own [`ALLOWED`] word (`0x4` particles, `0x8` particle light, `0x200` water simulation, `0x8000` distant glowing windows) go to
+/// the title's compute queues beside draws and shadow maps. Never enables [`LIGHTS_WATER`] (`0x400`, which hung a Radeon in another engine), and
+/// stays off whenever `XIAOHU_NATIVE_SECOND_QUEUE_WITHOUT` is set so per-kind bisecting is unchanged.
+const MORE_SWITCH: &str = "XIAOHU_NATIVE_SECOND_QUEUE_MORE";
+/// Whether those four safe kinds of [`MORE`] go by themselves on NVIDIA cards where the second queue is on.
+const MORE_BY_ITSELF: bool = true;
+
+/// Parses an on/off switch with `default` when unset or empty.
+fn more_switch_on(said: Option<&str>, default: bool) -> bool {
+    match said.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => default,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => false,
+    }
+}
+
+/// Whether `kind` of [`MORE`] is wanted, and whether it was asked for solely by [`MORE_BY_ITSELF`].
+/// `own`: `Some(on)` when the kind's own switch is set; `turns`: the kind is in `XIAOHU_NATIVE_PC_PARTS`.
+fn more_kind_wanted(kind: u32, own: Option<bool>, turns: bool, more_on: bool, savings_on: bool, explicit_without: bool) -> (bool, bool) {
+    if turns {
+        return (true, false);
+    }
+    if let Some(on) = own {
+        return (on, false);
+    }
+    if kind == LIGHTS_WATER {
+        return (false, false);
+    }
+    let auto = more_on && savings_on && !explicit_without;
+    (auto, auto)
+}
 
 /// Why such a part is not put in place. `queues`: the title's compute has queues of its own in this run.
 fn more_may_not(queues: bool, nvidia: bool, any_card: bool) -> Option<&'static str> {
@@ -1110,26 +1431,38 @@ fn more_may_not(queues: bool, nvidia: bool, any_card: bool) -> Option<&'static s
     }
 }
 
-/// Those of them that somebody asks for are put in place, or say why not. Once, when the recording threads are set up.
+/// Those of them that somebody asks for (or [`MORE_BY_ITSELF`] brings on NVIDIA cards with queues) are put in place, or say why not. Once, when the recording threads are set up.
 pub(super) fn puts_more(queues: bool) {
     if super::faces::asked() {
         let nvidia = crate::render::first_card().is_some_and(|(maker, _)| maker == NVIDIA);
         let not = more_may_not(queues, nvidia, xiaohu_native_core::switch::on(MORE_ANY_CARD));
         super::faces::begins(LIVE.get().map(|live| live.base), not, SECOND_QUEUE.turns());
     }
-    let wanted: Vec<_> = MORE.iter().filter(|(part, _)| part.wanted()).collect();
+    let more_on = more_switch_on(std::env::var(MORE_SWITCH).ok().as_deref(), MORE_BY_ITSELF);
+    let savings_on = more_switch_on(std::env::var(super::parts::SAVINGS_SWITCH).ok().as_deref(), super::parts::SAVINGS_BY_ITSELF);
+    let explicit_without = std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_WITHOUT").ok().is_some_and(|v| !v.trim().is_empty());
+    let wanted: Vec<_> = MORE
+        .iter()
+        .filter_map(|(part, kind)| {
+            let own = std::env::var_os(part.switch).is_some().then(|| xiaohu_native_core::switch::on(part.switch));
+            let (yes, by_itself) = more_kind_wanted(*kind, own, part.turns(), more_on, savings_on, explicit_without);
+            yes.then_some((*part, *kind, by_itself))
+        })
+        .collect();
     if wanted.is_empty() {
         return;
     }
     let nvidia = crate::render::first_card().is_some_and(|(maker, _)| maker == NVIDIA);
     let not = more_may_not(queues, nvidia, xiaohu_native_core::switch::on(MORE_ANY_CARD));
-    for (part, kind) in wanted {
+    for (part, kind, by_itself) in wanted {
         match not {
             None => part.is_there(&format!(
-                "the title's passes of kind {kind:#x}{} go to the queues of its compute too, not beside the draws",
-                if *kind == WATER { " (the water is worked out)" } else { "" }
+                "the title's passes of kind {kind:#x}{} go to the queues of its compute too, not beside the draws{}",
+                if kind == WATER { " (the water is worked out)" } else { "" },
+                if by_itself { format!(" ({MORE_SWITCH}=0: none)") } else { String::new() },
             )),
-            Some(why) => part.is_not(why),
+            Some(why) if !by_itself => part.is_not(why),
+            Some(_) => {}
         }
     }
 }
@@ -1291,6 +1624,7 @@ fn watch() {
                 most_subresources(),
                 more_said(std::array::from_fn(|i| MORE_FRAMES[i].load(Ordering::Relaxed)), std::array::from_fn(|i| MORE[i].0.is_in_place()), WATER_FRAMES.load(Ordering::Relaxed))
             );
+            line.push_str(&cpu_guard_said(CPU_PAUSED_FRAMES.load(Ordering::Relaxed), CPU_STEP_BACKS.load(Ordering::Relaxed)));
             line.push_str(&super::faces::said());
             if broken.is_empty() && RECORDS[2].load(Ordering::Relaxed) == 0 {
                 tracing::info!("{line}");
@@ -1308,6 +1642,58 @@ fn watch() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_guard_is_bound_to_six_core_rule_and_latches_against_oscillation() {
+        // Bound strictly to six-core rule unless explicitly overridden.
+        assert!(!cpu_guard_wanted_with(None, false));
+        assert!(cpu_guard_wanted_with(None, true));
+        assert!(!cpu_guard_wanted_with(Some(false), true));
+        assert!(cpu_guard_wanted_with(Some(true), false));
+
+        let mut g = CpuGuard::new();
+        let mut seq = 0u64;
+        let mut feed = |g: &mut CpuGuard, n: u32, done_us: u32, span_us: u32, hold: Option<f32>| -> (bool, Vec<CpuEdge>) {
+            let mut edges = Vec::new();
+            let mut paused = false;
+            for _ in 0..n {
+                seq += 1;
+                let (p, edge) = g.step(true, Some((seq, done_us, span_us)), hold);
+                paused = p;
+                if let Some(e) = edge {
+                    edges.push(e);
+                }
+            }
+            (paused, edges)
+        };
+        // Non-world frames and GPU-bound frames never trip.
+        assert_eq!(g.step(false, Some((999, 12_000, 13_000)), Some(0.0)), (false, None));
+        assert_eq!(feed(&mut g, 200, 4_800, 22_000, Some(12.5)), (false, vec![]));
+        assert_eq!(feed(&mut g, 200, 10_000, 22_000, Some(7.0)), (false, vec![]));
+        // Brief 5-frame streaming hitch does not trip.
+        assert_eq!(feed(&mut g, 5, 45_000, 46_000, Some(0.0)), (false, vec![]));
+        assert_eq!(feed(&mut g, 20, 8_000, 20_000, Some(6.0)), (false, vec![]));
+        // Sustained CPU-bound 6C/12T (11.8 ms done of 14.4 ms span, hold 0.2 ms): trips cleanly.
+        let (paused, edges) = feed(&mut g, 120, 11_800, 14_400, Some(0.2));
+        assert!(paused && edges == [CpuEdge::SteppedBack], "paused={paused} edges={edges:?}");
+        // Borderline feedback after stepping back (rest 5.5 ms, hold 4.0 ms — previously resumed and oscillated): stays paused!
+        assert_eq!(feed(&mut g, 400, 10_000, 15_500, Some(4.0)), (true, vec![]));
+        // Clearly GPU-bound again (rest 14 ms, hold 8.0 ms): resumes after RESUME_FRAMES (300).
+        let (paused, edges) = feed(&mut g, 350, 7_000, 21_000, Some(8.0));
+        assert!(!paused && edges == [CpuEdge::Resumed], "paused={paused} edges={edges:?}");
+        // Second trip within CALM_RESET_FRAMES doubles backoff (300 -> 600).
+        let (paused, edges) = feed(&mut g, 160, 22_300, 30_700, Some(0.2));
+        assert!(paused && edges == [CpuEdge::SteppedBack] && g.backoff == 2, "backoff={}", g.backoff);
+        assert_eq!(feed(&mut g, 300, 6_000, 20_000, Some(9.0)), (true, vec![]));
+        let (paused, edges) = feed(&mut g, 350, 6_000, 20_000, None);
+        assert!(!paused && edges == [CpuEdge::Resumed], "paused={paused} edges={edges:?}");
+        // Third trip within CALM_RESET_FRAMES latches paused for the rest of the run (no endless swinging).
+        let (paused, edges) = feed(&mut g, 160, 22_300, 30_700, Some(0.2));
+        assert!(paused && edges == [CpuEdge::Latched] && g.latched);
+        assert_eq!(feed(&mut g, 1000, 4_000, 24_000, Some(15.0)), (true, vec![]));
+        assert_eq!(cpu_guard_said(0, 0), "");
+        assert_eq!(cpu_guard_said(420, 2), "; cpu guard: stepped back 420 frames (2 times)");
+    }
 
     /// Without queues of its own nothing is stopped; stopped, no pass goes there, and none that the title allows meanwhile.
     #[test]
@@ -1363,6 +1749,74 @@ mod tests {
             assert!(!is_for(Pc { generated_too: true, ..other }), "{other:?}");
         }
         assert!(!Pc::default().generated_too);
+    }
+
+    /// With mods switched on in the menu it is on by itself only where `mods_too` (or `MORE_PCS=mods`) says so, and on the measured card class alone.
+    #[test]
+    fn mods_have_it_by_itself_only_where_that_is_said() {
+        let ours = Pc { card: Some((NVIDIA, 11_994)), rtx_40: true, rays: true, ..Pc::default() };
+        let modded = Pc { mods: true, ..ours };
+        assert!(is_for(ours) && !is_for(modded) && is_for(Pc { mods_too: true, ..modded }) && is_for(Pc { mods_too: true, ..ours }));
+        for other in [
+            Pc { rtx_40: false, ..modded },
+            Pc { rtx_40: false, rtx_30: true, ..modded },
+            Pc { rtx_40: false, rtx_50: true, ..modded },
+            Pc { few: true, ..modded },
+            Pc { rays: false, ..modded },
+            Pc { generates: true, ..modded },
+            Pc { card: Some((NVIDIA, 8_100)), ..modded },
+            Pc { card: Some((0x1002, 16_384)), ..modded },
+        ] {
+            assert!(!is_for(Pc { mods_too: true, ..other }), "{other:?}");
+        }
+        // Both generated pictures and mods on together need both switches, and still require rays on and the measured card class.
+        let both = Pc { generates: true, mods: true, ..ours };
+        assert!(!is_for(both) && !is_for(Pc { generated_too: true, ..both }) && !is_for(Pc { mods_too: true, ..both }));
+        assert!(is_for(Pc { generated_too: true, mods_too: true, ..both }));
+        assert!(!is_for(Pc { rays: false, generated_too: true, mods_too: true, ..both }));
+        // A lost card turns the second queue off for every one of these groups on the next start.
+        for pc in [ours, Pc { generates: true, generated_too: true, ..ours }, Pc { mods: true, mods_too: true, ..ours }, Pc { generated_too: true, mods_too: true, ..both }] {
+            assert_eq!(decide(None, false, true, pc, false, false), Why::Card(true), "{pc:?}");
+            assert_eq!(decide(None, false, true, pc, false, true), Why::Lost, "{pc:?}");
+        }
+        assert!(!Pc::default().mods_too);
+        // The defaults let generated pictures and mods in with rays on, while rays off stays out.
+        assert!(GENERATED_HAVE_IT && MODS_HAVE_IT && !RAYLESS_HAVE_IT);
+    }
+
+    /// RTX 30 (including 10 GB RTX 3080 at ~10,053 MB) and RTX 50 from `LEAST_MB` on get the second queue by themselves with rays,
+    /// each with its own `=0` opt-out and the same bad-end / lost-card safety net as RTX 40.
+    #[test]
+    fn rtx_30_and_50_have_it_by_itself_with_per_series_opt_out_and_bad_end_net() {
+        assert!(RTX_30_HAVE_IT && RTX_50_HAVE_IT);
+        assert!(!Pc::default().rtx_30_too && !Pc::default().rtx_50_too);
+        let rtx30_10g = Pc { card: Some((NVIDIA, 10_053)), rtx_30: true, rtx_30_too: true, rays: true, ..Pc::default() };
+        let rtx50_12g = Pc { card: Some((NVIDIA, 12_010)), rtx_50: true, rtx_50_too: true, rays: true, ..Pc::default() };
+        assert!(is_for(rtx30_10g) && is_for(rtx50_12g));
+        // Per-series opt-out (`=0`) removes only that series.
+        assert!(!is_for(Pc { rtx_30_too: false, ..rtx30_10g }));
+        assert!(!is_for(Pc { rtx_50_too: false, ..rtx50_12g }));
+        assert!(is_for(Pc { rtx_30_too: false, ..rtx50_12g }));
+        assert!(is_for(Pc { rtx_50_too: false, ..rtx30_10g }));
+        // 8 GB cards, RTX 20, rayless, few cores, Radeon and Intel Arc stay out.
+        for no in [
+            Pc { card: Some((NVIDIA, 8_188)), ..rtx30_10g },
+            Pc { card: Some((NVIDIA, 8_188)), ..rtx50_12g },
+            Pc { card: Some((NVIDIA, 11_000)), rtx_30: false, ..rtx30_10g },
+            Pc { rays: false, ..rtx30_10g },
+            Pc { rays: false, ..rtx50_12g },
+            Pc { few: true, ..rtx30_10g },
+            Pc { few: true, ..rtx50_12g },
+            Pc { card: Some((0x1002, 16_384)), ..rtx50_12g },
+            Pc { card: Some((0x8086, 12_216)), ..rtx50_12g },
+        ] {
+            assert!(!is_for(no), "{no:?}");
+        }
+        // Bad-end / lost-card safety net disables automatic activation on both series.
+        for pc in [rtx30_10g, rtx50_12g] {
+            assert_eq!(decide(None, false, true, pc, false, false), Why::Card(true), "{pc:?}");
+            assert_eq!(decide(None, false, true, pc, false, true), Why::Lost, "{pc:?}");
+        }
     }
 
     /// Whom the launcher sets up anew plays without rays and with generated pictures: it takes both words, and the rest of the rule holds.
@@ -1491,6 +1945,34 @@ mod tests {
         for (n, needs) in NEEDS.iter().enumerate() {
             assert_eq!(made_of(all, |at| at != n), all & !needs.kind, "{n}");
         }
+    }
+
+    /// The four safe remaining kinds (`0x4`, `0x8`, `0x200`, `0x8000`) go by themselves on NVIDIA cards with queues,
+    /// while `0x400` (`LIGHTS_WATER`) stays opt-in alone, and `MORE_SWITCH=0`, `SAVINGS=0`, `WITHOUT=...`, and per-kind `=0` each take them back.
+    #[test]
+    fn safe_more_kinds_go_by_themselves_with_opt_outs_and_water_light_stays_off() {
+        assert!(MORE_BY_ITSELF);
+        assert_eq!([None, Some(""), Some("1"), Some(" On "), Some("0"), Some("off")].map(|s| more_switch_on(s, true)), [true, true, true, true, false, false]);
+        assert_eq!([None, Some(""), Some("1"), Some("0")].map(|s| more_switch_on(s, false)), [false, false, true, false]);
+        // Default on: the four safe kinds are wanted by themselves; `LIGHTS_WATER` (`0x400`) is not.
+        for kind in [0x4, 0x8, WATER, 0x8000] {
+            assert_eq!(more_kind_wanted(kind, None, false, true, true, false), (true, true), "{kind:#x}");
+            // Per-kind `=0` opts out that single kind; `MORE_SWITCH=0`, `SAVINGS=0`, and explicit `WITHOUT=...` opt out all four.
+            assert_eq!(more_kind_wanted(kind, Some(false), false, true, true, false), (false, false), "{kind:#x} own=0");
+            assert_eq!(more_kind_wanted(kind, None, false, false, true, false), (false, false), "{kind:#x} MORE=0");
+            assert_eq!(more_kind_wanted(kind, None, false, true, false, false), (false, false), "{kind:#x} SAVINGS=0");
+            assert_eq!(more_kind_wanted(kind, None, false, true, true, true), (false, false), "{kind:#x} WITHOUT set");
+            // Explicit per-kind `=1` or turns still wins over `MORE=0` / `SAVINGS=0` / `WITHOUT`.
+            assert_eq!(more_kind_wanted(kind, Some(true), false, false, false, true), (true, false), "{kind:#x} own=1");
+            assert_eq!(more_kind_wanted(kind, None, true, false, false, true), (true, false), "{kind:#x} turns");
+        }
+        // Water light (`0x400`) is never turned on by `MORE_BY_ITSELF`, only by its own switch or turns.
+        assert_eq!(more_kind_wanted(LIGHTS_WATER, None, false, true, true, false), (false, false));
+        assert_eq!(more_kind_wanted(LIGHTS_WATER, Some(true), false, true, true, false), (true, false));
+        assert_eq!(more_kind_wanted(LIGHTS_WATER, None, true, false, false, false), (true, false));
+        // Combined with `stays(None, true, true)` (`0x860c`), enabling the four safe kinds leaves only `0x400` (`LIGHTS_WATER`) held back.
+        let stay = stays(None, true, true).unwrap().now(0, 0xde4f);
+        assert_eq!(shared_out(0xde4f, stay, 0x4 | 0x8 | WATER | 0x8000), (0xde4f & !LIGHTS_WATER, LIGHTS_WATER));
     }
 
     /// The code that is compared names the word that is read.

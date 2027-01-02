@@ -181,7 +181,7 @@ fn the_frame_generator_by_itself_is_named() {
 /// What stands around the rows, and why a row does nothing, is in every language's file, with the same places for numbers and names.
 #[test]
 fn the_words_around_the_rows_are_said_in_every_language() {
-    const KEYS: [&str; 36] = [
+    const KEYS: [&str; 37] = [
         "look.strip.autosave",
         "look.strip.hold",
         "look.more.label",
@@ -205,6 +205,7 @@ fn the_words_around_the_rows_are_said_in_every_language() {
         "look.not_ready.movie_gate",
         "look.not_ready.chroma_scrub",
         "look.not_ready.rain_range",
+        "look.not_ready.fly_keys_native",
         "look.not_ready.hud_placement",
         "look.not_ready.hud_scale",
         "look.shape.own",
@@ -1005,23 +1006,38 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
             (s.opts.iter().map(|o| o.wanted).collect::<Vec<_>>(), extra::current(s, row), menu::series_s(s))
         };
         let light = ["global_illumination_quality", "reflection_quality", "bvh_quality"].map(option);
+        let sharper = option("sharper_textures");
         let raised = || light.map(|o| state().as_ref().unwrap().opts[o].wanted);
         look::studio::remember(state().as_mut().unwrap());
         let before = all();
-        picture::apply_preset(state().as_mut().unwrap(), row, place("pro"));
-        look::studio::remember(state().as_mut().unwrap());
-        assert!(all() != before);
-        look::studio::undo(state().as_mut().unwrap());
-        assert_eq!(all(), before);
-        assert_eq!(raised(), [None; 3]);
-        picture::apply_preset(state().as_mut().unwrap(), row, place("pro"));
+        for from in ["pro", "max"] {
+            picture::apply_preset(state().as_mut().unwrap(), row, place(from));
+            look::studio::remember(state().as_mut().unwrap());
+            assert!(all() != before, "{from}");
+            look::studio::undo(state().as_mut().unwrap());
+            assert_eq!(all(), before, "{from} undo");
+            assert_eq!(raised(), [None; 3], "{from} undo light");
+            assert!(state().as_ref().unwrap().opts[sharper].wanted.is_none(), "{from} undo sharper");
+            for back in ["high", "custom"] {
+                picture::apply_preset(state().as_mut().unwrap(), row, place(from));
+                picture::apply_preset(state().as_mut().unwrap(), row, place(back));
+                assert_eq!(raised(), [None; 3], "{from} -> {back} light");
+                assert!(state().as_ref().unwrap().opts[sharper].wanted.is_none(), "{from} -> {back} sharper");
+            }
+            look::studio::remember(state().as_mut().unwrap());
+            look::studio::undo(state().as_mut().unwrap());
+            assert_eq!(all(), before, "{from} restore");
+        }
+        // A manual change to sharper_textures while on Max stays intact when switching to another preset.
+        let sharper_off = state().as_ref().unwrap().opts[sharper].def.choices.iter().position(|c| c.text == "off").unwrap();
+        picture::apply_preset(state().as_mut().unwrap(), row, place("max"));
+        menu::change(state().as_mut().unwrap(), sharper, Some(sharper_off));
         picture::apply_preset(state().as_mut().unwrap(), row, place("high"));
-        assert_eq!(raised(), [None; 3]);
+        assert_eq!(state().as_ref().unwrap().opts[sharper].wanted, Some(sharper_off));
         look::studio::remember(state().as_mut().unwrap());
         look::studio::undo(state().as_mut().unwrap());
         assert_eq!(all(), before);
         // "Photographic" takes all of its extras back on another preset, on Custom, and on Undo.
-        let sharper = option("sharper_textures");
         let crisp = extra::start("crisp_shadows").unwrap();
         let aniso = extra::start("aniso").unwrap();
         let before_starts = {
@@ -1272,13 +1288,13 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
         assert!(!menus().contains("rt_faster") && !menus().contains("faster_rays"), "{}", menus());
         assert_eq!(extra::STARTS[faster].values[extra::current(state().as_ref().unwrap(), faster)].0, by_itself("faster_rays"));
     }
-    for key in ["fps60", "extra_fps", "optimised", "reflex_own_lead", "second_queue", "rt_faster", "eight_gb", "sharp_at_speed", "far_detail", "crisp_shadows", "more_shaders", "shorter_waits", "light_halves", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
+    for key in ["fps60", "extra_fps", "optimised", "reflex_own_lead", "second_queue", "rt_faster", "eight_gb", "sharp_at_speed", "far_detail", "crisp_shadows", "far_car_shadows", "more_shaders", "shorter_waits", "light_halves", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
         assert!(extra::start(key).is_some() && extra::from_next_start(key), "{key} is read once, at the start");
     }
-    for key in ["vignette", "lens_flare", "ray_reconstruction", "rr_preset", "water_light", "dlss_preset", "stretch", "sensitivity", "vibration_strength", "stats_fps"] {
+    for key in ["vignette", "lens_flare", "ray_reconstruction", "rr_preset", "water_light", "dlss_preset", "stretch", "sensitivity", "vibration_strength", "stats_fps", "fine_hair", "texture_nearest", "texture_near"] {
         assert!(extra::start(key).is_some() && !extra::from_next_start(key), "{key} counts at once");
     }
-    for key in ["look.section.sun_shadows", "look.start.crisp_shadows.label", "look.start.crisp_shadows.about", "look.start.eight_gb.label", "look.start.eight_gb.about", "look.start.sharp_at_speed.label", "look.start.sharp_at_speed.about", "look.start.far_detail.label", "look.start.far_detail.about", "look.start.rt_faster.label", "look.start.rt_faster.about", "look.start.fps60.label", "look.start.fps60.about", "look.start.optimised.about", "look.start.reflex_own_lead.about", "advice.fps60.card", "menu.choice.optimised_all", "menu.choice.optimised_small"] {
+    for key in ["look.section.sun_shadows", "look.start.crisp_shadows.label", "look.start.crisp_shadows.about", "look.start.far_car_shadows.label", "look.start.far_car_shadows.about", "look.start.fine_hair.label", "look.start.fine_hair.about", "look.not_ready.fine_hair_card", "look.not_ready.fine_hair_dlss", "menu.choice.as_texture_quality", "look.start.texture_nearest.label", "look.start.texture_nearest.about", "look.start.texture_near.label", "look.start.texture_near.about", "look.start.eight_gb.label", "look.start.eight_gb.about", "look.start.sharp_at_speed.label", "look.start.sharp_at_speed.about", "look.start.far_detail.label", "look.start.far_detail.about", "look.start.rt_faster.label", "look.start.rt_faster.about", "look.start.fps60.label", "look.start.fps60.about", "look.start.optimised.about", "look.start.reflex_own_lead.about", "advice.fps60.card", "menu.choice.optimised_all", "menu.choice.optimised_small"] {
         assert!(i18n::lookup(key).is_some(), "{key}");
     }
     for key in ["advice.fg_memory.head", "look.value.timing_nvidia", "look.value.timing_more_fps", "look.start.reflex_own_lead.about", "advice.fg_memory.rests", "look.start.fg_keep_full.label", "look.start.fg_keep_full.about", "look.start.fg_room.label", "look.start.fg_room.about"] {
@@ -1383,6 +1399,92 @@ fn deband_row_is_ready_defaults_off_and_localized_in_all_twelve_locales() {
     assert_eq!(count, 12, "expected all 12 locale files");
 }
 
+/// "Shadows under far cars": a row of Sun shadows, Off by itself, read once at the start, and worded in every language.
+#[test]
+fn far_car_shadows_row_is_ready_defaults_off_and_localized_in_all_twelve_locales() {
+    let i = extra::start("far_car_shadows").expect("far_car_shadows row");
+    let row = &extra::STARTS[i];
+    assert_eq!((row.first, row.values[0].0, row.values[1].0), (Some(crate::engine::mends::FAR_CAR_SHADOWS), "0", "1"));
+    assert!(extra::from_next_start(row.key));
+    assert!(base::begin::has(row.key) && base::ready::start(row.key));
+    assert_eq!([extra::shown_of(row, Some("1"), 0), extra::shown_of(row, Some("on"), 0), extra::shown_of(row, Some("0"), 1), extra::shown_of(row, None, 0)], [1, 1, 0, 0]);
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(&locales_dir).expect("locales dir").flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("locale json");
+        for key in ["\"look.start.far_car_shadows.label\"", "\"look.start.far_car_shadows.about\""] {
+            assert!(text.contains(key), "{} missing {key}", path.display());
+        }
+        count += 1;
+    }
+    assert_eq!(count, 12, "expected all 12 locale files");
+}
+
+/// "Fly planes and helicopters with": a live row of Vehicle, Numpad by default, and worded in every language.
+#[test]
+fn fly_keys_row_is_ready_defaults_to_numpad_and_localized_in_all_twelve_locales() {
+    let i = extra::start("fly_keys").expect("fly_keys row");
+    let row = &extra::STARTS[i];
+    assert_eq!((row.store, row.first, row.values[0].0, row.values[1].0), (extra::Store::Controls, None, "numpad", "arrows"));
+    assert!(!extra::from_next_start(row.key));
+    assert_eq!(base::ready::start(row.key), xiaohu_native_input::truekeys::on());
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(&locales_dir).expect("locales dir").flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("locale json");
+        for key in [
+            "\"look.not_ready.fly_keys_native\"",
+            "\"look.start.fly_keys.label\"",
+            "\"look.start.fly_keys.about\"",
+            "\"look.start.fly_keys.numpad\"",
+            "\"look.start.fly_keys.arrows\"",
+        ] {
+            assert!(text.contains(key), "{} missing {key}", path.display());
+        }
+        count += 1;
+    }
+    assert_eq!(count, 12, "expected all 12 locale files");
+}
+
+/// "Finer hair": a live row of Detail on Picture, On by default, dimmed off NVIDIA or without DLSS, and worded in every language.
+#[test]
+fn fine_hair_row_is_live_defaults_on_and_localized_in_all_twelve_locales() {
+    let i = extra::start("fine_hair").expect("fine_hair row");
+    let row = &extra::STARTS[i];
+    assert_eq!((row.first, row.values[0].0, row.values[1].0), (Some("XIAOHU_NATIVE_FINE_HAIR"), "1", "0"));
+    assert!(!extra::from_next_start(row.key));
+    assert!(base::at_once::is(row.key));
+    assert_eq!(base::ready::start(row.key), base::begin::nvidia_draws() && crate::render::upscaler::is_dlss());
+    assert_eq!([extra::shown_of(row, Some("1"), 1), extra::shown_of(row, Some("on"), 1), extra::shown_of(row, Some("0"), 0), extra::shown_of(row, Some("off"), 0), extra::shown_of(row, None, 0)], [0, 0, 1, 1, 0]);
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(&locales_dir).expect("locales dir").flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("locale json");
+        for key in [
+            "\"look.start.fine_hair.label\"",
+            "\"look.start.fine_hair.about\"",
+            "\"look.not_ready.fine_hair_card\"",
+            "\"look.not_ready.fine_hair_dlss\"",
+        ] {
+            assert!(text.contains(key), "{} missing {key}", path.display());
+        }
+        count += 1;
+    }
+    assert_eq!(count, 12, "expected all 12 locale files");
+}
+
 #[test]
 fn a_small_card_starts_as_the_smaller_console_unless_the_player_chose() {
     let of = |kept: Option<&str>, mib: u64| console_of(kept.map(str::to_owned), mib << 20);
@@ -1394,4 +1496,50 @@ fn a_small_card_starts_as_the_smaller_console_unless_the_player_chose() {
     assert_eq!(of(None, 10240), None);
     assert_eq!(of(None, 0), None);
     assert_eq!(of(Some("series-s"), 24576).as_deref(), Some("series-s"));
+}
+
+/// "Nearest textures" and "Near textures": live rows right below Texture quality, defaulting to "As Texture quality", and worded in all 12 locales.
+#[test]
+fn texture_nearest_and_near_rows_are_live_default_to_as_texture_quality_and_localized_in_all_twelve_locales() {
+    for (key, switch) in [
+        ("texture_nearest", crate::engine::TEXTURE_NEAREST_SWITCH),
+        ("texture_near", crate::engine::TEXTURE_NEAR_SWITCH),
+    ] {
+        let i = extra::start(key).unwrap_or_else(|| panic!("{key} row"));
+        let row = &extra::STARTS[i];
+        assert_eq!(row.first, Some(switch));
+        assert_eq!(row.values.iter().map(|&(v, _)| v).collect::<Vec<_>>(), ["", "0", "1", "2"]);
+        assert!(!extra::from_next_start(row.key));
+        assert!(base::at_once::is(row.key) && base::ready::start(row.key));
+        assert_eq!(
+            [
+                extra::shown_of(row, Some(""), 2),
+                extra::shown_of(row, Some("full"), 0),
+                extra::shown_of(row, Some("1 level down"), 0),
+                extra::shown_of(row, Some("2"), 0),
+                extra::shown_of(row, None, 0),
+            ],
+            [0, 1, 2, 3, 0]
+        );
+    }
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(&locales_dir).expect("locales dir").flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("locale json");
+        for key in [
+            "\"menu.choice.as_texture_quality\"",
+            "\"look.start.texture_nearest.label\"",
+            "\"look.start.texture_nearest.about\"",
+            "\"look.start.texture_near.label\"",
+            "\"look.start.texture_near.about\"",
+        ] {
+            assert!(text.contains(key), "{} missing {key}", path.display());
+        }
+        count += 1;
+    }
+    assert_eq!(count, 12, "expected all 12 locale files");
 }

@@ -308,6 +308,20 @@ static QUEUE_TABLE: Table<40> = Table({
 });
 
 extern "system" fn runs(this: &Queue, count: u32, lists: *const usize) {
+    if crate::system::cores::hybrid_on() {
+        thread_local! {
+            static STEERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !STEERED.get() {
+            STEERED.set(true);
+            if crate::system::cores::prefer_fast() {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::info!("threads: the engine's list-submission thread prefers the fast cores (hybrid placement)");
+                }
+            }
+        }
+    }
     for i in 0..count as usize {
         // SAFETY: the engine's array of its lists, which are closed.
         if let Some(list) = unsafe { List::at(lists.add(i).read()) } {

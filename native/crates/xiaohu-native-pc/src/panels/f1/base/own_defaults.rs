@@ -9,7 +9,7 @@
 //!
 //! **Not in the table, for they are not ours by themselves**: how fine the textures are read (the title's own rule for an upscaler, `log2(drawn / output) - 1`:
 //! `crate::render`'s `samplers.rs`, `for_its_upscaler`; `CALM_MIP` is coarser than the title), and what is off until somebody asks: `SHARP_SHADOWS`,
-//! `CRISP_SHADOWS`, `FINE_HAIR`, `LOD_GRADIENT`, `FAR_DETAIL`, `FARTHER`, `SHARP_AT_SPEED`, `CALM_REFLECTIONS`, `RAYLESS_LIGHT`, `RT_OFF_LOOK`.
+//! `CRISP_SHADOWS`, `LOD_GRADIENT`, `FAR_DETAIL`, `FARTHER`, `SHARP_AT_SPEED`, `CALM_REFLECTIONS`, `RAYLESS_LIGHT`, `RT_OFF_LOOK`.
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -81,6 +81,8 @@ const ALL: &[Own] = &[
     Own { word: "rays_rest", switch: "XIAOHU_NATIVE_FASTER_RAYS", costs: [0.0, 0.0], known: Guessed, sees: "bounced light may be a frame late", then: Stays },
     // engine/parts.rs, `RAYLESS_LEAN`; 1 Jan 2027 (4.3.2), on an RTX alone. Its parts were measured in turns, each by itself, and add up to this.
     Own { word: "rayless_rest", switch: "XIAOHU_NATIVE_RAYLESS_LEAN", costs: [0.0, -0.78], known: Run, sees: "without rays, shine may be a frame late", then: Stays },
+    // render/hair.rs, emit/strands.rs; 2 Jan 2027 (4.3.3), NVIDIA pack 9+ with DLSS. Measured 0 ms and cleaner strands.
+    Own { word: "fine_hair", switch: "XIAOHU_NATIVE_FINE_HAIR", costs: [0.0, 0.0], known: Run, sees: "finer hair strands on NVIDIA with DLSS", then: Stays },
     // engine/mends/{hair_sun,first_move,water_glass}.rs; 29 Dec 2026. Mistakes of the title's that show.
     Own { word: "mends", switch: "XIAOHU_NATIVE_HAIR_SUN_SHADOWS", costs: [0.0, 0.0], known: Guessed, sees: "hair, new things' shadows and glass under water are right", then: Stays },
     // engine/parts.rs, `SAVINGS`; 2 Jan 2027 (4.3.2), on NVIDIA/RTX alone (one list; strike any loser).

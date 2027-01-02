@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::clock;
 use super::engine::Pipe;
 use super::layouts::Bound;
-use super::passes::{Is, Pass, Seen, plain, texture, turn};
+use super::passes::{Is, Pass, Seen, barriers, buffer_uav, plain, texture, turn};
 use super::recorder::{Recorder, Renderer};
 use super::records::Says;
 use super::textures::Tex;
@@ -76,6 +76,7 @@ pub(crate) fn ask(on: bool) {
         *held(&LAST) = None;
         filters::used();
         filters::sync_glass_rays();
+        filters::sync_angle_curve();
     }
 }
 
@@ -165,7 +166,11 @@ fn raw_said(asked: bool, there: bool, unfiltered: bool) -> &'static str {
 
 static MODEL: AtomicU32 = AtomicU32::new(0);
 
-/// Preset D in NVIDIA NGX Ray Reconstruction (reduces trailing behind moving cars and on wet roads).
+/// Plain word `lighter` in `rr_preset` / `XIAOHU_NATIVE_RR_PRESET` and `RR_LIGHTER` (`XIAOHU_NATIVE_RR_LIGHTER`):
+/// tries Preset A (2023 CNN, still embedded in `nvngx_dlssd.dll 310.9.16.0`), falling back to Preset D then auto if refused.
+pub(crate) const LIGHTER: u32 = 100;
+/// Preset A (legacy CNN) and Preset D (Swin Transformer v1) in NVIDIA NGX Ray Reconstruction.
+const PRESET_A: u32 = 1;
 const PRESET_D: u32 = 4;
 const PRESET_D_SWITCH: &str = "XIAOHU_NATIVE_RR_PRESET_D";
 
@@ -184,17 +189,51 @@ fn preset_d_default() -> bool {
     })
 }
 
+fn chosen_or(chosen: u32, lighter_part_on: bool) -> u32 {
+    if chosen == 0 && lighter_part_on { LIGHTER } else { chosen }
+}
+
 fn resolved_model(chosen: u32, prefer_d: bool) -> u32 {
     if chosen == 0 && prefer_d { PRESET_D } else { chosen }
 }
 
-/// The model the player wants, by the library's number (0: its own choice).
+fn candidates_for(chosen: u32, prefer_d: bool, lighter_part_on: bool) -> Vec<u32> {
+    match chosen_or(chosen, lighter_part_on) {
+        LIGHTER => vec![PRESET_A, PRESET_D, 0],
+        0 if prefer_d => vec![PRESET_D, 0],
+        0 => vec![0],
+        explicit => vec![explicit, 0],
+    }
+}
+
+/// The model the player wants, by the library's number (0: its own choice; [`LIGHTER`]: lighter model).
 pub(crate) fn ask_model(model: u32) {
-    MODEL.store(model, Relaxed);
+    if MODEL.swap(model, Relaxed) != model {
+        super::dlss::rr_begins_anew();
+    }
 }
 
 pub(super) fn model() -> u32 {
-    resolved_model(MODEL.load(Relaxed), preset_d_default())
+    resolved_model(chosen_or(MODEL.load(Relaxed), crate::engine::parts::RR_LIGHTER.on()), preset_d_default())
+}
+
+/// Ordered preset candidates to try when creating the Ray Reconstruction feature.
+pub(super) fn model_candidates() -> Vec<u32> {
+    candidates_for(MODEL.load(Relaxed), preset_d_default(), crate::engine::parts::RR_LIGHTER.on())
+}
+
+/// Logged once for each preset that `lighter` resolves to.
+pub(super) fn says_lighter(actual: u32) {
+    static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut said = held(&SAID);
+    if said.len() < 8 && !said.contains(&actual) {
+        said.push(actual);
+        let name = match actual {
+            1..=26 => char::from(b'A' + actual as u8 - 1).to_string(),
+            _ => "Auto".to_owned(),
+        };
+        tracing::info!("Ray Reconstruction: \"lighter\" resolved to Preset {name} (F1 > Ray Reconstruction preset, or XIAOHU_NATIVE_RR_LIGHTER)");
+    }
 }
 
 /// Whether it is to be had, or why not, by what the library says: that it has it, that it wants another driver, and how it began. `file`: some folder
@@ -994,6 +1033,233 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     Ok((guides, motion))
 }
 
+/// Records guides, specular motion, and optional raw-reflection light cleanup.
+/// When `RR_OWN_LEAN` (`XIAOHU_NATIVE_RR_OWN_LEAN=1`) is on, overlaps independent passes in waves with targeted
+/// buffer UAV barriers and batched texture transitions (bit-identical outputs); otherwise runs the existing serial path.
+pub(super) fn guides_and_light(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList7,
+    found: &Found,
+    render: [u32; 2],
+    before: &Before,
+    clean_in: Option<(&Tex, Option<&Tex>)>,
+) -> Result<(Guides, Option<ID3D12Resource>, Option<[ID3D12Resource; 2]>), String> {
+    if !crate::engine::parts::RR_OWN_LEAN.on() {
+        let (guides, motion) = guides(device, list, found, render, before)?;
+        let clean = clean_in.and_then(|(color, mask)| light(device, list, color, mask, render));
+        return Ok((guides, motion, clean));
+    }
+    guides_lean(device, list, found, render, before, clean_in)
+}
+
+fn guides_lean(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList7,
+    found: &Found,
+    render: [u32; 2],
+    before: &Before,
+    clean_in: Option<(&Tex, Option<&Tex>)>,
+) -> Result<(Guides, Option<ID3D12Resource>, Option<[ID3D12Resource; 2]>), String> {
+    static LEAN_FRAMES: AtomicU64 = AtomicU64::new(0);
+    static LEAN_SKIPPED: AtomicU64 = AtomicU64::new(0);
+    let n = LEAN_FRAMES.fetch_add(1, Relaxed) + 1;
+    if n == 1 {
+        tracing::info!("Ray Reconstruction: lean pre-pass scheduling active (targeted barriers, wave overlap; XIAOHU_NATIVE_RR_OWN_LEAN=0: off)");
+    }
+
+    let mut all = held(&MADE);
+    GUIDES_REST.used.store(true, Relaxed);
+    let all = all.get_or_insert_default();
+    all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    if all.guides.as_ref().is_some_and(|g| g.0 != render) {
+        let old = all.guides.take().into_iter().flat_map(|g| g.1).chain(all.reflector.take()).chain(all.motion.take()).collect();
+        all.left.push((Instant::now(), old));
+    }
+    if all.guides.is_none() {
+        let [a, b, c, d] = FORMATS.map(|f| texture(device, render, f));
+        all.guides = Some((render, [a?, b?, c?, d?]));
+    }
+    if all.pass.is_none() {
+        all.pass = Some(Pass::new(device, PROGRAM, WORDS as u32, 7, 4)?);
+    }
+    if found.glass.is_some() && all.reflector.is_none() {
+        all.reflector = Some(texture(device, render, glass::DEPTH)?);
+    }
+    let far = found.mirrored.as_ref();
+    let want_motion = far.is_some() && found.exact;
+    if want_motion && all.motion.is_none() {
+        all.motion = Some(texture(device, render, motion::FORMAT)?);
+    }
+    let reflector_res = all.reflector.clone();
+    let motion_res = all.motion.clone();
+    let (Some(pass), Some((_, guides))) = (&mut all.pass, &all.guides) else { return Err("no guides".into()) };
+
+    let wave = if want_motion {
+        match objects::Wave::start(device, found.view.eye, before.view.map(|v| v.eye), found.hits) {
+            Ok(w) => {
+                if w.skipped_pair() {
+                    LEAN_SKIPPED.fetch_add(1, Relaxed);
+                }
+                Some(w)
+            }
+            Err(why) => lacks("how mirrored things move", &why),
+        }
+    } else {
+        None
+    };
+
+    let seen = |t: &'_ Arc<Tex>, format: u32| t.view_format(format, false, 0).map(|f| DXGI_FORMAT(f as i32)).unwrap_or_else(|| plain(DXGI_FORMAT(t.format as i32)));
+    let [colour, facing, head_on] = &found.surfaces;
+    let own = |t: &'static str| format!("{t} cannot be read");
+    let depth = found.depth.view_format(0, false, 0).ok_or_else(|| own("depth"))?;
+    let reads = [
+        Some((&colour.resource, seen(colour, SURFACES[0]))),
+        Some((&facing.resource, seen(facing, SURFACES[1]))),
+        Some((&facing.resource, seen(facing, SURFACES[1]))),
+        Some((&head_on.resource, seen(head_on, SURFACES[2]))),
+        far.map(|f| (&f[0].resource, DXGI_FORMAT_R16G16_FLOAT)),
+        far.map(|f| (&f[1].resource, DXGI_FORMAT_R32_UINT)),
+        Some((&found.depth.resource, DXGI_FORMAT(depth as i32))),
+    ];
+    let writes = [0, 1, 2, 3].map(|i| (&guides[i], FORMATS[i]));
+
+    // Wave 1 (parallel): guides + rr_light (if raw) + objects::ask (if prior frame & hit buffer).
+    clock::part("guides");
+    let g_start = [(&guides[0], Is::Home, Is::Written), (&guides[1], Is::Home, Is::Written), (&guides[2], Is::Home, Is::Written), (&guides[3], Is::Home, Is::Written)];
+    barriers(list, &g_start, &[]);
+    pass.run(device, list, &words(render, &found.view, far.is_some(), found.raw), &reads, &writes, render.map(|s| s.div_ceil(8)));
+
+    let pending_light = clean_in.and_then(|(color, mask)| {
+        let as_it_is = |t: &Tex| t.view_format(0, false, 0).map(|f| plain(DXGI_FORMAT(f as i32)));
+        let Some(format) = as_it_is(color) else { return lacks("a clean picture", "the picture cannot be read") };
+        let mask = mask.and_then(|m| Some((&m.resource, as_it_is(m)?)));
+        match light::dispatch_lean(device, list, (&color.resource, format), mask, render) {
+            Ok(pending) => {
+                has("a clean picture");
+                Some(pending)
+            }
+            Err(why) => lacks("a clean picture", &why),
+        }
+    });
+
+    if let Some(w) = &wave {
+        clock::part("how things moved");
+        if let Err(why) = w.ask(device, list) {
+            _ = lacks::<()>("how mirrored things move", &why);
+        }
+    }
+
+    // Barrier 1 + Wave 2 (parallel): water (writes guides[1..4] only, skips guides[0] barrier) + objects::pair.
+    let mut b1_tex = Vec::with_capacity(3);
+    if found.water.is_some() {
+        b1_tex.extend([(&guides[1], Is::Written, Is::Written), (&guides[2], Is::Written, Is::Written), (&guides[3], Is::Written, Is::Written)]);
+    }
+    let b1_buf: Vec<&ID3D12Resource> = wave.as_ref().and_then(objects::Wave::pairs_buf).into_iter().collect();
+    barriers(list, &b1_tex, &b1_buf);
+    if let Some(sea) = &found.water {
+        match water::record(device, list, sea, &found.view, (&found.depth.resource, DXGI_FORMAT(depth as i32)), guides, render) {
+            Ok(()) => has("water"),
+            Err(why) => _ = lacks::<()>("water", &why),
+        }
+    }
+    if let Some(w) = &wave {
+        clock::part("how things moved");
+        if let Err(why) = w.pair(device, list) {
+            _ = lacks::<()>("how mirrored things move", &why);
+        }
+    }
+
+    // Barrier 2 + Wave 3 (parallel): glass + objects::reset.
+    let mut b2_tex = Vec::with_capacity(5);
+    let reflector_written = found.glass.is_some() && reflector_res.is_some();
+    if let (Some(_), Some(reflector)) = (&found.glass, &reflector_res) {
+        b2_tex.extend([
+            (&guides[0], Is::Written, Is::Written),
+            (&guides[1], Is::Written, Is::Written),
+            (&guides[2], Is::Written, Is::Written),
+            (&guides[3], Is::Written, Is::Written),
+            (reflector, Is::Home, Is::Written),
+        ]);
+    }
+    let b2_buf: Vec<&ID3D12Resource> = wave.as_ref().and_then(objects::Wave::pairs_buf).into_iter().collect();
+    barriers(list, &b2_tex, &b2_buf);
+    let mut behind_glass = None;
+    if let (Some(pane), Some(reflector)) = (&found.glass, &reflector_res) {
+        let depth_seen = (&found.depth.resource, DXGI_FORMAT(depth as i32));
+        match glass::record(device, list, pane, &found.view, depth_seen, guides, reflector, render) {
+            Ok(()) => {
+                has("glass");
+                behind_glass = Some(reflector.clone());
+            }
+            Err(why) => _ = lacks::<()>("glass", &why),
+        }
+    }
+    if let Some(w) = &wave {
+        clock::part("how things moved");
+        if let Err(why) = w.reset(device, list) {
+            _ = lacks::<()>("how mirrored things move", &why);
+        }
+    }
+
+    // Barrier 3: guides + reflector -> Home; pairs buffer UAV before objects::keep.
+    let mut b3_tex = Vec::with_capacity(5);
+    b3_tex.extend([(&guides[0], Is::Written, Is::Home), (&guides[1], Is::Written, Is::Home), (&guides[2], Is::Written, Is::Home), (&guides[3], Is::Written, Is::Home)]);
+    if reflector_written && let Some(reflector) = &reflector_res {
+        b3_tex.push((reflector, Is::Written, Is::Home));
+    }
+    let b3_buf: Vec<&ID3D12Resource> = wave.as_ref().and_then(objects::Wave::reset_buf).into_iter().collect();
+    barriers(list, &b3_tex, &b3_buf);
+    let guides_out = guides.clone();
+
+    // Wave 4: objects::keep -> Barrier 4 (before/pairs UAV + motion Home->Written) -> rr_motion.
+    let mut motion_written = None;
+    let mut motion_out = None;
+    if let (Some(w), Some(to)) = (&wave, motion_res) {
+        clock::part("how things moved");
+        if let Err(why) = w.keep(device, list) {
+            _ = lacks::<()>("how mirrored things move", &why);
+        }
+        let keep_bufs = w.keep_bufs();
+        let b4_buf: &[&ID3D12Resource] = if w.active() { &keep_bufs } else { &[] };
+        barriers(list, &[(&to, Is::Home, Is::Written)], b4_buf);
+        motion_written = Some(to.clone());
+        let as_it_is = |t: &Tex| t.view_format(0, false, 0).map(|f| DXGI_FORMAT(f as i32)).ok_or("a texture cannot be read");
+        let ran = (|| -> Result<(), String> {
+            let depth_seen = (&found.depth.resource, as_it_is(&found.depth)?);
+            let reflector_seen = behind_glass.as_ref().map_or(depth_seen, |r| (r, glass::DEPTH));
+            let from = motion::From { reflector: reflector_seen, depth: depth_seen, vectors: (&found.vectors.resource, as_it_is(&found.vectors)?), guides: &guides_out, hits: found.hits };
+            motion::record_with_pairs(device, list, &from, &found.view, before.view, before.scale, &w.pairs, &to, render)
+        })();
+        match ran {
+            Ok(()) => {
+                has("how mirrored light moves");
+                if found.hits != 0 && before.view.is_some() {
+                    has("how mirrored things move by themselves");
+                }
+                motion_out = Some(to);
+            }
+            Err(why) => _ = lacks::<()>("how mirrored things move", &why),
+        }
+    }
+
+    // Barrier 5: motion + deferred rr_light outputs -> Home.
+    {
+        let mut b5_tex = Vec::with_capacity(5);
+        if let Some(to) = &motion_written {
+            b5_tex.push((to, Is::Written, Is::Home));
+        }
+        if let Some(pending) = &pending_light {
+            pending.push_finish(&mut b5_tex);
+        }
+        barriers(list, &b5_tex, &[]);
+    }
+
+    if n.is_multiple_of(600) {
+        tracing::info!("Ray Reconstruction: rr_own_lean: {n} frames lean, {} object ask/pair waves skipped", LEAN_SKIPPED.load(Relaxed));
+    }
+    Ok((guides_out, motion_out, pending_light.map(|p| p.made)))
+}
+
 /// Records what makes the picture without values no light has, and the mask of the points whose earlier frames count for little, for raw
 /// reflections. `None`: the library gets the engine's picture.
 pub(super) fn light(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: &Tex, mask: Option<&Tex>, render: [u32; 2]) -> Option<[ID3D12Resource; 2]> {
@@ -1106,6 +1372,20 @@ mod soft_mask_tests {
         assert_eq!(resolved_model(0, true), PRESET_D);
         assert_eq!(resolved_model(5, true), 5);
         assert_eq!(resolved_model(4, false), 4);
+    }
+
+    #[test]
+    fn lighter_model_resolution_and_candidates_respect_explicit_choices() {
+        assert_eq!(chosen_or(0, false), 0);
+        assert_eq!(chosen_or(0, true), LIGHTER);
+        assert_eq!(chosen_or(PRESET_D, true), PRESET_D);
+        assert_eq!(chosen_or(5, true), 5);
+        assert_eq!(candidates_for(0, false, false), vec![0]);
+        assert_eq!(candidates_for(0, true, false), vec![PRESET_D, 0]);
+        assert_eq!(candidates_for(0, false, true), vec![PRESET_A, PRESET_D, 0]);
+        assert_eq!(candidates_for(0, true, true), vec![PRESET_A, PRESET_D, 0]);
+        assert_eq!(candidates_for(LIGHTER, false, false), vec![PRESET_A, PRESET_D, 0]);
+        assert_eq!(candidates_for(5, false, true), vec![5, 0]);
     }
 
     #[test]

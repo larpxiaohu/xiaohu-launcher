@@ -10,7 +10,7 @@
 //! Before anything rests, a whole frame has to have shown that both can be done ([`ready`]). If one cannot later on, whole frames follow until it can again, and after a few such nothing rests any more ([`Misses`]).
 //!
 //! Which passes these are and what they keep is taken over from another project (`native/NOTICE.md`).
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -21,7 +21,7 @@ use super::rays;
 use super::recorder::Recorder;
 use super::stand_in::{Place, StandIn, Wants};
 use super::textures::Tex;
-use crate::engine::parts::{ESTIMATE_REST, PROBES_SLOW, REST_LEAN};
+use crate::engine::parts::{ESTIMATE_REST, GATHER_1440_REST, GATHER_REST_DEAD, GATHER_REST_RR, PROBES_SLOW, REST_LEAN};
 
 /// What becomes of a pass in a frame at rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +52,12 @@ const LEFT_OUT: [u64; 14] = [
 /// Without ray tracing this is not recorded either: CS_ScreenProbes_PrefilterRadianceMips, which only the two that gather read. (Not the picture's depth made
 /// small, 0xaf70_2fa3_ced4_e6be: who reads that was looked up in one frame alone, and water or smoke would go by an old one.)
 const LEFT_OUT_WITHOUT_RAYS: [u64; 1] = [0x17e7_3620_4a05_a105];
+/// With ray tracing on (`GATHER_REST_DEAD`, bit-exact): passes whose outputs have zero readers on rested frames:
+/// `CS_ScreenProbes_PrefilterRadianceMips` (`17e73620`, read only by `CS_FinalGather_0/1` in `LEFT_OUT`) and
+/// `CS_ScreenSpaceBentCones_DisocclusionDilate` (`3811b073`, read only by active `34fb51b8` at `t1.7`, never by any rested stand-in,
+/// and overwritten every frame by `CS_ScreenSpaceBentConesCheckerboard` `117143a2`).
+const DEAD_WITH_RAYS: [u64; 2] = [0x17e7_3620_4a05_a105, 0x3811_b073_4e38_9cd6];
+static DEAD_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// CS_ScreenProbes_RadianceSpatialFilter.
 const FILTERS: u64 = 0x8cb2_7ccf_2d50_c606;
 /// CS_ScreenProbes_TemporalResolve.
@@ -125,13 +131,78 @@ pub(super) fn ours_rests() -> bool {
 }
 
 
-/// Whether a frame could rest. (Ray Reconstruction makes its picture from the rays of every frame.)
+/// Whether Ray Reconstruction blocks screen-probe gathering from resting: always blocked unless [`GATHER_REST_RR`] is on and raw reflections are off.
+fn rr_blocks(makes: bool, raw: bool, allow_rr: bool) -> bool {
+    makes && (raw || !allow_rr)
+}
+
+/// Whether a frame could rest. (Ray Reconstruction disables reflection denoisers, not `CS_ScreenProbes_TemporalResolve`; still held off unless [`GATHER_REST_RR`] is on without raw reflections.)
 pub(crate) fn ready() -> bool {
-    HANDS_ON.load(Acquire) && AGAIN.is_there() && !MISSED.are_too_many() && !super::rr::makes()
+    HANDS_ON.load(Acquire) && AGAIN.is_there() && !MISSED.are_too_many() && !blocked_by_rr()
+}
+
+/// Whether Ray Reconstruction currently prevents screen-probe gathering from resting.
+pub(crate) fn blocked_by_rr() -> bool {
+    rr_blocks(super::rr::makes(), super::rr::raw(), GATHER_REST_RR.on())
+}
+
+/// Whether DLSS Ray Reconstruction is currently making the frames (independent of [`GATHER_REST_RR`]).
+pub(crate) fn rr_making() -> bool {
+    super::rr::makes()
+}
+
+/// Whether raw reflections (`render.raw.pack` / `raw_light.rs`) are active under Ray Reconstruction.
+pub(crate) fn rr_raw() -> bool {
+    super::rr::raw()
 }
 
 pub(super) fn rests() -> bool {
     RESTS.load(Acquire)
+}
+
+/// Whether `hash` is `CS_ScreenProbes_PrefilterRadianceMips` (`17e736204a05a105`), skipped on rested RT frames by [`GATHER_1440_REST`]
+/// (zero RT readers when `CS_FinalGather_*` is skipped, verified on recorded ray-traced frames).
+#[inline]
+pub(super) fn prefilter_rested_rays(hash: u64) -> bool {
+    LEFT_OUT_WITHOUT_RAYS.contains(&hash) && super::light::rays() && GATHER_1440_REST.on()
+}
+
+fn dead_with_rays_refuses(rays: bool) -> Option<&'static str> {
+    (!rays).then_some("ray tracing is off (rayless rests already handle unread passes)")
+}
+
+fn dead_with_rays_is_there() -> bool {
+    static THERE: OnceLock<bool> = OnceLock::new();
+    *THERE.get_or_init(|| {
+        if !GATHER_REST_DEAD.wanted() {
+            return false;
+        }
+        let why = dead_with_rays_refuses(super::light::rays());
+        match why {
+            Some(why) => GATHER_REST_DEAD.is_not(why),
+            None => GATHER_REST_DEAD.is_there("frames at rest with rays leave out PrefilterRadianceMips and BentCones DisocclusionDilate"),
+        }
+        why.is_none()
+    })
+}
+
+/// Whether `hash` is an audited dead pass on rested frames with ray tracing on (`GATHER_REST_DEAD`).
+pub(super) fn dead_with_rays(hash: u64) -> bool {
+    DEAD_WITH_RAYS.contains(&hash) && dead_with_rays_is_there() && GATHER_REST_DEAD.works()
+}
+
+/// Notes one rested pass left out by [`dead_with_rays`].
+pub(super) fn counted_dead_skip() {
+    DEAD_SKIPPED.fetch_add(1, Relaxed);
+}
+
+fn format_dead_line(skipped: u64) -> Option<String> {
+    (skipped > 0).then(|| format!("gather_rest_dead: left out {skipped} unread rested passes (PrefilterRadianceMips / BentCones Dilate)"))
+}
+
+/// Summary line for the regular report (`render/hooks.rs`).
+pub(super) fn dead_line() -> Option<String> {
+    format_dead_line(DEAD_SKIPPED.swap(0, Relaxed))
 }
 
 /// What a frame at rest does with the program of this sum, if it is one of these. (Nothing is, while nobody asks.)
@@ -140,11 +211,14 @@ pub(super) fn of(hash: u64) -> Option<Rest> {
         return None;
     }
     known(hash).or_else(|| {
+        if dead_with_rays(hash) {
+            return Some(Rest::LeftOut);
+        }
         if !LEFT_OUT_WITHOUT_RAYS.contains(&hash) && !super::probes_shine::DEAD_AT_REST.contains(&hash) {
             return None;
         }
         if super::light::rays() {
-            return None;
+            return (LEFT_OUT_WITHOUT_RAYS.contains(&hash) && GATHER_1440_REST.on()).then_some(Rest::LeftOut);
         }
         let by_estimate = LEFT_OUT_WITHOUT_RAYS.contains(&hash) && (ESTIMATE_REST.on() || PROBES_SLOW.on());
         let by_shine = super::probes_shine::dead_at_rest(hash);
@@ -347,5 +421,29 @@ mod tests {
                     && u32::from_le_bytes(PROGRAM_LEAN[24..28].try_into().unwrap()) as usize == PROGRAM_LEAN.len()
             );
         }
+    }
+
+    #[test]
+    fn dead_with_rays_skips_only_audited_passes_and_formats_line() {
+        assert_eq!(DEAD_WITH_RAYS, [0x17e7_3620_4a05_a105, 0x3811_b073_4e38_9cd6]);
+        assert!(dead_with_rays_refuses(false).is_some() && dead_with_rays_refuses(true).is_none());
+        assert!(!DEAD_WITH_RAYS.contains(&0x1171_43a2_78e9_a631), "bent-cones checkerboard has lighting readers");
+        assert!(!DEAD_WITH_RAYS.contains(&0xaf70_2fa3_ced4_e6be), "water/smoke read downsampled depth");
+        assert!(DEAD_WITH_RAYS.iter().all(|&hash| known(hash).is_none()));
+        assert_eq!(format_dead_line(0), None);
+        assert_eq!(
+            format_dead_line(450).as_deref(),
+            Some("gather_rest_dead: left out 450 unread rested passes (PrefilterRadianceMips / BentCones Dilate)")
+        );
+    }
+
+    #[test]
+    fn rr_blocks_unless_gather_rest_rr_is_on_without_raw_reflections() {
+        assert!(!rr_blocks(false, false, false));
+        assert!(!rr_blocks(false, true, false));
+        assert!(rr_blocks(true, false, false), "blocked by default under RR");
+        assert!(rr_blocks(true, true, false), "blocked with raw reflections");
+        assert!(rr_blocks(true, true, true), "raw_light.rs decorrelates probes; must stay blocked");
+        assert!(!rr_blocks(true, false, true), "allowed under RR when GATHER_REST_RR is on and raw is off");
     }
 }

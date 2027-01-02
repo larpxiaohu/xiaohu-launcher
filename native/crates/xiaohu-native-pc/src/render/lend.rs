@@ -31,10 +31,15 @@ struct All {
 }
 
 impl All {
-    fn stand(&self, rank: THREAD_PRIORITY) {
+    fn stand(&self, rank: THREAD_PRIORITY, urgent: bool) {
+        let hybrid = crate::system::cores::hybrid_on();
+        let ids = if urgent || !hybrid { &[] } else { crate::system::cores::slow() };
         for &thread in &self.threads {
             // SAFETY: a thread of ours, by a handle that stays. (Where it may not be lifted it goes on as it is.)
             let _ = unsafe { SetThreadPriority(HANDLE(thread as *mut _), rank) };
+            if hybrid {
+                crate::system::cores::set_thread_preference(thread as *mut std::ffi::c_void, ids);
+            }
         }
     }
 }
@@ -51,9 +56,9 @@ impl Ranks {
         let mut all = self.all();
         all.threads.push(me.0 as usize);
         if all.waiting > 0 {
-            all.stand(above_the_rest());
+            all.stand(above_the_rest(), true);
         } else if usual() != THREAD_PRIORITY_NORMAL {
-            all.stand(usual());
+            all.stand(usual(), false);
         }
     }
 
@@ -62,7 +67,7 @@ impl Ranks {
         let mut all = self.all();
         all.waiting += 1;
         if all.waiting == 1 {
-            all.stand(above_the_rest());
+            all.stand(above_the_rest(), true);
         }
         Lent(self)
     }
@@ -75,7 +80,7 @@ impl Drop for Lent<'_> {
         let mut all = self.0.all();
         all.waiting -= 1;
         if all.waiting == 0 {
-            all.stand(usual());
+            all.stand(usual(), false);
         }
     }
 }

@@ -130,6 +130,40 @@ fn unseen_by_day(hour: i32, dense_air: bool, indoors: bool, speed_t: f32) -> boo
     speed_t >= 1.0 && !dense_air && !indoors && DAY.contains(&hour)
 }
 
+/// Whether ordinary headlights in the open air are washed out by bright midday sun even at walking/fighting speeds ([`super::parts::FOG_DAY_REST`]):
+/// outdoors (`INDOORS < 0.25`), dry and clear (not raining or foggy), between 08:00 and 18:00. Sweeping searchlights (`>= 80 m`) and new lamps still wake fog.
+fn unseen_by_day_walk(hour: i32, dense_air: bool, outdoors: bool) -> bool {
+    outdoors && is_day_and_dry_at(hour, dense_air)
+}
+
+/// Pure check: whether the clock hour (`08:00..18:00`) and weather (`!dense_air`) allow daytime-only fog pacing ([`super::parts::FOG_DAY_REST`]).
+pub(super) fn is_day_and_dry_at(hour: i32, dense_air: bool) -> bool {
+    DAY.contains(&hour) && !dense_air
+}
+
+/// Whether the title's clock is in daytime (`08:00..18:00`) and the air is dry and clear (not raining or heavily foggy, honoring forced weather).
+///
+/// # Safety
+/// On the thread of the title's update, after [`is_there`] found the clock and weather addresses.
+pub(super) unsafe fn is_day_and_dry(title: Title) -> bool {
+    CLOCK.get().is_some_and(|at| {
+        // SAFETY: by contract, `at + HOUR` is the title's clock hour.
+        let hour: i32 = unsafe { title.read(at + HOUR) };
+        is_day_and_dry_at(hour, super::rain::is_raining_or_foggy_effective(title.0))
+    })
+}
+
+/// Pure driving-speed daytime headlight suppression decision (`speed_t >= 1.0`): when `drive_outdoors` is true
+/// ([`super::parts::FOG_DRIVE_OUTDOORS`]), uses `outdoors_by_share` (`INDOORS < 0.25`) and forced-weather precedence (`dense_effective`) so non-zero
+/// exterior `ROOM` values and stale rainy cycle slots behind forced clear weather do not keep `fog_drive` at 0 %.
+fn drive_day_skip(hour: i32, speed_t: f32, drive_outdoors: bool, outdoors_by_share: bool, is_indoors: bool, dense_raw: bool, dense_effective: bool) -> bool {
+    if drive_outdoors {
+        outdoors_by_share && unseen_by_day(hour, dense_effective, false, speed_t)
+    } else {
+        !is_indoors && unseen_by_day(hour, dense_raw, false, speed_t)
+    }
+}
+
 /// Whether any lamp moved further than [`STEP`] since either the previous frame or the last kept fog frame.
 fn lamp_moves_since_with(now: &[Lamp], before: &[Lamp], kept: &[Lamp], camera: Place, day_skip: bool) -> bool {
     one_moves_filtered(now, before, camera, day_skip) || (!kept.is_empty() && one_moves_filtered(now, kept, camera, day_skip))
@@ -196,8 +230,8 @@ impl Trails {
     ///
     /// # Safety
     /// On the thread of the title's update, and [`is_there`] found everything in its place.
-    pub(super) unsafe fn look(&mut self, title: Title, look: bool, speed_t: f32) -> (Change, Option<Why>, bool) {
-        let by_rooms = super::parts::REST_BY_ROOMS.on() || speed_t > 0.0;
+    pub(super) unsafe fn look(&mut self, title: Title, look: bool, speed_t: f32, day_walk: bool, drive_outdoors: bool) -> (Change, Option<Why>, bool) {
+        let by_rooms = super::parts::REST_BY_ROOMS.on() || speed_t > 0.0 || day_walk;
         // SAFETY: by contract.
         let (change, eye, sky) = unsafe { (self.light.changes_by(title, look, by_rooms), Eye::of(title), sky(title)) };
         let before = std::mem::replace(&mut self.sky, sky);
@@ -208,12 +242,28 @@ impl Trails {
         let view = shifts_past_at(eye, before, self.kept_eye, close, limit);
         // SAFETY: a number of the title's own clock, in its data, by the table of this build.
         let day_skip = look
-            && speed_t >= 1.0
-            && !self.light.is_indoors()
-            && CLOCK.get().is_some_and(|at| {
-                let hour: i32 = unsafe { title.read(at + HOUR) };
-                DAY.contains(&hour) && unseen_by_day(hour, super::rain::is_raining_or_foggy(title.0), false, speed_t)
-            });
+            && if day_walk {
+                self.light.outdoors_by_share()
+                    && CLOCK.get().is_some_and(|at| {
+                        let hour: i32 = unsafe { title.read(at + HOUR) };
+                        DAY.contains(&hour) && unseen_by_day_walk(hour, super::rain::is_raining_or_foggy_effective(title.0), true)
+                    })
+            } else {
+                speed_t >= 1.0
+                    && if drive_outdoors { self.light.outdoors_by_share() } else { !self.light.is_indoors() }
+                    && CLOCK.get().is_some_and(|at| {
+                        let hour: i32 = unsafe { title.read(at + HOUR) };
+                        if !DAY.contains(&hour) {
+                            return false;
+                        }
+                        let dense = if drive_outdoors {
+                            super::rain::is_raining_or_foggy_effective(title.0)
+                        } else {
+                            super::rain::is_raining_or_foggy(title.0)
+                        };
+                        drive_day_skip(hour, speed_t, drive_outdoors, true, false, dense, dense)
+                    })
+            };
         // SAFETY: by contract.
         let moves = unsafe { self.one_moves(title, look, day_skip) };
         let (change, why) = said(if another { Change::Whole } else { change }, look && moves, look && view);
@@ -398,5 +448,31 @@ mod tests {
         assert!(shifts(&e1, &e0) <= SHIFT && shifts(&e2, &e1) <= SHIFT && shifts(&e2, &e0) > SHIFT);
         assert!(!shifts_past(Some(e1), Some(e0), Some(e0)));
         assert!(shifts_past(Some(e2), Some(e1), Some(e0)));
+    }
+
+    #[test]
+    fn fog_day_rest_skips_ordinary_headlights_while_walking_and_wakes_on_searchlights_night_rain_or_indoors() {
+        assert_eq!([6, 7, 8, 12, 17, 18, 22].map(|h| unseen_by_day_walk(h, false, true)), [false, false, true, true, true, false, false]);
+        assert!(!unseen_by_day_walk(12, true, true), "rain or heavy fog wakes fog");
+        assert!(!unseen_by_day_walk(12, false, false), "indoors or doorway wakes fog");
+        let car = [lamp(10.0, 3.0)];
+        assert!(!one_moves_filtered(&later(&car, 12.0 * FRAME), &car, CAMERA_AT, unseen_by_day_walk(12, false, true)));
+        assert!(one_moves_filtered(&later(&car, 12.0 * FRAME), &car, CAMERA_AT, unseen_by_day_walk(21, false, true)));
+        let heli = [Lamp { place: [10.0, 0.0, 20.0], aims: [0.0, 0.0, -1.0], reach: 100.0, cone: true }];
+        let heli_next = [Lamp { aims: [0.05, 0.0, -0.9987], ..heli[0] }];
+        assert!(one_moves_filtered(&heli_next, &heli, CAMERA_AT, unseen_by_day_walk(12, false, true)));
+    }
+
+    #[test]
+    fn fog_drive_outdoors_rescues_non_zero_exterior_room_and_stale_rain_cycle() {
+        // Exterior street where ROOM != 0 (`is_indoors == true`) and stale cycle rain (`dense_raw == true`),
+        // while `INDOORS < 0.25` (`outdoors_by_share == true`) and forced clear weather (`dense_effective == false`):
+        assert!(!drive_day_skip(12, 1.0, false, true, true, true, false), "legacy fog_drive is locked out");
+        assert!(drive_day_skip(12, 1.0, true, true, true, true, false), "fog_drive_outdoors rescues daytime driving");
+        // Still respects walking/ramping (< 1.0), night, real rain/fog, and genuine interiors (`outdoors_by_share == false`).
+        assert!(!drive_day_skip(12, 0.5, true, true, true, false, false), "ramping or walking");
+        assert!(!drive_day_skip(21, 1.0, true, true, true, false, false), "night");
+        assert!(!drive_day_skip(12, 1.0, true, true, false, true, true), "effective rain or fog");
+        assert!(!drive_day_skip(12, 1.0, true, false, true, false, false), "tunnel or garage");
     }
 }

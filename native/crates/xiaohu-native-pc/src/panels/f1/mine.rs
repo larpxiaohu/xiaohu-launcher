@@ -31,12 +31,12 @@ const OPTIONS: &[&str] = &[
 
 /// The rows of `extra::STARTS` that a profile holds. The console is with them.
 const ROWS: &[&str] = &[
-    "picture_preset", "fps60", "extra_fps", "optimised", "reflex_own_lead", "second_queue", "sharp_at_speed", "far_detail",
+    "picture_preset", "fps60", "extra_fps", "optimised", "reflex_own_lead", "second_queue", "texture_nearest", "texture_near", "sharp_at_speed", "far_detail",
     "shorter_waits",
     "aspect_ratio", "ultrawide", "ultrawide_scale", "supersampling", "stretch", "pause_bars", "cutscene_bars",
-    "faster_rays", "leaner_objects",
+    "faster_rays", "leaner_objects", "fine_hair",
     "dlss_preset", "sharpener", "mip_bias", "aniso", "hdr", "hdr_paper_white", "hdr_max_nits", "tearing", "pace",
-    "ray_tracing", "rt_faster", "ray_reconstruction", "rr_preset", "rr_raw", "water_filter", "hw_rt_host", "hw_rt_positions", "hw_rt_compact", "crisp_shadows", "distant_rt_shadows",
+    "ray_tracing", "rt_faster", "ray_reconstruction", "rr_preset", "rr_raw", "water_filter", "hw_rt_host", "hw_rt_positions", "hw_rt_compact", "crisp_shadows", "far_car_shadows", "distant_rt_shadows",
     "vignette", "aim_vignette", "darkening_strength", "screen_gradient", "screen_overlay", "film_grain", "lens_flare", "depth_of_field", "heat_haze", "fog_filter", "deband", "weather",
     "light_estimate", "shadow_lift", "picture_grade", "picture_contrast", "picture_saturation", "picture_highlights", "picture_shadows", "neutral_probe", "reflection_estimate", "fog_cap", "water_light", "leave_out", "repainted_textures", "chroma_scrub", "mirror_light",
     "fg_backend", "fg_keep_full", "fg_room", "fsr4_int8", "cutscene_gate", "movie_gate",

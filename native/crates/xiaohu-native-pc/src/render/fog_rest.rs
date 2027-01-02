@@ -91,6 +91,13 @@ static PROGRAMS: [[&[u8]; 2]; 3] = [
     [include_bytes!("../../shaders/fog_rest_keeps.dxil"), include_bytes!("../../shaders/fog_rest_carries.dxil")],
     [include_bytes!("../../shaders/fog_rest_keeps_glow.dxil"), include_bytes!("../../shaders/fog_rest_carries_glow.dxil")],
 ];
+/// Bit-identical faster KEEPS and CARRIES (`shaders/fog_rest_fast.hlsl`, `XIAOHU_NATIVE_PC_FOG_CARRY_FAST=1`).
+/// Placeholders are 0 bytes until compiled with `dxc`; [`fast_ready`] guards against empty blobs.
+static FAST_PROGRAMS: [[&[u8]; 2]; 3] = [
+    [include_bytes!("../../shaders/fog_rest_fast_keeps_veil.dxil"), include_bytes!("../../shaders/fog_rest_fast_carries_veil.dxil")],
+    [include_bytes!("../../shaders/fog_rest_fast_keeps.dxil"), include_bytes!("../../shaders/fog_rest_fast_carries.dxil")],
+    [include_bytes!("../../shaders/fog_rest_fast_keeps_glow.dxil"), include_bytes!("../../shaders/fog_rest_fast_carries_glow.dxil")],
+];
 /// The constants of `fog_rest.hlsl`: two sizes, a depth, and where four buffers begin.
 const WORDS: u32 = 9;
 /// Bytes behind the points or cells for the camera and what else belongs to it.
@@ -117,22 +124,119 @@ struct Room {
     buffer: ID3D12Resource,
 }
 
+/// Telemetry for `XIAOHU_NATIVE_PC_FOG_CARRY_FAST`: `[fast_keeps, fast_carries, stock_keeps, stock_carries]`.
+static FAST_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn valid_dxil(code: &[u8]) -> bool {
+    code.len() >= 28 && code.starts_with(b"DXBC") && u32::from_le_bytes(code[24..28].try_into().unwrap_or([0; 4])) as usize == code.len()
+}
+
+/// Whether all six compiled `fog_rest_fast_*.dxil` blobs are present (non-placeholder DXBC containers).
+pub(crate) fn fast_ready() -> bool {
+    FAST_PROGRAMS.iter().flatten().all(|code| valid_dxil(code))
+}
+
+/// Background compilation state for the 6 `FAST_PROGRAMS` compute PSOs (avoids first-use recording-thread hitches).
+static FAST_WARM_STARTED: AtomicBool = AtomicBool::new(false);
+static FAST_WARM_READY: AtomicBool = AtomicBool::new(false);
+
+struct WarmDevice(ID3D12Device);
+// SAFETY: D3D12 devices are free-threaded.
+unsafe impl Send for WarmDevice {}
+
+fn start_fast_warm(device: &ID3D12Device) {
+    if FAST_WARM_READY.load(Acquire) || FAST_WARM_STARTED.swap(true, AcqRel) {
+        return;
+    }
+    let device = WarmDevice(device.clone());
+    let spawned = std::thread::Builder::new().name("fog carry fast".into()).spawn(move || {
+        let WarmDevice(device) = device;
+        let mut built: [[Option<Pass>; 2]; 3] = [const { [const { None }; 2] }; 3];
+        for (i, pair) in FAST_PROGRAMS.iter().enumerate() {
+            for (j, code) in pair.iter().enumerate() {
+                match Pass::with_buffers(&device, code, WORDS, 2, 6, [4, 2]) {
+                    Ok(pass) => built[i][j] = Some(pass),
+                    Err(why) => {
+                        tracing::warn!("the fog's fast carry: failed to precompile program ({i},{j}): {why}");
+                        return;
+                    }
+                }
+            }
+        }
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.fast_passes = built;
+        drop(kept);
+        FAST_WARM_READY.store(true, Release);
+        tracing::info!("the fog's fast carry: all 6 programs precompiled off-thread");
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("the fog's fast carry: no thread to precompile programs: {e}");
+    }
+}
+
+fn fast_wanted_with(in_place: bool, works: bool, dxil_ready: bool, warm_ready: bool) -> bool {
+    in_place && works && dxil_ready && warm_ready
+}
+
+fn fast_wanted(device: &ID3D12Device) -> bool {
+    if !fast_wanted_with(
+        crate::engine::parts::FOG_CARRY_FAST.is_in_place(),
+        crate::engine::parts::FOG_CARRY_FAST.works(),
+        fast_ready(),
+        true,
+    ) {
+        return false;
+    }
+    let ready = FAST_WARM_READY.load(Acquire);
+    if !ready {
+        start_fast_warm(device);
+    }
+    fast_wanted_with(true, true, true, ready)
+}
+
+/// Periodic status line for `XIAOHU_NATIVE_PC_FOG_CARRY_FAST`.
+pub(crate) fn carry_fast_line() -> Option<String> {
+    format_carry_fast_line(
+        crate::engine::parts::FOG_CARRY_FAST.is_in_place(),
+        FAST_STATS.each_ref().map(|n| n.swap(0, Relaxed)),
+    )
+}
+
+fn format_carry_fast_line(in_place: bool, [fk, fc, sk, sc]: [u64; 4]) -> Option<String> {
+    if !in_place || fk + fc + sk + sc == 0 {
+        return None;
+    }
+    Some(format!(
+        "the fog's fast carry: {fc} fast carries, {fk} fast keeps ({sc} stock carries, {sk} stock keeps; XIAOHU_NATIVE_PC_FOG_CARRY_FAST)"
+    ))
+}
+
 struct Kept {
     passes: [[Option<Pass>; 2]; 3],
+    fast_passes: [[Option<Pass>; 2]; 3],
     /// Of the pictures, and of the volumes.
     rooms: [Option<Room>; 2],
     left: Vec<(Instant, Room)>,
     /// How large what lies in each was.
     sizes: [[u32; 3]; 2],
-    /// The last frame something was put aside in, and how often each of the three was.
+    /// The last frame something was put aside in, whether it used the interleaved fast layout, and how often each of the three was kept.
     frame: u64,
+    frame_fast: bool,
     ends: [u32; 3],
 }
 // SAFETY: D3D12's objects are free-threaded.
 unsafe impl Send for Kept {}
 
-static KEPT: Mutex<Kept> =
-    Mutex::new(Kept { passes: [const { [const { None }; 2] }; 3], rooms: [const { None }; 2], left: Vec::new(), sizes: [[0; 3]; 2], frame: 0, ends: [0; 3] });
+static KEPT: Mutex<Kept> = Mutex::new(Kept {
+    passes: [const { [const { None }; 2] }; 3],
+    fast_passes: [const { [const { None }; 2] }; 3],
+    rooms: [const { None }; 2],
+    left: Vec::new(),
+    sizes: [[0; 3]; 2],
+    frame: 0,
+    frame_fast: false,
+    ends: [0; 3],
+});
 
 /// Somebody will want frames to rest.
 pub(crate) fn asks() {
@@ -316,13 +420,133 @@ impl Recorder {
         // SAFETY: the caller's.
         unsafe {
             self.aside(&all, |list| {
-                rays::barrier(list);
                 done = record(&device, list, of, carries, &bound);
-                rays::barrier(list);
             })
         };
         done
     }
+}
+
+/// Global barrier before a fast fog carry/keep dispatch: flushes prior shader UAV writes, UAV clears, and copies
+/// into compute reads/writes without mixing layout-exclusive texture accesses (`RENDER_TARGET` / `DEPTH_STENCIL_WRITE`)
+/// into a `D3D12_GLOBAL_BARRIER` (which violates Enhanced Barriers rules and makes `list.Close()` fail with `E_INVALIDARG`).
+/// Render targets and depth textures are already transitioned to `COMMON` by `Tracker::leave()` + `open()` before `aside()`.
+fn fog_global_before() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING
+            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+            | D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+    }
+}
+
+/// Global barrier after a fast fog carry/keep dispatch: publishes compute UAV writes to subsequent shaders and copies.
+fn fog_global_after() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE
+            | D3D12_BARRIER_ACCESS_COPY_DEST,
+    }
+}
+
+/// Batched pre-dispatch compute barrier: avoids full `SYNC_ALL` + RTAS stalls and combines unique write-target layout transitions into one call.
+fn fog_barrier_before(list: &ID3D12GraphicsCommandList7, writes: &[(Arc<Tex>, DXGI_FORMAT)]) {
+    let resources: Vec<&ID3D12Resource> = writes.iter().map(|(t, _)| &t.resource).collect();
+    fog_barrier_before_resources(list, &resources);
+}
+
+fn fog_barrier_before_resources(list: &ID3D12GraphicsCommandList7, resources: &[&ID3D12Resource]) {
+    let global = fog_global_before();
+    let mut seen = Vec::with_capacity(resources.len());
+    let textures: Vec<D3D12_TEXTURE_BARRIER> = resources
+        .iter()
+        .copied()
+        .filter(|&r| {
+            let raw = windows::core::Interface::as_raw(r) as usize;
+            if seen.contains(&raw) {
+                false
+            } else {
+                seen.push(raw);
+                true
+            }
+        })
+        .map(|r| D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            // SAFETY: each resource lives in `resources` for the duration of `list.Barrier`; `ManuallyDrop` does not release it.
+            pResource: unsafe { std::mem::transmute_copy(r) },
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        })
+        .collect();
+    let groups = [
+        D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global } },
+        D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: textures.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr() },
+        },
+    ];
+    let slice = if textures.is_empty() { &groups[..1] } else { &groups[..] };
+    // SAFETY: open graphics command list (`Pipe::Compute`); `global` and `textures` stay alive through the call.
+    unsafe { list.Barrier(slice) };
+}
+
+/// Batched post-dispatch compute barrier: transitions unique write targets back to `COMMON` and publishes UAV writes to subsequent shaders/copies without RTAS sync.
+fn fog_barrier_after(list: &ID3D12GraphicsCommandList7, writes: &[(Arc<Tex>, DXGI_FORMAT)]) {
+    let resources: Vec<&ID3D12Resource> = writes.iter().map(|(t, _)| &t.resource).collect();
+    fog_barrier_after_resources(list, &resources);
+}
+
+fn fog_barrier_after_resources(list: &ID3D12GraphicsCommandList7, resources: &[&ID3D12Resource]) {
+    let global = fog_global_after();
+    let mut seen = Vec::with_capacity(resources.len());
+    let textures: Vec<D3D12_TEXTURE_BARRIER> = resources
+        .iter()
+        .copied()
+        .filter(|&r| {
+            let raw = windows::core::Interface::as_raw(r) as usize;
+            if seen.contains(&raw) {
+                false
+            } else {
+                seen.push(raw);
+                true
+            }
+        })
+        .map(|r| D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+            // SAFETY: each resource lives in `resources` for the duration of `list.Barrier`; `ManuallyDrop` does not release it.
+            pResource: unsafe { std::mem::transmute_copy(r) },
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        })
+        .collect();
+    let groups = [
+        D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global } },
+        D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: textures.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr() },
+        },
+    ];
+    let slice = if textures.is_empty() { &groups[..1] } else { &groups[..] };
+    // SAFETY: open graphics command list (`Pipe::Compute`); `global` and `textures` stay alive through the call.
+    unsafe { list.Barrier(slice) };
 }
 
 /// One run of ours; all textures are at home, before and after.
@@ -340,6 +564,8 @@ fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: Of, carr
     } else {
         if kept.frame != now {
             (kept.frame, kept.ends) = (now, [0; 3]);
+            // Latch layout once per kept frame so Picture and Volume always agree even on live `PC_PARTS` toggles.
+            kept.frame_fast = fast_wanted(device);
         }
         let bytes = bytes_for(picture, bound.size);
         if kept.rooms[room].as_ref().is_some_and(|room| room.bytes < bytes) {
@@ -353,11 +579,16 @@ fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: Of, carr
         }
         kept.sizes[room] = bound.size;
     }
-    let pass = &mut kept.passes[of as usize][usize::from(carries)];
-    if pass.is_none() {
-        *pass = Some(Pass::with_buffers(device, PROGRAMS[of as usize][usize::from(carries)], WORDS, 2, 6, [4, 2]).map_err(Failed::Other)?);
+    let use_fast = kept.frame_fast && fast_ready();
+    let (slot, code) = if use_fast {
+        (&mut kept.fast_passes[of as usize][usize::from(carries)], FAST_PROGRAMS[of as usize][usize::from(carries)])
+    } else {
+        (&mut kept.passes[of as usize][usize::from(carries)], PROGRAMS[of as usize][usize::from(carries)])
+    };
+    if slot.is_none() {
+        *slot = Some(Pass::with_buffers(device, code, WORDS, 2, 6, [4, 2]).map_err(Failed::Other)?);
     }
-    let Some(pass) = pass else { return Err(Failed::Other("no program".into())) };
+    let Some(pass) = slot else { return Err(Failed::Other("no program".into())) };
     // SAFETY: a live buffer of ours.
     let at = |room: usize| kept.rooms[room].as_ref().map_or(0, |room| unsafe { room.buffer.GetGPUVirtualAddress() });
     let ([width, height, deep], volume) = (bound.size, kept.sizes[1]);
@@ -368,9 +599,19 @@ fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: Of, carr
     let buffers = [given[0], given[1], given[2], given[3], at(room), if picture && carries { at(1) } else { 0 }];
     let reads: Vec<Option<Seen>> = (0..2).map(|n| bound.reads.get(n).map(|t| (&t.resource, plain(DXGI_FORMAT(t.format as i32))))).collect();
     let writes: Vec<Seen> = (0..6).map(|n| bound.writes.get(n).unwrap_or(&bound.writes[0])).map(|(t, format)| (&t.resource, *format)).collect();
-    bound.writes.iter().for_each(|(t, _)| turn(list, &t.resource, Is::Home, Is::Written));
-    pass.run_deep(device, list, &constants, &reads, &writes, &buffers, [width.div_ceil(8), height.div_ceil(8), deep]);
-    bound.writes.iter().for_each(|(t, _)| turn(list, &t.resource, Is::Written, Is::Home));
+    if use_fast {
+        fog_barrier_before(list, &bound.writes);
+        pass.run_deep(device, list, &constants, &reads, &writes, &buffers, [width.div_ceil(8), height.div_ceil(8), deep]);
+        fog_barrier_after(list, &bound.writes);
+    } else {
+        rays::barrier(list);
+        bound.writes.iter().for_each(|(t, _)| turn(list, &t.resource, Is::Home, Is::Written));
+        pass.run_deep(device, list, &constants, &reads, &writes, &buffers, [width.div_ceil(8), height.div_ceil(8), deep]);
+        bound.writes.iter().for_each(|(t, _)| turn(list, &t.resource, Is::Written, Is::Home));
+        rays::barrier(list);
+    }
+    let stat = usize::from(!use_fast) * 2 + usize::from(carries);
+    FAST_STATS[stat].fetch_add(1, Relaxed);
     if !carries {
         kept.ends[of as usize] += 1;
     }
@@ -422,5 +663,66 @@ mod tests {
         assert!(invalidate_on_resize(&mut ends, [642, 360, 1], [744, 416, 1]));
         assert_eq!(ends, [0; 3]);
         assert!(!whole(ends, 100, 101));
+    }
+
+    #[test]
+    fn valid_dxil_accepts_compiled_and_rejects_empty_placeholders() {
+        assert!(!valid_dxil(&[]));
+        assert!(!valid_dxil(b"DXBC"));
+        for program in PROGRAMS.iter().flatten() {
+            assert!(valid_dxil(program));
+        }
+        // Fast shader binaries either are all compiled DXBC or contain empty placeholders; `fast_ready` must never panic.
+        let all_valid = FAST_PROGRAMS.iter().flatten().all(|code| valid_dxil(code));
+        assert_eq!(fast_ready(), all_valid);
+    }
+
+    #[test]
+    fn carry_fast_line_reports_only_when_in_place_and_active() {
+        assert_eq!(format_carry_fast_line(false, [3, 6, 0, 0]), None);
+        assert_eq!(format_carry_fast_line(true, [0, 0, 0, 0]), None);
+        let s = format_carry_fast_line(true, [12, 24, 3, 6]).unwrap();
+        assert!(s.contains("24 fast carries, 12 fast keeps") && s.contains("6 stock carries, 3 stock keeps"), "{s}");
+    }
+
+    #[test]
+    fn fast_fog_global_barriers_avoid_layout_exclusive_accesses() {
+        let exclusive_access = D3D12_BARRIER_ACCESS_RENDER_TARGET
+            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE
+            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ
+            | D3D12_BARRIER_ACCESS_RESOLVE_DEST
+            | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE
+            | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE;
+        let exclusive_sync = D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DEPTH_STENCIL;
+        let allowed_access = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE
+            | D3D12_BARRIER_ACCESS_COPY_DEST
+            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER;
+        for b in [fog_global_before(), fog_global_after()] {
+            assert_eq!((b.AccessBefore.0 | b.AccessAfter.0) & exclusive_access.0, 0);
+            assert_eq!((b.SyncBefore.0 | b.SyncAfter.0) & exclusive_sync.0, 0);
+            assert_eq!((b.AccessBefore.0 | b.AccessAfter.0) & !allowed_access.0, 0);
+            assert!(b.SyncBefore.0 != 0 && b.SyncAfter.0 != 0 && b.AccessBefore.0 != 0 && b.AccessAfter.0 != 0);
+        }
+    }
+
+    #[test]
+    fn fast_wanted_waits_for_off_thread_precompile() {
+        assert!(!fast_wanted_with(true, true, true, false));
+        assert!(fast_wanted_with(true, true, true, true));
+        assert!(!fast_wanted_with(false, true, true, true));
+        assert!(!fast_wanted_with(true, false, true, true));
+        assert!(!fast_wanted_with(true, true, false, true));
+    }
+
+    #[test]
+    fn fast_fog_barriers_close_on_real_command_list() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let tex = crate::render::passes::texture(&gpu.device, [8, 8], VEIL).expect("uav texture");
+        gpu.run(|list| {
+            fog_barrier_before_resources(list, &[&tex, &tex]);
+            fog_barrier_after_resources(list, &[&tex, &tex]);
+        });
     }
 }

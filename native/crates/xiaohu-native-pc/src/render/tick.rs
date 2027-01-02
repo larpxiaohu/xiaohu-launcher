@@ -144,6 +144,17 @@ pub(crate) fn on_slow_core() -> Option<bool> {
 
 /// `tick`, with the time of its thread counted.
 pub(super) fn timed<T>(tick: impl FnOnce() -> T) -> T {
+    if crate::system::cores::hybrid_on() {
+        thread_local! {
+            static STEERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !STEERED.get() {
+            STEERED.set(true);
+            if crate::system::cores::prefer_fast() {
+                tracing::info!("threads: the engine's main tick thread prefers the fast cores (hybrid placement)");
+            }
+        }
+    }
     let begins = At::now();
     if let Some(ended) = ENDED.lock().unwrap_or_else(PoisonError::into_inner).take().filter(|e| e.thread == begins.thread) {
         let apart = begins.since(&ended);

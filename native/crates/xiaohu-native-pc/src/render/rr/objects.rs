@@ -57,11 +57,15 @@ impl Store {
         Ok(Store { passes: [take?, ask?, pair?, reset?, keep?], buffers: [now?, before?, pairs?], count: 0 })
     }
 
-    fn run(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, program: usize, words: [u32; 4], from: u64, groups: u32) {
+    fn run_bare(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, program: usize, words: [u32; 4], from: u64, groups: u32) {
         // SAFETY: plain questions.
         let [now, before, pairs] = self.buffers.each_ref().map(|b| unsafe { b.GetGPUVirtualAddress() });
         let from = if from == 0 { pairs } else { from };
         self.passes[program].run_with(device, list, &words, &[], &[], &[from, now, before, pairs], [groups, 1]);
+    }
+
+    fn run(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, program: usize, words: [u32; 4], from: u64, groups: u32) {
+        self.run_bare(device, list, program, words, from, groups);
         rays::barrier(list);
     }
 }
@@ -86,15 +90,109 @@ fn store<T>(device: &ID3D12Device, f: impl FnOnce(&mut Store) -> T) -> Result<T,
 /// Keeps `count` instances from `instances` on (the card's address, which programs can read by now).
 pub(super) fn take(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, instances: u64, count: u32) -> Result<(), String> {
     store(device, |s| {
-        s.run(device, list, TAKE, [0, 0, 0, count], instances, count.div_ceil(THREADS));
+        if crate::engine::parts::RR_OWN_LEAN.on() {
+            s.run_bare(device, list, TAKE, [0, 0, 0, count], instances, count.div_ceil(THREADS));
+            buffer_uav(list, &[&s.buffers[0]]);
+        } else {
+            s.run(device, list, TAKE, [0, 0, 0, count], instances, count.div_ceil(THREADS));
+        }
         s.count = count.min(MOST);
     })
+}
+
+/// Whether `ask` and `pair` dispatches produce data that `rr_motion.hlsl` will actually read this frame.
+/// Without a prior camera (`before.is_none()`) or without a reflection hit buffer (`hits == 0`), `rr_motion`
+/// sets `hit_texels = 0` and never reads `instance_pairs`; only `reset` + `keep` are needed for the next frame.
+#[inline]
+pub(super) fn needs_pair(has_before: bool, hits: u64) -> bool {
+    has_before && hits != 0
 }
 
 /// What [`super::motion`] reads of things that move: where the pairs are on the card, and the eye's step.
 pub(super) struct Pairs {
     pub(super) at: u64,
     pub(super) step: [f32; 3],
+}
+
+/// Staged execution handle for `rr_own_lean`: overlaps `ask`, `pair`, and `reset` with `guides`/`water`/`glass`
+/// using targeted buffer UAV barriers instead of five full-GPU `rays::barrier` (`SYNC_ALL + RT_AS`) flushes.
+pub(super) struct Wave {
+    words: [u32; 4],
+    groups: u32,
+    do_pair: bool,
+    pub(super) pairs: Pairs,
+    buf_before: ID3D12Resource,
+    buf_pairs: ID3D12Resource,
+}
+
+impl Wave {
+    /// Prepares a wave for the current frame without recording any dispatches yet.
+    pub(super) fn start(device: &ID3D12Device, eye: [f32; 3], before: Option<[f32; 3]>, hits: u64) -> Result<Wave, String> {
+        store(device, |s| {
+            let step: [f32; 3] = std::array::from_fn(|i| before.map_or(0.0, |b| b[i] - eye[i]));
+            let words = [step[0].to_bits(), step[1].to_bits(), step[2].to_bits(), before.is_some().into()];
+            let groups = s.count.div_ceil(THREADS);
+            let do_pair = groups != 0 && needs_pair(before.is_some(), hits);
+            // SAFETY: a plain question.
+            let at = unsafe { s.buffers[2].GetGPUVirtualAddress() };
+            Wave {
+                words,
+                groups,
+                do_pair,
+                pairs: Pairs { at, step },
+                buf_before: s.buffers[1].clone(),
+                buf_pairs: s.buffers[2].clone(),
+            }
+        })
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.groups != 0
+    }
+
+    pub(super) fn skipped_pair(&self) -> bool {
+        self.groups != 0 && !self.do_pair
+    }
+
+    pub(super) fn pairs_buf(&self) -> Option<&ID3D12Resource> {
+        self.do_pair.then_some(&self.buf_pairs)
+    }
+
+    pub(super) fn reset_buf(&self) -> Option<&ID3D12Resource> {
+        (self.groups != 0).then_some(&self.buf_pairs)
+    }
+
+    pub(super) fn keep_bufs(&self) -> [&ID3D12Resource; 2] {
+        [&self.buf_before, &self.buf_pairs]
+    }
+
+    pub(super) fn ask(&self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7) -> Result<(), String> {
+        if self.do_pair {
+            store(device, |s| s.run_bare(device, list, 1, self.words, 0, self.groups))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn pair(&self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7) -> Result<(), String> {
+        if self.do_pair {
+            store(device, |s| s.run_bare(device, list, 2, self.words, 0, self.groups))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reset(&self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7) -> Result<(), String> {
+        if self.groups != 0 {
+            store(device, |s| s.run_bare(device, list, 3, self.words, 0, (BUCKETS / 4).div_ceil(THREADS)))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn keep(&self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7) -> Result<(), String> {
+        if self.groups != 0 {
+            store(device, |s| s.run_bare(device, list, 4, self.words, 0, self.groups))?;
+        }
+        Ok(())
+    }
 }
 
 /// Pairs the instances of this picture with those of the one before, whose eye is `before` (`None`: there was none), and keeps them for the next.
@@ -152,5 +250,18 @@ impl Recorder {
             return false;
         }
         take(&self.shared().device, list, instances, count).inspect_err(|why| _ = lacks::<()>("things that move", why)).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_pair_requires_both_prior_frame_and_hit_buffer() {
+        assert!(!needs_pair(false, 0));
+        assert!(!needs_pair(false, 0x1000));
+        assert!(!needs_pair(true, 0));
+        assert!(needs_pair(true, 0x1000));
     }
 }

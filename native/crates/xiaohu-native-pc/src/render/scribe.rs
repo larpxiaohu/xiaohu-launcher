@@ -153,6 +153,7 @@ fn begin(count: usize) -> std::io::Result<()> {
     let desks: Vec<&'static Desk> = (0..count).map(|_| &*Box::leak(Box::new(Desk::new()))).collect();
     for (n, &desk) in desks.iter().enumerate() {
         std::thread::Builder::new().name(format!("pc-scribe-{n}")).spawn(move || {
+            crate::system::cores::prefer_fast();
             // (A list is done no sooner than its calls are made: a scribe stands where the thread that records a long job does.)
             // SAFETY: this thread's own.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), order::above_the_rest()) };

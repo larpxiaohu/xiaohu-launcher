@@ -102,6 +102,15 @@ pub(crate) fn begins() {
         // (The same words: they name no row.)
         crate::panels::notice(text("look.start.light_halves.label"), text("look.start.second_queue.left_out"));
     }
+    if (crate::engine::threads_async::is_left_out(crate::engine::threads_async::INTEL_TRY)
+        || crate::settings::was_lost_intel_try())
+        && !xiaohu_native_core::processors::intel_try()
+    {
+        crate::panels::notice(
+            "Intel hybrid threads",
+            "Off for this version after a run did not end well. Set XIAOHU_NATIVE_INTEL_TRY=1 to turn it back on.",
+        );
+    }
     if let Some((head, text)) = small_card(&crate::settings::held(), crate::render::card_memory(), crate::settings::output()) {
         crate::panels::notice(head, text);
     }

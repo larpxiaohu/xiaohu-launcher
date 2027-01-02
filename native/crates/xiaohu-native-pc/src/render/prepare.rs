@@ -149,6 +149,18 @@ impl Ready {
         if super::renewed::wants_reads() {
             forms.extend_from_slice(b", the culling reads together");
         }
+        if super::renewed::wants_leaf_pixels_fast() {
+            forms.extend_from_slice(b", leaf pixels fast");
+        }
+        if super::renewed::wants_trunk_dry_fast() {
+            forms.extend_from_slice(b", trunk dry fast");
+        }
+        if super::renewed::wants_trunk_far_wind_fast() {
+            forms.extend_from_slice(b", trunk far wind fast");
+        }
+        if super::renewed::wants_leaf_far_wind_fast() {
+            forms.extend_from_slice(b", leaf far wind fast");
+        }
         match single {
             SingleTarget::None => {}
             SingleTarget::Drawn => forms.extend_from_slice(b", single target drawn"),

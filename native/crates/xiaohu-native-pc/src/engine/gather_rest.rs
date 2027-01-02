@@ -43,7 +43,7 @@ use xiaohu_native_game::hooks::Function;
 
 use super::beats::{self, Place, Three, Who};
 use super::motion_rest::FAST_PERIOD_US;
-use super::parts::{ESTIMATE_REST, GATHER_DRIVE, GATHER_PACE, GATHER_REST, GATHER_REST_RAYLESS, MIRROR_DRIVE, PROBES_SLOW, REFLECT_SKY, REST_TURN, REST_WALK, SKY_LIGHT, SKY_WITH_REST};
+use super::parts::{ESTIMATE_REST, GATHER_1440_REST, GATHER_DRIVE, GATHER_PACE, GATHER_REST, GATHER_REST_DEAD, GATHER_REST_RAYLESS, GATHER_REST_RR, GATHER_WIDE_REST, MIRROR_DRIVE, PROBES_SLOW, REFLECT_SKY, REST_SLOW_EVEN, REST_TURN, REST_WALK, SKY_LIGHT, SKY_WITH_REST};
 use super::probe_rest::{Beat, CALM_US, CAMERA, CAMERA_IN_USE, CAMERAS, CUT, Change, PAUSE_US, RAYS, STEPS, Step, TIME_JUMPS, Title, leads, within};
 use super::water_rest::{PERIOD_US, Turn};
 use crate::render::gather_rest as passes;
@@ -178,20 +178,55 @@ pub(super) const MIRROR_DRIVE_RAYS: Rule = Rule { unseen: 0.008, settles: 4, une
 pub(super) const MIRROR_DRIVE_RAYLESS: Rule = Rule { unseen: 0.020, settles: 2, uneven: f32::INFINITY, together: 0.020, near: DRIVE_NEAR };
 /// So many drawn pixels from the picture's edge the rested shaders find a light or a reflection to fill in with (32, and one to spare).
 const FILLS: f32 = 31.0;
+/// Reference drawn width (1440p DLSS Balanced) that `DRIVE_NEAR = 15 m` was calibrated against.
+const BASE_WIDTH: f32 = 1704.0;
+/// Drawn pixels reached by the wider rested shaders (`gather_quarter` / `mirror_wide`: 64 px, one to spare).
+pub(super) const WIDE_FILLS: f32 = 63.0;
+/// Minimum single-frame edge shift (`strict_unseen`) at which a smooth view turn (~27 deg/s at 75 fps) masks the 33..58 px same-surface
+/// outer rings in peripheral motion; slower pans and still views stay strictly at 31 px (`FILLS`), and flicks above `rule.unseen` trace on frame 0.
+const WIDE_FAST_TURN_MIN: f32 = 0.009;
+/// Cumulative border-disocclusion budget when `wide_budget_active` holds (moving >=9 m/s or turning smoothly fast, with the same-surface
+/// 48/64 px rested shader live): `57.9 px < 63 px` at 1704w, automatically clamped by `WIDE_FILLS / width` to `63 px` at 2560w/4K.
+const WIDE_DRIVE_TOGETHER: f32 = 0.034;
 
 /// `rule` for a picture `width` pixels wide as it is drawn (nought: not known): no more may be new at an edge than can be filled in. The rules above are shares
 /// that fit 1704 pixels; drawn at 2560 (DLAA, or 4K with an upscaler) the same share is half as many pixels more.
+#[cfg(test)]
 fn fits(rule: Rule, width: f32) -> Rule {
+    fits_px(rule, width, FILLS)
+}
+
+/// Same as `fits`, for a rested shader whose ring search reaches `fills` drawn pixels from the picture's edge.
+pub(super) fn fits_px(rule: Rule, width: f32, fills: f32) -> Rule {
     if width < 1.0 {
         return rule;
     }
-    let most = FILLS / width;
+    let most = fills / width;
     let cut = |share: f32| if share.is_finite() { share.min(most) } else { share };
     Rule { unseen: cut(rule.unseen), together: cut(rule.together), ..rule }
 }
 
-/// The same for the picture as it is drawn now (looked up once in so many calls: it takes the lock of the settings).
-pub(super) fn within_fill(rule: Rule) -> Rule {
+/// Resolution-scaled driving near-plane rule for [`GATHER_1440_REST`]: scales driving `rule.near` (`> NEAR`) by
+/// `(width / 1704).clamp(1, 2)` (`15 -> 22.5 m` at 2560 px) so forward driving parallax at 45 fps stays below the
+/// fill limit (`fills / width`), while rotational shifts (`FAR = 5000 m`) stay strictly bounded.
+fn fits_for_width_px(rule: Rule, width: f32, scale_near: bool, fills: f32) -> Rule {
+    if width < 1.0 {
+        return rule;
+    }
+    let near = if scale_near && width > BASE_WIDTH && rule.near > NEAR {
+        rule.near * (width / BASE_WIDTH).clamp(1.0, 2.0)
+    } else {
+        rule.near
+    };
+    fits_px(Rule { near, ..rule }, width, fills)
+}
+
+#[cfg(test)]
+fn fits_for_width(rule: Rule, width: f32, scale_near: bool) -> Rule {
+    fits_for_width_px(rule, width, scale_near, FILLS)
+}
+
+fn drawn_width() -> f32 {
     static WIDTH: AtomicU32 = AtomicU32::new(0);
     static CALLS: AtomicU32 = AtomicU32::new(0);
     if CALLS.fetch_add(1, Relaxed).is_multiple_of(32) {
@@ -201,7 +236,64 @@ pub(super) fn within_fill(rule: Rule) -> Rule {
         });
         WIDTH.store(width, Relaxed);
     }
-    fits(rule, WIDTH.load(Relaxed) as f32)
+    WIDTH.load(Relaxed) as f32
+}
+
+/// The same for the picture as it is drawn now (looked up once in so many calls: it takes the lock of the settings).
+pub(super) fn within_fill(rule: Rule) -> Rule {
+    within_fill_px(rule, FILLS)
+}
+
+/// Same as [`within_fill`], clamping to `fills` drawn pixels for a wider rested search (such as `MIRROR_WIDE`'s 6-ring 64 px shader).
+pub(super) fn within_fill_px(rule: Rule, fills: f32) -> Rule {
+    fits_px(rule, drawn_width(), fills)
+}
+
+/// Whether the current frame may widen its cumulative border budget past stock 31 px (`FILLS`): only when the same-surface 48/64 px
+/// rested shader is live (`wide_shader`), not blocked (aiming, close look, cutscene, room crossing, refused/cut), AND either moving at
+/// speed (`pace_active`: >=9 m/s where `gather_pace` targets 20 Hz along continuous street parallax) or in a fast smooth view turn
+/// (`settled && prev_strict_unseen >= WIDE_FAST_TURN_MIN`). Standing, walking, slow driving (<9 m/s), and post-flick settling stay 31 px.
+fn wide_budget_active(wide_shader: bool, blocked: bool, pace_active: bool, prev_strict_unseen: f32, settled: bool) -> bool {
+    if !wide_shader || blocked {
+        return false;
+    }
+    pace_active || (settled && prev_strict_unseen.is_finite() && prev_strict_unseen >= WIDE_FAST_TURN_MIN)
+}
+
+/// Applies `GATHER_WIDE_REST`'s 58 px same-surface headroom to the walking/standing `TURN` rule ONLY when `wide_budget` is active
+/// (fast smooth turn with the same-surface outer-ring shader live); keeps stock 31 px (`FILLS`) clamping everywhere else.
+fn wide_turn_rule(rule: Rule, width: f32, wide_budget: bool) -> Rule {
+    if !wide_budget {
+        return fits_px(rule, width, FILLS);
+    }
+    let raised = if rule.together.is_finite() {
+        Rule { together: rule.together.max(WIDE_DRIVE_TOGETHER), ..rule }
+    } else {
+        rule
+    };
+    fits_px(raised, width, WIDE_FILLS)
+}
+
+fn within_fill_gather_turn(rule: Rule, wide_budget: bool) -> Rule {
+    wide_turn_rule(rule, drawn_width(), wide_budget)
+}
+
+/// Applies resolution scaling (`GATHER_1440_REST`) and same-surface outer-ring headroom (`GATHER_WIDE_REST`) to a driving rule when
+/// `wide_budget` holds, returning `(fitted_rule, hard_together)` where `hard_together` is the 63 px ceiling for 1-frame `Caches` yields.
+fn wide_drive_rule(rule: Rule, width: f32, scale_near: bool, wide_budget: bool) -> (Rule, f32) {
+    let fills = if wide_budget { WIDE_FILLS } else { FILLS };
+    let raised = if wide_budget && rule.together.is_finite() {
+        Rule { together: rule.together.max(WIDE_DRIVE_TOGETHER), ..rule }
+    } else {
+        rule
+    };
+    let fitted = fits_for_width_px(raised, width, scale_near, fills);
+    let hard = if wide_budget && width >= 1.0 { (WIDE_FILLS / width).max(fitted.together) } else { fitted.together };
+    (fitted, hard)
+}
+
+fn within_fill_gather_drive(rule: Rule, wide_budget: bool) -> (Rule, f32) {
+    wide_drive_rule(rule, drawn_width(), GATHER_1440_REST.on(), wide_budget)
 }
 
 /// At a walk ([`REST_WALK`]): the share of the picture that may be new at an edge in a frame for the light around (as [`DRIVE`]'s, by the same reckoning:
@@ -332,6 +424,13 @@ impl Eye {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnKind {
+    None,
+    SoftCarried,
+    Hard,
+}
+
 struct View {
     before: Option<Eye>,
     settles_in: u32,
@@ -352,8 +451,9 @@ impl View {
         View { before: None, settles_in: 0, strict_in: 0, unseen: 0.0, told: false, carried: 0.0, speed_mps: 0.0, driving: false }
     }
 
-    /// A frame with this eye: whether the view turns or has turned just now, using `drive` when `speed_mps >= DRIVE_SPEED_MPS` and `base` below.
-    fn turns_at(&mut self, now: Option<Eye>, base: Rule, drive: Option<Rule>, speed_mps: f32) -> bool {
+    /// Classifies camera motion for this frame: `Hard` for single-frame turns/flicks/settling (always trace on frame 0), `SoftCarried` when
+    /// only cumulative `carried` crossed `rule.together`, or `None` when inside bounds.
+    fn turn_kind_at(&mut self, now: Option<Eye>, base: Rule, drive: Option<Rule>, speed_mps: f32) -> TurnKind {
         let before = std::mem::replace(&mut self.before, now);
         self.told = now.is_some() && before.is_some();
         let speed = if speed_mps.is_finite() { speed_mps.max(0.0) } else { 0.0 };
@@ -378,10 +478,16 @@ impl View {
         self.settles_in = if unseen > rule.unseen || grew > rule.uneven { rule.settles } else { self.settles_in.saturating_sub(1) };
         if self.settles_in > 0 {
             self.traced();
-            return true;
+            return TurnKind::Hard;
         }
         self.carried += unseen;
-        self.carried > rule.together
+        if self.carried > rule.together { TurnKind::SoftCarried } else { TurnKind::None }
+    }
+
+    /// A frame with this eye: whether the view turns or has turned just now, using `drive` when `speed_mps >= DRIVE_SPEED_MPS` and `base` below.
+    #[cfg(test)]
+    fn turns_at(&mut self, now: Option<Eye>, base: Rule, drive: Option<Rule>, speed_mps: f32) -> bool {
+        self.turn_kind_at(now, base, drive, speed_mps) != TurnKind::None
     }
 
     /// A frame with this eye: whether the view turns or has turned just now, by `rule`.
@@ -405,11 +511,63 @@ impl View {
 // The hook.
 // ---------------------------------------------------------------------------
 
+// Fallback 1-in-3 slow-frame resting (25.5..=35.0 ms) used when unified slow-frame resting (`REST_SLOW_EVEN`) is off.
+const WIDE_SLOW_FALLBACK: bool = true;
+const WIDE_SLOW_FLOOR_US: u64 = 25_500;
+const WIDE_SLOW_CEIL_US: u64 = 35_000;
+const WIDE_SLOW_MIN_TRACED: u8 = 2;
+
+struct WideSlow {
+    last_us: Option<u64>,
+    ema_us: u64,
+    traced_since: u8,
+}
+
+impl WideSlow {
+    const fn new() -> WideSlow {
+        WideSlow { last_us: None, ema_us: 0, traced_since: 0 }
+    }
+
+    fn step(&mut self, now_us: u64, enabled: bool, calm_or_blocked: bool, step: Step) -> (Step, bool) {
+        let dt_us = self.last_us.replace(now_us).map_or(u64::MAX, |last| now_us.saturating_sub(last));
+        if dt_us == 0 || dt_us >= PAUSE_US {
+            (self.ema_us, self.traced_since) = (0, 0);
+            return (step, false);
+        }
+        self.ema_us = if self.ema_us == 0 { dt_us } else { (self.ema_us * 7 + dt_us) / 8 };
+        if step == Step::Rests {
+            self.traced_since = 0;
+            return (step, false);
+        }
+        let can_rest = WIDE_SLOW_FALLBACK
+            && enabled
+            && !calm_or_blocked
+            && step == Step::Calm
+            && dt_us > WIDE_SLOW_FLOOR_US
+            && dt_us <= WIDE_SLOW_CEIL_US
+            && self.ema_us <= WIDE_SLOW_CEIL_US
+            && self.traced_since >= WIDE_SLOW_MIN_TRACED;
+        if can_rest {
+            self.traced_since = 0;
+            return (Step::Rests, true);
+        }
+        self.traced_since = self.traced_since.saturating_add(1);
+        (step, false)
+    }
+}
+// End of fallback 1-in-3 slow-frame resting.
+
 /// What the frames before leave for the next: here, and for the reflections ([`super::mirror_rest`]), which have one of their own.
 pub(super) struct State {
     beat: Beat,
     view: View,
     counted: Counted,
+    wide_slow: WideSlow,
+    wide_slow_on: bool,
+    wide_slow_rested: bool,
+    /// Full 63 px border-fill ceiling (`WIDE_FILLS / width`) within which soft cumulative drift may yield 1 frame off `Caches` (`0.0`: off).
+    wide_hard_together: f32,
+    wide_yielded: bool,
     /// The last frame rested, and by [`STRICT`] it would have been traced for the view.
     wider: bool,
     /// When a frame was traced last, and for how long the probes rest behind one if they go slowly ([`slowly`]; none: [`Beat`] says when).
@@ -420,7 +578,8 @@ pub(super) struct State {
     /// Next aligned turn for `probes_slow` while [`beats::even`] is on, and whether that part is active in this frame.
     slow_due_us: u64,
     even: bool,
-    /// Whether an earlier pass on the update thread already ran `Step::Due` in this frame (for `beats_even` deferral).
+    /// Stage on the update thread queried via [`beats::busy_for`] once `self.beat.frame` has updated `took_us`, and its cached result.
+    defer_stage: Option<beats::Stage>,
     defer_busy: bool,
     /// When our own light without rays was worked out last ([`State::light_rests_in`]), and its common-period turn while [`beats::even`] is on.
     light_us: u64,
@@ -511,6 +670,20 @@ static DRIVE_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static PACE_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Telemetry for [`SKY_WITH_REST`] since the last log line: `[gather_on, gather_rested, mirror_on, mirror_rested, meter_kept, guard_held]`.
 static SKY_REST_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Telemetry for [`GATHER_1440_REST`] since the last log line: `[frames_on, rested_driving, prefilter_skipped]`.
+static GATHER_1440_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Notes one rested RT `CS_ScreenProbes_PrefilterRadianceMips` (`17e736204a05a105`) skipped by [`GATHER_1440_REST`].
+pub(crate) fn note_prefilter_rested_rays() {
+    GATHER_1440_COUNTS[2].fetch_add(1, Relaxed);
+}
+
+/// Telemetry for [`GATHER_WIDE_REST`] since the last log line: `[frames_on, wide_fill_frames, slow_rested, normal_rested]`.
+static WIDE_REST_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Frames where soft cumulative border drift yielded 1 frame off `Caches` within the 63 px 6-ring fill.
+static WIDE_YIELDED: AtomicU64 = AtomicU64::new(0);
+/// Telemetry for [`GATHER_REST_RR`] since the last log line: `[frames_rr_on, rested_rr, held_raw]`.
+static RR_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Notes one reflection frame where [`SKY_WITH_REST`] allowed resting beside `SKY_LIGHT` or `REFLECT_SKY`.
 pub(super) fn note_sky_mirror_rest(rested: bool) {
@@ -585,20 +758,22 @@ unsafe fn frame(title: Title) {
             GATHER_REST.works() && GATHER_REST_RAYLESS.works() && (!sky_rest_asked || SKY_WITH_REST.works()),
         );
         let rayless = may_rest_without_rays_with(asked, sky, sky_rest_asked);
-        let even = beats::even();
-        let busy = beats::earlier_due(beats::Stage::Gather);
-        state.stands_at(beats::place(Three::Gather));
         let rays = crate::render::finds_with_rays();
+        let even = beats::even();
+        state.stands_at(beats::place_for(Three::Gather, works && (rays || rayless) && !passes::blocked_by_rr()));
+        let rr_making = passes::rr_making();
+        let rr_raw = rr_making && passes::rr_raw();
         let explicit_slow = slowly(rayless, rays);
         let motion = if rayless && !rays && explicit_slow.is_none() { super::motion_rest::factor() } else { 0.0 };
         let slow_us = explicit_slow.or_else(|| (motion > 0.0).then(|| super::motion_rest::gather_pace_us(motion)));
         state.goes(slow_us);
         state.set_slow_below_40(explicit_slow.is_some());
         state.set_even(even);
-        state.set_defer_busy(busy);
-        let drive = gather_drive_rule(rays);
-        let pace_asked = rays && GATHER_PACE.is_asked_for();
-        let pace_rule = gather_pace_rule(rays);
+        state.set_defer_stage(beats::Stage::Gather);
+        // Under Ray Reconstruction, keep strict 30 Hz + STRICT edge bounds (no 20 Hz pace stretch or wide border fill).
+        let drive = if rr_making { None } else { gather_drive_rule(rays) };
+        let pace_asked = rays && !rr_making && GATHER_PACE.is_asked_for();
+        let pace_rule = if rr_making { None } else { gather_pace_rule(rays) };
         let pace_on = pace_rule.is_some();
         let (pace_factor, pace_engaged, pace_speed) = if pace_asked {
             let blocked = !pace_on
@@ -615,26 +790,99 @@ unsafe fn frame(title: Title) {
         } else {
             (0.0, false, 0.0)
         };
-        let still_us = if rays && super::motion_rest::still_active() { FAST_PERIOD_US } else { PERIOD_US };
-        state.set_period_us(GatherPace::period_us(pace_factor).max(still_us));
-        let eff_drive = pace_rule.or(drive).map(|rule| if rays { within_fill(rule) } else { rule });
+        let still_us = if rays && !rr_making && super::motion_rest::still_active() { FAST_PERIOD_US } else { PERIOD_US };
+        let gather_period = GatherPace::period_us(pace_factor).max(still_us);
+        state.set_period_us(gather_period);
+        // With rays ON and Mirrors resting (`!rr_making`), 0 / 1/3 / 2/3 spacing keeps Gather 11.1 ms from Caches and Mirrors on the 30 Hz grid;
+        // when Gather stretches toward 20 Hz (`gather_period > PERIOD_US`), `gather_period / 2` (25 ms) puts Gather maximally opposite 50 ms Caches (0 ms).
+        // Under Ray Reconstruction (`rr_making`) or rayless (`ESTIMATE_REST` at 1/3), HALF_US keeps Gather opposite Caches.
+        let gather_place = if !even || !rays || rr_making {
+            beats::HALF_US
+        } else if gather_period > PERIOD_US {
+            gather_period / 2
+        } else {
+            gather_period / 3
+        };
+        state.set_place(gather_place);
+        let wide_blocked = refused
+            || !ready
+            || cut
+            || crossed
+            || crate::script_watch::cutscene_plays()
+            || super::is_looked_at_closely()
+            || super::is_aiming();
+        let wide_on = rays && !rr_making && GATHER_WIDE_REST.on();
+        let wide_shader = wide_on && crate::render::gather_quarter::wide_fill_ready();
+        let prev_strict_unseen = if state.view.told { state.view.unseen } else { 0.0 };
+        let wide_budget = wide_budget_active(
+            wide_shader,
+            wide_blocked,
+            pace_engaged || pace_factor > 0.0,
+            prev_strict_unseen,
+            state.view.settles_in == 0,
+        );
+        // Unified slow-frame resting (`REST_SLOW_EVEN`) owns frames from 25.5 ms on; the `WideSlow` fallback yields while it is on.
+        state.set_wide_slow(wide_on && !REST_SLOW_EVEN.on());
+        let mut hard_together = 0.0f32;
+        let eff_drive = pace_rule.or(drive).map(|rule| {
+            if rays {
+                let (fitted, hard) = within_fill_gather_drive(rule, wide_budget);
+                if wide_budget {
+                    hard_together = hard;
+                }
+                fitted
+            } else {
+                rule
+            }
+        });
+        state.set_wide_hard_together(hard_together);
         state.drive_with(eff_drive);
         let woke = crossed && (eff_drive.is_some() || motion > 0.0 || explicit_slow.is_some());
-        if woke || (crossed && sky_rest_asked) {
+        if crossed {
             state.wake_for_room(now_us);
         }
         let rule = if explicit_slow.is_some() {
             SLOW
         } else if motion > 0.0 {
             super::motion_rest::gather_rule(motion)
+        } else if rr_making {
+            STRICT
         } else {
-            walk(false).or_else(turn).or_else(|| pace_on.then(|| within_fill(TURN))).unwrap_or_else(rule)
+            walk(false).or_else(turn).or_else(|| pace_on.then(|| within_fill_gather_turn(TURN, wide_budget))).unwrap_or_else(rule)
         };
         let step = state.frame(title, works, refused || !ready, (COUNT, APART), rule, [rayless, beats::common()]);
+        if rays && rr_making && GATHER_REST_RR.is_asked_for() {
+            if rr_raw {
+                RR_COUNTS[2].fetch_add(1, Relaxed);
+            } else if GATHER_REST_RR.works() {
+                RR_COUNTS[0].fetch_add(1, Relaxed);
+                if step == Step::Rests {
+                    RR_COUNTS[1].fetch_add(1, Relaxed);
+                }
+            }
+        }
+        if wide_on {
+            WIDE_REST_COUNTS[0].fetch_add(1, Relaxed);
+            WIDE_REST_COUNTS[1].fetch_add(u64::from(wide_budget), Relaxed);
+            if state.wide_slow_rested {
+                WIDE_REST_COUNTS[2].fetch_add(1, Relaxed);
+            } else if step == Step::Rests {
+                WIDE_REST_COUNTS[3].fetch_add(1, Relaxed);
+            }
+            if state.wide_yielded && step == Step::Rests {
+                WIDE_YIELDED.fetch_add(1, Relaxed);
+            }
+        }
         if sky_rest_asked && SKY_WITH_REST.works() {
             SKY_REST_COUNTS[0].fetch_add(1, Relaxed);
             if step == Step::Rests {
                 SKY_REST_COUNTS[1].fetch_add(1, Relaxed);
+            }
+        }
+        if rays && GATHER_1440_REST.on() {
+            GATHER_1440_COUNTS[0].fetch_add(1, Relaxed);
+            if state.is_driving() && step == Step::Rests {
+                GATHER_1440_COUNTS[1].fetch_add(1, Relaxed);
             }
         }
         if drive.is_some() {
@@ -669,6 +917,7 @@ unsafe fn frame(title: Title) {
     passes::frame(step == Step::Rests, light);
     beats::chose(Who::Gather, step);
     beats::note_due(beats::Stage::Gather, step);
+    beats::note_slow_rest(Three::Gather, step == Step::Rests);
     if even && ESTIMATE_REST.is_in_place() && ESTIMATE_REST.works() {
         beats::chose_estimate(!light, step);
     }
@@ -694,6 +943,12 @@ pub(super) fn may_rest_without_rays_with(asked: bool, sky_is_told: bool, sky_wit
     may_rest_without_rays(asked, sky_is_told && !sky_with_rest)
 }
 
+/// Whether soft cumulative border drift (`carried > rule.together` with `settles_in == 0`, no fast turn/flick/room wake) may yield 1 frame off
+/// `Caches` so `Caches + Gather` never stack on one frame while the 63 px 6-ring rested shader still covers the border strip.
+fn should_yield_soft_drift(kind: TurnKind, wake: bool, eligible: bool, caches_ran: bool, carried: f32, hard_together: f32) -> bool {
+    !wake && kind == TurnKind::SoftCarried && eligible && caches_ran && hard_together > 0.0 && carried <= hard_together
+}
+
 /// Whether what the title keeps of the frames before counts as new: behind a cut or a jump of the clock, and without rays, unless `rayless` says that a
 /// run without them may rest.
 fn begins_anew(cut: bool, jumps: bool, rays: bool, rayless: bool) -> bool {
@@ -707,12 +962,18 @@ impl State {
             beat: Beat::new(behind_us),
             view: View::new(),
             counted: Counted { whole: None },
+            wide_slow: WideSlow::new(),
+            wide_slow_on: false,
+            wide_slow_rested: false,
+            wide_hard_together: 0.0,
+            wide_yielded: false,
             wider: false,
             traced_us: 0,
             slow_us: None,
             slow_below_40: true,
             slow_due_us: 0,
             even: false,
+            defer_stage: None,
             defer_busy: false,
             light_us: 0,
             light_turn: Turn { due_us: 0 },
@@ -722,6 +983,16 @@ impl State {
             wake_until_us: 0,
             period_us: PERIOD_US,
         }
+    }
+
+    /// Said before [`State::frame`]: whether [`GATHER_WIDE_REST`]'s strikable slow-frame fallback is armed.
+    fn set_wide_slow(&mut self, on: bool) {
+        self.wide_slow_on = on;
+    }
+
+    /// Said before [`State::frame`]: 63 px border-fill ceiling within which soft cumulative drift may yield 1 frame off `Caches`.
+    fn set_wide_hard_together(&mut self, hard: f32) {
+        self.wide_hard_together = hard;
     }
 
     /// Sets the target refresh period used when `slow_us` is `None` (clamped at or above `PERIOD_US`).
@@ -764,9 +1035,9 @@ impl State {
         self.even = even;
     }
 
-    /// Said before [`State::frame`]: whether an earlier pass already ran `Step::Due` in this frame.
-    pub(super) fn set_defer_busy(&mut self, busy: bool) {
-        self.defer_busy = busy;
+    /// Said before [`State::frame`]: stage queried via [`beats::busy_for`] once `beat.frame` has recorded the current frame's `took_us`.
+    pub(super) fn set_defer_stage(&mut self, stage: beats::Stage) {
+        self.defer_stage = Some(stage);
     }
 
     /// Sets where in the common period this [`Beat`]'s turns lie (see [`Beat::set_place`]).
@@ -888,14 +1159,36 @@ impl State {
         // SAFETY: by contract; questions the title asks there itself, and its own data.
         let (anew, eye, counted) = unsafe { (begins_anew(title.says(CUT), title.says(TIME_JUMPS), title.says(RAYS), rayless), Eye::of(title), title.read::<u32>(count)) };
         self.beat.frame(now_us, anew || refuses);
+        if let Some(stage) = self.defer_stage {
+            self.defer_busy = beats::busy_for(stage, self.beat.took_us(), self.period_us);
+        }
         let speed = if self.drive_rule.is_some() { crate::render::samplers::camera_speed_mps() } else { 0.0 };
         let wake = now_us < self.wake_until_us;
-        let turns = self.view.turns_at(eye, rule, self.drive_rule, speed) || wake;
-        let works = works && !crate::script_watch::cutscene_plays();
-        let step = match self.slow_us {
-            Some(period_us) => self.choose_slowly_in(now_us, works, turns, period_us, self.even),
-            None => self.beat.choose_in_with_busy(now_us, works, Change::Nothing, turns, common, self.period_us, self.even && self.defer_busy),
+        let turn_kind = self.view.turn_kind_at(eye, rule, self.drive_rule, speed);
+        let soft_yield = should_yield_soft_drift(
+            turn_kind,
+            wake,
+            self.defer_stage == Some(beats::Stage::Gather) && self.even && !self.beat.is_calm(now_us),
+            beats::caches_ran_this_frame(),
+            self.view.carried,
+            self.wide_hard_together,
+        );
+        self.wide_yielded = soft_yield;
+        let turns = wake || match turn_kind {
+            TurnKind::Hard => true,
+            TurnKind::SoftCarried => !soft_yield,
+            TurnKind::None => false,
         };
+        let works = works && !crate::script_watch::cutscene_plays();
+        // While `REST_SLOW_EVEN` / slow rotation owns this frame, obey its single-slot cycle so rayless `motion_rest`/`probes_slow` never double-rests.
+        let raw_step = match self.slow_us {
+            Some(period_us) if !self.beat.goes_slowly() => self.choose_slowly_in(now_us, works, turns, period_us, self.even),
+            _ => self.beat.choose_in_with_busy(now_us, works, Change::Nothing, turns, common, self.period_us, self.even && self.defer_busy),
+        };
+        // Fallback 1-in-3 slow-frame resting (inactive while `REST_SLOW_EVEN` is on).
+        let calm_or_blocked = self.beat.is_calm(now_us) || !works || turns || self.slow_us.is_some();
+        let (step, wide_slow_rested) = self.wide_slow.step(now_us, self.wide_slow_on, calm_or_blocked, raw_step);
+        self.wide_slow_rested = wide_slow_rested;
         if step != Step::Rests {
             self.view.traced();
             self.traced_us = now_us;
@@ -936,9 +1229,60 @@ pub(crate) fn drive_line() -> Option<String> {
     format_drive_line("gather_drive", on, driving, rested, wakes, sum_cmps, max_cmps)
 }
 
+/// For the log: how often [`GATHER_REST_RR`] rested screen-probe gathering under Ray Reconstruction.
+pub(crate) fn rr_line() -> Option<String> {
+    format_rr_line(RR_COUNTS.each_ref().map(|n| n.swap(0, Relaxed)))
+}
+
+fn format_rr_line([on, rested, held_raw]: [u64; 3]) -> Option<String> {
+    (on > 0 || held_raw > 0).then(|| {
+        format!(
+            "gather_rest_rr: rested in {rested} of {on} frames with Ray Reconstruction (held for raw reflections in {held_raw}; XIAOHU_NATIVE_PC_GATHER_REST_RR=0: not)"
+        )
+    })
+}
+
+/// For the log: how often [`GATHER_WIDE_REST`] widened the shared `within_fill_px` budget (63 px), yielded soft drift off `Caches`, or rested in `25.5..=35.0 ms`.
+pub(crate) fn wide_rest_line() -> Option<String> {
+    format_wide_rest_line_with_yields(WIDE_REST_COUNTS.each_ref().map(|n| n.swap(0, Relaxed)), WIDE_YIELDED.swap(0, Relaxed))
+}
+
+#[cfg(test)]
+fn format_wide_rest_line(counts: [u64; 4]) -> Option<String> {
+    format_wide_rest_line_with_yields(counts, 0)
+}
+
+fn format_wide_rest_line_with_yields([on, wide_fill, slow_rested, normal_rested]: [u64; 4], yielded: u64) -> Option<String> {
+    (on > 0).then(|| {
+        let narrow = on.saturating_sub(wide_fill);
+        if yielded > 0 {
+            format!(
+                "gather_wide_rest: {on} frames ({wide_fill} at 58px same-surface, {narrow} at 31px, {slow_rested} rested in 25.5..35 ms, {normal_rested} normal rests, {yielded} yielded off caches; XIAOHU_NATIVE_PC_GATHER_WIDE_REST=0: not)"
+            )
+        } else {
+            format!(
+                "gather_wide_rest: {on} frames ({wide_fill} at 58px same-surface, {narrow} at 31px, {slow_rested} rested in 25.5..35 ms, {normal_rested} normal rests; XIAOHU_NATIVE_PC_GATHER_WIDE_REST=0: not)"
+            )
+        }
+    })
+}
+
 /// For the log: how often [`GATHER_PACE`] softened rays-on gathering toward 20 Hz at speed or rested standing/walking turns.
 pub(crate) fn pace_line() -> Option<String> {
     format_pace_line(PACE_COUNTS.each_ref().map(|n| n.swap(0, Relaxed)))
+}
+
+fn format_gather_1440_line([on, rested_driving, prefilter]: [u64; 3]) -> Option<String> {
+    (on > 0 || prefilter > 0).then(|| {
+        format!(
+            "gather_1440_rest: driving rested in {rested_driving}/{on} frames, prefilter mips skipped {prefilter} on rested RT frames (XIAOHU_NATIVE_PC_GATHER_1440_REST=0: not)"
+        )
+    })
+}
+
+/// For the log: [`GATHER_1440_REST`] telemetry (`render/hooks.rs`).
+pub(crate) fn gather_1440_line() -> Option<String> {
+    format_gather_1440_line(GATHER_1440_COUNTS.each_ref().map(|n| n.swap(0, Relaxed)))
 }
 
 fn format_pace_line([on, fast, rested_fast, rested_slow, wakes, peak_cm_s]: [u64; 6]) -> Option<String> {
@@ -989,6 +1333,18 @@ pub(super) unsafe fn install(base: usize) {
     if !GATHER_REST.wanted() {
         if GATHER_PACE.wanted() {
             GATHER_PACE.is_not("requires XIAOHU_NATIVE_PC_GATHER_REST=1");
+        }
+        if GATHER_1440_REST.wanted() {
+            GATHER_1440_REST.is_not("requires XIAOHU_NATIVE_PC_GATHER_REST=1");
+        }
+        if GATHER_WIDE_REST.wanted() {
+            GATHER_WIDE_REST.is_not("requires XIAOHU_NATIVE_PC_GATHER_REST=1");
+        }
+        if GATHER_REST_DEAD.wanted() {
+            GATHER_REST_DEAD.is_not("requires XIAOHU_NATIVE_PC_GATHER_REST=1");
+        }
+        if GATHER_REST_RR.wanted() {
+            GATHER_REST_RR.is_not("requires XIAOHU_NATIVE_PC_GATHER_REST=1");
         }
         return;
     }
@@ -1619,5 +1975,193 @@ mod tests {
             format_drive_line("mirror_drive", 300, 200, 100, 1, 500_000, 2_800).as_deref(),
             Some("mirror_drive: driving in 200 of 300 frames (rested in 100, room wakes 1; speed avg 25.0 m/s, max 28.0 m/s)")
         );
+    }
+
+    #[test]
+    fn gather_1440_rest_restores_straight_driving_at_2560_45fps_while_keeping_31px_rotation_cap() {
+        let eye = |yaw, place| Some(looking(yaw, place));
+        // At 1704 px, fits_for_width is identical to fits.
+        assert_eq!(fits_for_width(PACE_DRIVE_RAYS, 1704.0, true), fits(PACE_DRIVE_RAYS, 1704.0));
+        // At 2560 px, unseen/together stay strictly <= 31/2560 while driving near scales 15 -> ~22.54 m.
+        let stock_2560 = fits(PACE_DRIVE_RAYS, 2560.0);
+        let scaled_2560 = fits_for_width(PACE_DRIVE_RAYS, 2560.0, true);
+        assert_eq!(scaled_2560.unseen, stock_2560.unseen);
+        assert_eq!(scaled_2560.together, stock_2560.together);
+        assert!((scaled_2560.near - DRIVE_NEAR * (2560.0 / 1704.0)).abs() < 0.01);
+        // Walking rule (`near == NEAR = 5 m`) is untouched.
+        assert_eq!(fits_for_width(TURN, 2560.0, true), fits(TURN, 2560.0));
+        // Lateral/cornering parallax matching nv-prof at 2560 px / 45 fps (~5.3% at 5 m):
+        // stock 15 m gives 1.80% > 1.21% (0 rested), while scaled 22.5 m gives 1.20% < 1.21% (rests).
+        let (mut v_stock, mut v_scaled) = (View::new(), View::new());
+        let (mut rested_stock, mut rested_scaled) = (0u32, 0u32);
+        for n in 0..30u32 {
+            let e = eye(0.0, [0.10 * n as f32, -0.45 * n as f32, 0.0]);
+            if v_stock.turns_at(e, STRICT, Some(stock_2560), 20.0) {
+                v_stock.traced();
+            } else if n >= 6 {
+                rested_stock += 1;
+            }
+            if v_scaled.turns_at(e, STRICT, Some(scaled_2560), 20.0) {
+                v_scaled.traced();
+            } else if n >= 6 {
+                rested_scaled += 1;
+            }
+        }
+        assert_eq!(rested_stock, 0, "stock 15 m fails to rest at 2560 px / 45 fps lateral parallax");
+        assert!(rested_scaled >= 10, "scaled 22.5 m near restores driving rest: got {rested_scaled}");
+        // Fast camera yaw (90 deg/s at 45 fps = 2.0 deg/frame) still traces immediately under scaled_2560.
+        let mut v_rot = View::new();
+        for n in 0..10u32 {
+            assert!(v_rot.turns_at(eye(2.0 * n as f32, [0.0; 3]), STRICT, Some(scaled_2560), 17.0), "rot {n}");
+        }
+        assert_eq!(format_gather_1440_line([0, 0, 0]), None);
+        let line = format_gather_1440_line([300, 150, 150]).unwrap();
+        assert!(line.contains("150/300") && line.contains("prefilter mips skipped 150"), "{line}");
+    }
+
+    #[test]
+    fn gather_wide_rest_shares_fits_px_at_63px_and_breaks_slow_frame_cliff_at_one_in_three() {
+        // Shared `fits_px`: 5-ring (31 px) clamps TURN (1.5%) and PACE_DRIVE_RAYS (1.85%) to 1.21% at 2560w; 6-ring (63 px) preserves both and bounds 4K to <= 63 px.
+        assert!((fits_px(TURN, 2560.0, FILLS).unseen - 31.0 / 2560.0).abs() < 1e-6);
+        assert_eq!(fits_px(TURN, 2560.0, WIDE_FILLS), TURN);
+        assert_eq!(fits_px(PACE_DRIVE_RAYS, 2560.0, WIDE_FILLS), PACE_DRIVE_RAYS);
+        let fit_4k = fits_px(PACE_DRIVE_RAYS, 3840.0, WIDE_FILLS);
+        assert!(fit_4k.unseen * 3840.0 <= 64.0 && fit_4k.together * 3840.0 <= 64.0);
+
+        // Slow-frame fallback: in 25.5..=35.0 ms (27 ms = 37 fps), WideSlow converts Step::Calm to Step::Rests at most 1 in 3 frames.
+        let mut ws = WideSlow::new();
+        let mut now = 10_000_000u64;
+        let mut rested = 0u32;
+        let mut prev_rested = false;
+        for _ in 0..30 {
+            now += 27_000;
+            let (step, took) = ws.step(now, true, false, Step::Calm);
+            if step == Step::Rests {
+                assert!(took && !prev_rested, "never two slow rests in a row");
+                rested += 1;
+                prev_rested = true;
+            } else {
+                assert!(!took);
+                prev_rested = false;
+            }
+        }
+        assert!((9..=10).contains(&rested), "expected ~1/3 slow rests, got {rested}");
+
+        // Never rests on >35 ms hitches, when blocked/calm/turning, or when disabled.
+        let mut ws_hitch = WideSlow::new();
+        let mut now_h = 20_000_000u64;
+        for _ in 0..12 {
+            now_h += 38_000;
+            assert_eq!(ws_hitch.step(now_h, true, false, Step::Calm), (Step::Calm, false));
+        }
+        let mut ws_guard = WideSlow::new();
+        let mut now_g = 30_000_000u64;
+        for _ in 0..3 {
+            now_g += 27_000;
+            assert_eq!(ws_guard.step(now_g, true, false, Step::Calm), (Step::Calm, false));
+        }
+        now_g += 27_000;
+        assert_eq!(ws_guard.step(now_g, true, true, Step::Calm), (Step::Calm, false), "blocked/calm stays traced");
+        now_g += 27_000;
+        assert_eq!(ws_guard.step(now_g, false, false, Step::Calm), (Step::Calm, false), "disabled stays traced");
+        now_g += 27_000;
+        assert_eq!(ws_guard.step(now_g, true, false, Step::Calm), (Step::Rests, true), "unblocked and enabled rests on next frame");
+
+        // Log formatting.
+        assert_eq!(format_wide_rest_line([0; 4]), None);
+        assert_eq!(
+            format_wide_rest_line([300, 240, 42, 88]).as_deref(),
+            Some("gather_wide_rest: 300 frames (240 at 58px same-surface, 60 at 31px, 42 rested in 25.5..35 ms, 88 normal rests; XIAOHU_NATIVE_PC_GATHER_WIDE_REST=0: not)")
+        );
+    }
+
+    #[test]
+    fn gather_rest_rr_log_line_formats_counts_and_omits_zero() {
+        assert_eq!(format_rr_line([0, 0, 0]), None);
+        assert_eq!(
+            format_rr_line([300, 100, 0]).as_deref(),
+            Some("gather_rest_rr: rested in 100 of 300 frames with Ray Reconstruction (held for raw reflections in 0; XIAOHU_NATIVE_PC_GATHER_REST_RR=0: not)")
+        );
+        assert_eq!(
+            format_rr_line([0, 0, 300]).as_deref(),
+            Some("gather_rest_rr: rested in 0 of 0 frames with Ray Reconstruction (held for raw reflections in 300; XIAOHU_NATIVE_PC_GATHER_REST_RR=0: not)")
+        );
+    }
+
+    #[test]
+    fn wide_drive_rule_and_soft_yield_keep_gather_off_caches_within_63px() {
+        // Without wide_budget, wide_drive_rule matches stock 31 px clamp; with wide_budget, single-frame unseen stays tight while cumulative
+        // together widens to WIDE_DRIVE_TOGETHER (0.034 = 57.9 px at 1704w) and clamps cleanly to <= 63 px / width at 2560w and 4K.
+        let (stock_1704, _) = wide_drive_rule(PACE_DRIVE_RAYS, 1704.0, false, false);
+        assert!((stock_1704.together - FILLS / 1704.0).abs() < 1e-6);
+        let (wide_1704, hard_1704) = wide_drive_rule(PACE_DRIVE_RAYS, 1704.0, false, true);
+        assert_eq!(wide_1704.unseen, PACE_DRIVE_RAYS.unseen);
+        assert!((wide_1704.together - WIDE_DRIVE_TOGETHER).abs() < 1e-6);
+        assert!((hard_1704 - WIDE_FILLS / 1704.0).abs() < 1e-6);
+        assert!(wide_1704.together * 1704.0 <= WIDE_FILLS);
+        let (stock, stock_hard) = wide_drive_rule(PACE_DRIVE_RAYS, 2560.0, true, false);
+        assert_eq!(stock, fits_for_width(PACE_DRIVE_RAYS, 2560.0, true));
+        assert_eq!(stock_hard, stock.together);
+        let (wide, hard) = wide_drive_rule(PACE_DRIVE_RAYS, 2560.0, true, true);
+        assert_eq!(wide.unseen, PACE_DRIVE_RAYS.unseen);
+        assert!((wide.together - WIDE_FILLS / 2560.0).abs() < 1e-6);
+        assert!((hard - WIDE_FILLS / 2560.0).abs() < 1e-6);
+        let (wide_4k, hard_4k) = wide_drive_rule(PACE_DRIVE_RAYS, 3840.0, true, true);
+        assert!(wide_4k.together * 3840.0 <= WIDE_FILLS + 1e-3 && hard_4k * 3840.0 <= WIDE_FILLS + 1e-3);
+
+        // Soft cumulative drift yields 1 frame off Caches only when inside hard 63 px fill; hard turns, room wakes, or >63 px always trace.
+        assert!(should_yield_soft_drift(TurnKind::SoftCarried, false, true, true, 0.024, hard));
+        assert!(!should_yield_soft_drift(TurnKind::SoftCarried, false, true, false, 0.024, hard));
+        assert!(!should_yield_soft_drift(TurnKind::SoftCarried, false, true, true, 0.026, hard));
+        assert!(!should_yield_soft_drift(TurnKind::Hard, false, true, true, 0.020, hard));
+        assert!(!should_yield_soft_drift(TurnKind::SoftCarried, true, true, true, 0.024, hard));
+        let line = format_wide_rest_line_with_yields([300, 260, 0, 170], 14).unwrap();
+        assert!(line.contains("260 at 58px same-surface, 40 at 31px") && line.contains("14 yielded off caches"), "{line}");
+    }
+
+    #[test]
+    fn wide_budget_stays_31px_unless_fast_move_or_fast_turn_and_snaps_back_on_stop() {
+        // Standing, slow walking/panning (< WIDE_FAST_TURN_MIN), slow cruising (< 9 m/s), blocked, unsettled, or shader-off stay strictly 31 px.
+        assert!(!wide_budget_active(false, false, true, 0.012, true));
+        assert!(!wide_budget_active(true, true, true, 0.012, true));
+        assert!(!wide_budget_active(true, false, false, 0.0, true));
+        assert!(!wide_budget_active(true, false, false, 0.0089, true));
+        assert!(!wide_budget_active(true, false, false, 0.012, false));
+        // Active only while moving fast (pace_active: >= 9 m/s) or in a settled fast smooth turn (>= WIDE_FAST_TURN_MIN).
+        assert!(wide_budget_active(true, false, true, 0.0, true));
+        assert!(wide_budget_active(true, false, false, WIDE_FAST_TURN_MIN, true));
+        assert!(wide_budget_active(true, false, false, 0.013, true));
+
+        // wide_turn_rule stays strictly <= 31 px when inactive, widens cumulative together to 57.9 px (1704w) / 63 px (2560w/4K) when active.
+        assert_eq!(wide_turn_rule(TURN, 1704.0, false), fits(TURN, 1704.0));
+        assert_eq!(wide_turn_rule(TURN, 2560.0, false), fits(TURN, 2560.0));
+        let wt_1704 = wide_turn_rule(TURN, 1704.0, true);
+        assert_eq!(wt_1704.unseen, TURN.unseen);
+        assert!((wt_1704.together - WIDE_DRIVE_TOGETHER).abs() < 1e-6 && wt_1704.together * 1704.0 < WIDE_FILLS);
+        let wt_2560 = wide_turn_rule(TURN, 2560.0, true);
+        assert_eq!(wt_2560.unseen, TURN.unseen);
+        assert!((wt_2560.together - WIDE_FILLS / 2560.0).abs() < 1e-6);
+
+        // Snap-back on stop: after 2 rested fast-turn frames (~40 px carried), dropping wide_budget to false snaps rule back to 31 px and forces trace.
+        let mut v = View::new();
+        let e0 = Some(looking(0.0, [0.0; 3]));
+        assert_eq!(v.turn_kind_at(e0, wide_turn_rule(TURN, 1704.0, false), None, 0.0), TurnKind::Hard);
+        let e1 = Some(looking(0.7, [0.0; 3]));
+        assert_eq!(v.turn_kind_at(e1, wide_turn_rule(TURN, 1704.0, false), None, 0.0), TurnKind::Hard);
+        for n in 2..6u32 {
+            let _ = v.turn_kind_at(Some(looking(0.7 * n as f32, [0.0; 3])), wide_turn_rule(TURN, 1704.0, false), None, 0.0);
+        }
+        v.traced();
+        let mut yaw = 3.5f32;
+        // Two smooth fast-turn frames (~0.011/frame) rest under wide_budget = true (carried ~0.022 > 0.015, <= 0.034).
+        for _ in 0..2 {
+            yaw += 0.65;
+            let k = v.turn_kind_at(Some(looking(yaw, [0.0; 3])), wide_turn_rule(TURN, 1704.0, true), None, 0.0);
+            assert_eq!(k, TurnKind::None, "fast smooth turn rests inside 58 px same-surface cap");
+        }
+        assert!(v.carried > TURN.together && v.carried <= WIDE_DRIVE_TOGETHER);
+        // Camera stops turning: wide_budget snaps to false (31 px) -> SoftCarried triggers an immediate clean trace.
+        let stop = v.turn_kind_at(Some(looking(yaw, [0.0; 3])), wide_turn_rule(TURN, 1704.0, false), None, 0.0);
+        assert_eq!(stop, TurnKind::SoftCarried, "stopping snaps cap back to 31 px and flushes carried border");
     }
 }

@@ -22,6 +22,7 @@ $script:NuRoot = $null
 $script:NuWindow = $null
 $script:NuLang = 'en'
 $script:NuSmall = $false
+$script:NuMode = 'simple'
 $script:NuXaml = ''
 $script:NuLater = $false   # in the window: the pages that are not open are built behind it (Confirm-NuPageBuilt); tests and pictures build all at once
 $script:NuState = @{
@@ -31,6 +32,8 @@ $script:NuState = @{
     Idle = (New-Object System.Collections.Generic.List[object])
     StatusSeen = $null; StatusAt = [datetime]::MinValue; SetStamp = ''; Beat = 0
     Opening = ''; Soon = $false; Refreshing = $false; FocusPut = $null; FocusFell = $false; Wheels = @{}; AheadOf = $null; ShownAt = $null
+    Tips = @{}; TipTimer = $null; TipPending = $null; TipShown = $null
+    ForceAdvanced = $false; ModeSyncing = $false; ModeStamp = ''; UpdateStamp = ''
 }
 
 # ---- Texts ----------------------------------------------------------------------------------------------------------
@@ -106,6 +109,13 @@ Add-NuEnglish @{
     'frame.ended'        = 'The game has ended. For a report of that run: {0}.'
     'frame.broken'       = 'This page could not be built. The others work.'
     'frame.failed'       = 'Something went wrong on this page: {0}'
+    'frame.mode.simple'  = 'Simple'
+    'frame.mode.advanced' = 'Advanced'
+    'frame.mode.tip'     = 'Switch between Simple and Advanced views (Ctrl+M). Your settings stay as they are.'
+    'frame.mode.name'    = 'Launcher view'
+    'frame.update.prompt' = 'Xiaohu {0} is out. Download now?'
+    'frame.update.now'   = 'Update now'
+    'frame.update.later' = 'Later'
 }
 
 # ---- Today's styles, and ours --------------------------------------------------------------------------------------
@@ -296,12 +306,12 @@ function Get-NuResourcesXaml {
 </Style>
 <Style x:Key="NuRow" TargetType="Border">
   <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="{StaticResource NuLine}"/><Setter Property="BorderThickness" Value="0,0,0,1"/>
-  <Setter Property="Padding" Value="20,8"/><Setter Property="MinHeight" Value="56"/>
+  <Setter Property="Padding" Value="20,6"/><Setter Property="MinHeight" Value="46"/>
 </Style>
 
 <Style x:Key="NuRowFocus" TargetType="ContentControl">
   <Setter Property="Focusable" Value="True"/><Setter Property="IsTabStop" Value="True"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
-  <Setter Property="Background" Value="Transparent"/><Setter Property="BorderThickness" Value="0,0,0,1"/><Setter Property="Padding" Value="20,5"/><Setter Property="MinHeight" Value="50"/>
+  <Setter Property="Background" Value="Transparent"/><Setter Property="BorderThickness" Value="0,0,0,1"/><Setter Property="Padding" Value="20,4"/><Setter Property="MinHeight" Value="46"/>
   <Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="VerticalContentAlignment" Value="Center"/>
   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ContentControl">
     <Grid>
@@ -352,15 +362,15 @@ function Get-NuFrameXaml {
 @@NU_RESOURCES@@
   </Border.Resources>
   <Grid>
-    <Grid.RowDefinitions><RowDefinition x:Name="NuFrameTopRow" Height="72"/><RowDefinition Height="*"/><RowDefinition x:Name="NuFrameFootRow" Height="44"/></Grid.RowDefinitions>
-    <Border Grid.RowSpan="3" IsHitTestVisible="False">
+    <Grid.RowDefinitions><RowDefinition x:Name="NuFrameTopRow" Height="72"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition x:Name="NuFrameFootRow" Height="44"/></Grid.RowDefinitions>
+    <Border Grid.RowSpan="4" IsHitTestVisible="False">
       <Border.Background>
         <RadialGradientBrush Center="0.85,-0.1" GradientOrigin="0.85,-0.1" RadiusX="0.75" RadiusY="0.6">
           <GradientStop Color="#FF211B0D" Offset="0"/><GradientStop Color="#00211B0D" Offset="0.62"/>
         </RadialGradientBrush>
       </Border.Background>
     </Border>
-    <Grid x:Name="NuFrameBack" Grid.Row="1" Height="230" VerticalAlignment="Bottom" IsHitTestVisible="False">
+    <Grid x:Name="NuFrameBack" Grid.Row="2" Height="230" VerticalAlignment="Bottom" IsHitTestVisible="False">
       <Path Stretch="Fill" Fill="#0F1116" Data="M0,96 C110,52 210,84 330,66 C470,44 560,104 700,80 C840,54 930,0 1060,34 C1130,52 1170,40 1200,46 L1200,230 L0,230 Z"/>
       <Path Stretch="Fill" VerticalAlignment="Bottom" Height="120" Fill="#121419" Data="M0,46 C180,0 320,62 500,38 C700,10 820,74 980,44 C1080,24 1150,38 1200,22 L1200,120 L0,120 Z"/>
     </Grid>
@@ -386,13 +396,32 @@ $tabs
         <ContentControl x:Name="NuFramePadNext" Style="{StaticResource NuKey}" Content="RB" Margin="10,0,0,0" Visibility="Collapsed"/>
       </StackPanel>
       <StackPanel Grid.Column="2" Orientation="Horizontal">
+        <Border x:Name="NuFrameModeBox" Background="{StaticResource NuPanel}" BorderBrush="{StaticResource NuLine2}" BorderThickness="1" CornerRadius="10" Padding="3" Margin="0,0,12,0" VerticalAlignment="Center" Visibility="Collapsed" WindowChrome.IsHitTestVisibleInChrome="True" AutomationProperties.Name="@@frame.mode.name@@">
+          <StackPanel Orientation="Horizontal">
+            <RadioButton x:Name="NuFrameModeSimple" Style="{StaticResource NuChoice}" GroupName="NuFrameMode" Padding="11,4" MinHeight="30" FontSize="13.5" WindowChrome.IsHitTestVisibleInChrome="True" Content="@@frame.mode.simple@@"/>
+            <RadioButton x:Name="NuFrameModeAdvanced" Style="{StaticResource NuChoice}" GroupName="NuFrameMode" Padding="11,4" MinHeight="30" FontSize="13.5" Margin="3,0,0,0" WindowChrome.IsHitTestVisibleInChrome="True" Content="@@frame.mode.advanced@@"/>
+          </StackPanel>
+        </Border>
         <Button x:Name="NuFrameMin" Style="{StaticResource ChromeBtn}" Content="&#xE921;" ToolTip="@@frame.min@@"/>
         <Button x:Name="NuFrameMax" Style="{StaticResource ChromeBtn}" Content="&#xE922;" ToolTip="@@frame.max@@"/>
         <Button x:Name="NuFrameClose" Style="{StaticResource ChromeCloseBtn}" Content="&#xE8BB;" ToolTip="@@frame.close@@"/>
       </StackPanel>
     </Grid>
 
-    <Grid x:Name="NuFramePages" Grid.Row="1">
+    <Border x:Name="NuFrameUpdate" Grid.Row="1" Style="{StaticResource NuCardChosen}" Padding="18,10,12,10" Margin="40,12,40,0" Visibility="Collapsed">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
+          <Button x:Name="NuFrameUpdateBtn" Style="{StaticResource NuBtnAccent}" Content="@@frame.update.now@@"/>
+          <Button x:Name="NuFrameUpdateLater" Style="{StaticResource NuBtnGhost}" Content="@@frame.update.later@@" Margin="6,0,0,0"/>
+        </StackPanel>
+        <StackPanel VerticalAlignment="Center">
+          <TextBlock x:Name="NuFrameUpdateTitle" Style="{StaticResource NuBody}" FontWeight="Bold"/>
+          <TextBlock x:Name="NuFrameUpdateSub" Style="{StaticResource NuMuted}"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+
+    <Grid x:Name="NuFramePages" Grid.Row="2">
 $slots
       <Border x:Name="NuFrameOld"/>
       <Grid x:Name="NuFrameAsk" Visibility="Collapsed" Background="#C8050507" KeyboardNavigation.TabNavigation="Cycle" KeyboardNavigation.DirectionalNavigation="Cycle">
@@ -406,7 +435,7 @@ $slots
       </Grid>
     </Grid>
 
-    <Grid Grid.Row="2" Background="#0A0B0D">
+    <Grid Grid.Row="3" Background="#0A0B0D">
       <Border Height="1" VerticalAlignment="Top" Background="{StaticResource NuLine}" IsHitTestVisible="False"/>
       <Grid Margin="24,0">
         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -418,6 +447,12 @@ $slots
         <StackPanel x:Name="NuFrameHints" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="18,0,0,0" Visibility="Collapsed"/>
       </Grid>
     </Grid>
+
+    <Canvas x:Name="NuFrameTipCanvas" Grid.RowSpan="4" IsHitTestVisible="False" Panel.ZIndex="200">
+      <Border x:Name="NuFrameTip" Background="#F5101218" BorderBrush="{StaticResource NuAccent}" BorderThickness="1.5" CornerRadius="12" Padding="14,10" MaxWidth="460" Visibility="Collapsed">
+        <TextBlock x:Name="NuFrameTipText" Style="{StaticResource NuBody}" FontSize="14" TextWrapping="Wrap"/>
+      </Border>
+    </Canvas>
   </Grid>
 </Border>
 "@
@@ -481,6 +516,8 @@ function Build-NuFace {
     $script:NuState.Ask = $null
     $script:NuState.Hints = ''
     $script:NuState.StatusSeen = $null
+    Hide-NuHelpTip
+    $script:NuState.Tips = @{}
     $script:NuState.RowLists = @{}
     $script:NuState.Idle.Clear()
     $why = @{}
@@ -563,9 +600,25 @@ function Connect-NuFrame {
         $tab.Tag = $t
         $tab.Add_Checked({ param($s, $e) if (-not $script:NuState.Showing) { Show-NuPage ([string]$s.Tag) } })
     }
+    Read-NuMode
+    if ($nu.NuFrameModeSimple) {
+        $nu.NuFrameModeSimple.Add_Checked({ if (-not $script:NuState.ModeSyncing) { Set-NuMode 'simple' } })
+        Set-NuHelpTip $nu.NuFrameModeSimple (Get-NuText 'frame.mode.tip')
+    }
+    if ($nu.NuFrameModeAdvanced) {
+        $nu.NuFrameModeAdvanced.Add_Checked({ if (-not $script:NuState.ModeSyncing) { Set-NuMode 'advanced' } })
+        Set-NuHelpTip $nu.NuFrameModeAdvanced (Get-NuText 'frame.mode.tip')
+    }
+    if ($nu.NuFrameModeBox) { Set-NuHelpTip $nu.NuFrameModeBox (Get-NuText 'frame.mode.tip') }
+    $script:NuState.ModeStamp = ''
+    Sync-NuModeUi
     if ($nu.NuFrameMin) { $nu.NuFrameMin.Add_Click({ if ($script:NuWindow) { $script:NuWindow.WindowState = 'Minimized' } }) }
     if ($nu.NuFrameMax) { $nu.NuFrameMax.Add_Click({ if ($script:NuWindow) { $script:NuWindow.WindowState = $(if ($script:NuWindow.WindowState -eq 'Maximized') { 'Normal' } else { 'Maximized' }) } }) }
     if ($nu.NuFrameClose) { $nu.NuFrameClose.Add_Click({ if ($script:NuWindow) { $script:NuWindow.Close() } }) }
+    if ($nu.NuFrameUpdateBtn) { $nu.NuFrameUpdateBtn.Add_Click({ [void](Invoke-OldClick 'UpdateNowBtn'); Sync-NuFrameUpdate }) }
+    if ($nu.NuFrameUpdateLater) { $nu.NuFrameUpdateLater.Add_Click({ [void](Invoke-OldClick 'UpdateLaterBtn'); Sync-NuFrameUpdate }) }
+    $script:NuState.UpdateStamp = ''
+    Sync-NuFrameUpdate
     if ($nu.NuFrameBrand) { $nu.NuFrameBrand.Text = 'Xiaohu' }
     if ($nu.NuFrameVersion) { $nu.NuFrameVersion.Text = $(if ($script:XiaohuVersion) { ($script:XiaohuVersion -replace '^(\d+\.\d+)\.0$', '$1') } else { '' }) }
     try {
@@ -591,10 +644,201 @@ function Set-NuSize([double]$Width, [double]$Height) {
     if ($nu.NuFrameFootRow) { $nu.NuFrameFootRow.Height = New-Object Windows.GridLength($(if ($small) { 34 } else { 44 })) }
     $pad = if ($small) { New-Object Windows.Thickness(24, 12, 24, 12) } else { New-Object Windows.Thickness(40, 24, 40, 24) }
     foreach ($p in $NuPages) { $slot = $nu["NuFrameSlot$p"]; if ($slot) { $slot.Padding = $pad } }
+    if ($nu.NuFrameUpdate) { $nu.NuFrameUpdate.Margin = if ($small) { New-Object Windows.Thickness(24, 8, 24, 0) } else { New-Object Windows.Thickness(40, 12, 40, 0) } }
     try {
         if ($script:NuWindow) { $chrome = [Windows.Shell.WindowChrome]::GetWindowChrome($script:NuWindow); if ($chrome) { $chrome.CaptionHeight = $(if ($small) { 56 } else { 72 }) } }
     } catch { }
+    Hide-NuHelpTip
+    $script:NuState.ModeStamp = ''
+    Sync-NuModeUi
     if ($changed -and $script:NuState.Built) { Request-NuRefresh }
+}
+
+# ---- The Simple | Advanced switch (off by itself; XIAOHU_LAUNCHER_ADVANCED=1 shows it) ------------------------------
+
+function Test-NuModeOffered {
+    return [bool]($script:NuState.ForceAdvanced -or "$($env:XIAOHU_LAUNCHER_ADVANCED)".Trim() -eq '1')
+}
+
+function Get-NuMode {
+    if (-not (Test-NuModeOffered)) { return 'simple' }
+    if ("$($script:NuMode)" -eq 'advanced') { return 'advanced' }
+    return 'simple'
+}
+
+function Read-NuMode {
+    $want = 'simple'
+    try {
+        if (Test-NuFn 'Read-LauncherIni') {
+            $ini = Read-LauncherIni $script:SettingsDir
+            if ("$($ini['ui_mode'])".Trim().ToLowerInvariant() -eq 'advanced') { $want = 'advanced' }
+        }
+    } catch { }
+    $script:NuMode = $want
+}
+
+function Sync-NuModeUi {
+    $offered = Test-NuModeOffered
+    $mode = Get-NuMode
+    $stamp = "$offered|$mode|$($script:NuSmall)"
+    if ($stamp -eq [string]$script:NuState.ModeStamp) { return }
+    $script:NuState.ModeStamp = $stamp
+    if ($nu.NuFrameModeBox) {
+        $nu.NuFrameModeBox.Visibility = if ($offered) { 'Visible' } else { 'Collapsed' }
+    }
+    $script:NuState.ModeSyncing = $true
+    try {
+        $pad = if ($script:NuSmall) { New-Object Windows.Thickness(8, 3, 8, 3) } else { New-Object Windows.Thickness(11, 4, 11, 4) }
+        $fs = if ($script:NuSmall) { 12.5 } else { 13.5 }
+        foreach ($pair in @(@('NuFrameModeSimple', ($mode -ne 'advanced')), @('NuFrameModeAdvanced', ($mode -eq 'advanced')))) {
+            $b = $nu[$pair[0]]
+            if (-not $b) { continue }
+            $b.IsChecked = [bool]$pair[1]
+            $b.Padding = $pad
+            $b.FontSize = $fs
+        }
+        $tabPad = if ($offered -and $script:NuSmall) { New-Object Windows.Thickness(16, 9, 16, 13) } else { New-Object Windows.Thickness(28, 11, 28, 15) }
+        foreach ($t in $NuTabs) { $tab = $nu["NuTab$t"]; if ($tab) { $tab.Padding = $tabPad } }
+    } finally { $script:NuState.ModeSyncing = $false }
+}
+
+function Set-NuMode([string]$Mode, [switch]$NoSave) {
+    $want = if ($Mode -eq 'advanced') { 'advanced' } else { 'simple' }
+    $changed = ($want -ne [string]$script:NuMode)
+    $script:NuMode = $want
+    if (-not $NoSave -and -not $script:ReadOnlyMode -and (Test-NuFn 'Read-LauncherIni') -and (Test-NuFn 'Write-LauncherIni')) {
+        try {
+            $ini = Read-LauncherIni $script:SettingsDir
+            $ini['ui_mode'] = $want
+            Write-LauncherIni $script:SettingsDir $ini
+        } catch { }
+    }
+    Hide-NuHelpTip
+    $script:NuState.ModeStamp = ''
+    Sync-NuModeUi
+    if ($script:NuState.Built -and $changed) {
+        if ($script:NuPlayState -is [hashtable]) { $script:NuPlayState.Dirty = $true; $script:NuPlayState.Stamp = '' }
+        if ($script:NuSettingsState -is [hashtable]) { $script:NuSettingsState.Dirty = $true; $script:NuSettingsState.Shown = ''; $script:NuSettingsState.ListStamp = ''; $script:NuSettingsState.GroupsStamp = '' }
+        Update-NuPage ([string]$script:NuState.Page)
+    }
+}
+
+# ---- The one shared help card (500 ms mouse hover, instant keyboard focus, screen reader HelpText) ------------------
+
+function Hide-NuHelpTip {
+    if ($script:NuState.TipTimer) { try { $script:NuState.TipTimer.Stop() } catch { } }
+    $script:NuState.TipPending = $null
+    $script:NuState.TipShown = $null
+    if ($nu.NuFrameTip -and "$($nu.NuFrameTip.Visibility)" -ne 'Collapsed') { $nu.NuFrameTip.Visibility = 'Collapsed' }
+}
+
+function Show-NuHelpTip($Target, [string]$Why = 'focus') {
+    if (-not ($Target -is [Windows.FrameworkElement]) -or -not $nu.NuFrameTip -or -not $script:NuRoot) { Hide-NuHelpTip; return }
+    $entry = $script:NuState.Tips[(Get-NuRef $Target)]
+    if (-not $entry -or -not "$($entry.Text)".Trim()) { Hide-NuHelpTip; return }
+    if ((Test-NuLive) -and -not $Target.IsVisible) { Hide-NuHelpTip; return }
+    if ("$($Target.Visibility)" -ne 'Visible') { Hide-NuHelpTip; return }
+    try { $pt = $Target.TranslatePoint((New-Object Windows.Point(0, 0)), $script:NuRoot) } catch { Hide-NuHelpTip; return }
+    $nu.NuFrameTipText.Text = [string]$entry.Text
+    $rw = if ($script:NuRoot.ActualWidth -gt 0) { [double]$script:NuRoot.ActualWidth } else { 1200.0 }
+    $rh = if ($script:NuRoot.ActualHeight -gt 0) { [double]$script:NuRoot.ActualHeight } else { 800.0 }
+    $maxW = [Math]::Max(240.0, [Math]::Min(460.0, $rw - 32.0))
+    $nu.NuFrameTip.MaxWidth = $maxW
+    $nu.NuFrameTip.Measure((New-Object Windows.Size($maxW, $rh)))
+    $cw = [Math]::Max(1.0, [double]$nu.NuFrameTip.DesiredSize.Width)
+    $ch = [Math]::Max(1.0, [double]$nu.NuFrameTip.DesiredSize.Height)
+    $tw = [double]$Target.ActualWidth
+    $th = [double]$Target.ActualHeight
+    $topLim = if ($nu.NuFrameTopRow) { [double]$nu.NuFrameTopRow.Height.Value + 6.0 } else { 78.0 }
+    $botLim = $rh - $(if ($nu.NuFrameFootRow) { [double]$nu.NuFrameFootRow.Height.Value } else { 44.0 }) - 8.0
+    $gap = 6.0
+    $x = [Math]::Max(16.0, [Math]::Min($pt.X + $(if ($tw -gt 520) { 16.0 } else { 0.0 }), $rw - $cw - 16.0))
+    $y = 0.0
+    if ($pt.Y + $th + $gap + $ch -le $botLim) {
+        $y = $pt.Y + $th + $gap
+    } elseif ($pt.Y - $gap - $ch -ge $topLim) {
+        $y = $pt.Y - $gap - $ch
+    } elseif ($pt.X + $tw + $gap + $cw -le $rw - 16.0) {
+        $x = $pt.X + $tw + $gap
+        $y = [Math]::Max($topLim, [Math]::Min($pt.Y, $botLim - $ch))
+    } elseif ($pt.X - $gap - $cw -ge 16.0) {
+        $x = $pt.X - $gap - $cw
+        $y = [Math]::Max($topLim, [Math]::Min($pt.Y, $botLim - $ch))
+    } else {
+        $roomBelow = $botLim - ($pt.Y + $th)
+        $roomAbove = $pt.Y - $topLim
+        $y = if ($roomBelow -ge $roomAbove) { [Math]::Min($botLim - $ch, $pt.Y + $th + $gap) } else { [Math]::Max($topLim, $pt.Y - $gap - $ch) }
+        $y = [Math]::Max($topLim, [Math]::Min($botLim - $ch, $y))
+    }
+    [Windows.Controls.Canvas]::SetLeft($nu.NuFrameTip, $x)
+    [Windows.Controls.Canvas]::SetTop($nu.NuFrameTip, $y)
+    $nu.NuFrameTip.Visibility = 'Visible'
+    $script:NuState.TipShown = @{ El = $Target; Why = $Why; X = $x; Y = $y; W = $cw; H = $ch }
+}
+
+function Start-NuHelpTipTimer($Target) {
+    if (-not $script:NuState.TipTimer) {
+        $t = New-Object Windows.Threading.DispatcherTimer
+        $t.Interval = [TimeSpan]::FromMilliseconds(500)
+        $t.Add_Tick({
+                $script:NuState.TipTimer.Stop()
+                $p = $script:NuState.TipPending
+                $script:NuState.TipPending = $null
+                if ($p -and (-not (Test-NuLive) -or $p.IsMouseOver)) { Show-NuHelpTip $p 'mouse' }
+            })
+        $script:NuState.TipTimer = $t
+    }
+    $script:NuState.TipTimer.Stop()
+    $script:NuState.TipPending = $Target
+    $script:NuState.TipTimer.Start()
+}
+
+# Attaches an explanation sentence to the one shared help card (500 ms on mouse hover, at once on keyboard focus)
+# and sets AutomationProperties.HelpText for screen readers. Calling with '' clears it.
+function Set-NuHelpTip($Element, [string]$Text) {
+    if (-not ($Element -is [Windows.FrameworkElement])) { return }
+    $clean = "$Text".Trim()
+    [Windows.Automation.AutomationProperties]::SetHelpText($Element, $clean)
+    $id = Get-NuRef $Element
+    $had = $script:NuState.Tips.ContainsKey($id)
+    $script:NuState.Tips[$id] = @{ El = $Element; Text = $clean }
+    if ($script:NuState.TipShown -and [object]::ReferenceEquals($script:NuState.TipShown.El, $Element)) {
+        if ($clean) { Show-NuHelpTip $Element ([string]$script:NuState.TipShown.Why) } else { Hide-NuHelpTip }
+    }
+    if ($had) { return }
+    $Element.Add_MouseEnter({
+            param($s, $e)
+            $ent = $script:NuState.Tips[(Get-NuRef $s)]
+            if ($ent -and "$($ent.Text)".Trim()) { Start-NuHelpTipTimer $s }
+        })
+    $Element.Add_MouseLeave({
+            param($s, $e)
+            if ($script:NuState.TipPending -and [object]::ReferenceEquals($script:NuState.TipPending, $s)) {
+                if ($script:NuState.TipTimer) { $script:NuState.TipTimer.Stop() }
+                $script:NuState.TipPending = $null
+            }
+            if ($script:NuState.TipShown -and [object]::ReferenceEquals($script:NuState.TipShown.El, $s) -and $script:NuState.TipShown.Why -eq 'mouse') { Hide-NuHelpTip }
+        })
+    $Element.Add_PreviewMouseDown({ param($s, $e) Hide-NuHelpTip })
+    $Element.Add_GotKeyboardFocus({
+            param($s, $e)
+            if ($script:NuState.TipTimer) { $script:NuState.TipTimer.Stop() }
+            $script:NuState.TipPending = $null
+            if ([Windows.Input.Mouse]::LeftButton -eq [Windows.Input.MouseButtonState]::Pressed) { return }
+            $ent = $script:NuState.Tips[(Get-NuRef $s)]
+            if ($ent -and "$($ent.Text)".Trim()) { Show-NuHelpTip $s 'focus' }
+        })
+    $Element.Add_LostKeyboardFocus({
+            param($s, $e)
+            if ($script:NuState.TipShown -and [object]::ReferenceEquals($script:NuState.TipShown.El, $s)) { Hide-NuHelpTip }
+        })
+    $Element.Add_IsVisibleChanged({
+            param($s, $e)
+            if (-not $s.IsVisible) {
+                if ($script:NuState.TipPending -and [object]::ReferenceEquals($script:NuState.TipPending, $s)) { Hide-NuHelpTip }
+                elseif ($script:NuState.TipShown -and [object]::ReferenceEquals($script:NuState.TipShown.El, $s)) { Hide-NuHelpTip }
+            }
+        })
 }
 
 # ---- Pages and tabs -------------------------------------------------------------------------------------------------
@@ -635,6 +879,7 @@ function Test-NuReadable {
 # pressed meanwhile goes to the page.
 function Show-NuPage([string]$Page) {
     if ($NuPages -notcontains $Page) { return }
+    Hide-NuHelpTip
     Confirm-NuPageBuilt $Page
     $was = [string]$script:NuState.Page
     if ($script:NuState.Built -and $was -ne $Page -and (Test-NuFn "Close-Nu$was")) { try { $null = & "Close-Nu$was" } catch { } }
@@ -779,7 +1024,7 @@ function Invoke-NuBack {
 function Invoke-NuPlay([switch]$Press) {
     Show-NuPage 'Play'
     if ($script:NuState.Opening -eq 'Play') { Update-NuPage 'Play' }   # (whether it can be pressed now is asked now)
-    $btn = $nu.NuPlayBtn
+    $btn = if ((Test-NuModeOffered) -and (Get-NuMode) -eq 'advanced' -and $nu.NuPlayAdvGoBtn) { $nu.NuPlayAdvGoBtn } else { $nu.NuPlayBtn }
     if (-not $btn) { return }
     [void]$btn.Focus()
     if ($Press -and $btn.IsEnabled) { $btn.RaiseEvent((New-Object Windows.RoutedEventArgs -ArgumentList ([Windows.Controls.Primitives.ButtonBase]::ClickEvent))) }
@@ -808,6 +1053,7 @@ function Invoke-NuKey($e, $Mods = $null) {
     }
     if ($ctrl -and $key -eq 'Tab') { Step-NuTab $(if ($shift) { -1 } else { 1 }); $e.Handled = $true; return }
     if ($ctrl -and $key -match '^(D|NumPad)([1-4])$') { Show-NuPage $NuTabs[[int]$Matches[2] - 1]; $e.Handled = $true; return }
+    if ($ctrl -and $key -eq 'M' -and (Test-NuModeOffered)) { Set-NuMode $(if ((Get-NuMode) -eq 'advanced') { 'simple' } else { 'advanced' }); $e.Handled = $true; return }
     if ($ctrl -and $key -eq 'F') {
         $search = $nu["Nu$($script:NuState.Page)Search"]
         if ($search -and $search.IsEnabled) { [void]$search.Focus(); $e.Handled = $true }
@@ -866,13 +1112,54 @@ function Get-NuLookStamp {
         if (Test-NuFn 'Get-NativePlace') { try { $l.Title = [string](Get-NativePlace (Read-VictorySettingsMap $path) $repo).Title } catch { } }
     }
     $own = if ($l.Title) { "$(Get-NuFileTime "$($l.Title)\settings.ini")/$(Get-NuFileTime "$($l.Title)\menu_style.ini")" } else { '' }
-    return "$key|$(Get-NuFileTime "$($script:SettingsDir)\$IniName")|$own|$($l.Front)|$($script:NuLang)|$($script:NuSmall)|$($script:Mode)|$(Get-NuRef $script:Readings)|$(Get-NuRef $script:F1Model)|$([bool]$script:EngineBusy)|$([bool]$script:LaunchEnabled)|$([bool]$script:ReadOnlyMode)"
+    return "$key|$(Get-NuFileTime "$($script:SettingsDir)\$IniName")|$own|$($l.Front)|$($script:NuLang)|$($script:NuSmall)|$(Test-NuModeOffered)|$(Get-NuMode)|$($script:Mode)|$(Get-NuRef $script:Readings)|$(Get-NuRef $script:F1Model)|$([bool]$script:EngineBusy)|$([bool]$script:LaunchEnabled)|$([bool]$script:ReadOnlyMode)"
+}
+
+# Keeps the top-level update card in sync with today's UpdateBanner across every page (Play, Before, Mods, Settings, Help).
+function Sync-NuFrameUpdate {
+    if (-not $nu.NuFrameUpdate) { return }
+    if ($script:UpdatePendingBanner -and (Test-NuFn 'Show-PendingUpdateBanner') -and (Test-NuFn 'Test-GameRunningForUpdate')) {
+        if (-not (Test-GameRunningForUpdate)) { Show-PendingUpdateBanner }
+    }
+    $shown = Test-OldShown 'UpdateBanner'
+    if (-not $shown) {
+        if ($script:NuState.UpdateStamp -ne 'off') {
+            $script:NuState.UpdateStamp = 'off'
+            $nu.NuFrameUpdate.Visibility = 'Collapsed'
+        }
+        return
+    }
+    $title = Get-OldText 'UpdateBannerTitle'
+    if ($script:NuLang -ne 'en' -and $title -cmatch '^Xiaohu ([^\s]+) is out\. Download now\?$') {
+        $title = Get-NuText 'frame.update.prompt' @($Matches[1])
+    }
+    $far = if (Test-OldShown 'UpdateProgressBar') { [int](Get-OldValue 'UpdateProgressBar') } else { -1 }
+    $sub = "$(Get-OldText 'UpdateBannerSub')$(if ($far -ge 0) { "  $far %" })".Trim()
+    $canNow = [bool]((Test-OldShown 'UpdateNowBtn') -and (Test-OldEnabled 'UpdateNowBtn'))
+    $canLater = [bool](Test-OldShown 'UpdateLaterBtn')
+    $nowText = Get-OldText 'UpdateNowBtn'
+    if (-not $nowText -or $nowText -ceq 'Update now') { $nowText = Get-NuText 'frame.update.now' }
+    $laterText = Get-OldText 'UpdateLaterBtn'
+    if (-not $laterText -or $laterText -ceq 'Later') { $laterText = Get-NuText 'frame.update.later' }
+    $stamp = "$($script:NuLang)|$title|$sub|$canNow|$nowText|$canLater|$laterText"
+    if ($stamp -ceq [string]$script:NuState.UpdateStamp) { return }
+    $script:NuState.UpdateStamp = $stamp
+    $nu.NuFrameUpdateTitle.Text = $title
+    $nu.NuFrameUpdateSub.Text = $sub
+    $nu.NuFrameUpdateSub.Visibility = if ($sub) { 'Visible' } else { 'Collapsed' }
+    $nu.NuFrameUpdateBtn.Content = $nowText
+    $nu.NuFrameUpdateBtn.Visibility = if ($canNow) { 'Visible' } else { 'Collapsed' }
+    $nu.NuFrameUpdateLater.Content = $laterText
+    $nu.NuFrameUpdateLater.Visibility = if ($canLater) { 'Visible' } else { 'Collapsed' }
+    $nu.NuFrameUpdate.Visibility = 'Visible'
 }
 
 # What the frame does by itself, about twice a second (CONTRACT.md, 11), and then the refresh of the open page.
 function Update-NuFrame {
     if (-not $script:NuState.Built) { return }
     $script:NuState.Beat = ([int]$script:NuState.Beat + 1) % 100000
+    Sync-NuModeUi
+    Sync-NuFrameUpdate
     # (Developers: the watcher of the window's thread. Players do not have its file.)
     if ($env:XIAOHU_UI_WATCH -and $script:NuWindow -and -not $script:NuState.Watched) {
         $script:NuState.Watched = $true
@@ -948,6 +1235,7 @@ function Update-NuFrame {
 # One sentence and at most three buttons: @{ Text = '...'; Accent = $true; Do = { ... } }. Esc and B choose the last.
 function Show-NuAsk([string]$Title, [string]$Text = '', [object[]]$Buttons = @()) {
     if (-not $nu.NuFrameAsk) { return }
+    Hide-NuHelpTip
     $script:NuState.Ask = @{ Buttons = @($Buttons); Focus = [Windows.Input.Keyboard]::FocusedElement }
     $nu.NuFrameAskTitle.Text = $Title
     $nu.NuFrameAskText.Text = $Text
@@ -973,6 +1261,7 @@ function Show-NuAsk([string]$Title, [string]$Text = '', [object[]]$Buttons = @()
 }
 
 function Hide-NuAsk {
+    Hide-NuHelpTip
     $ask = $script:NuState.Ask
     $script:NuState.Ask = $null
     if ($script:NuState.AnswerFrame) { $script:NuState.AnswerFrame.Continue = $false }   # (whoever waits for the answer goes on)
@@ -1265,6 +1554,7 @@ function Get-NuClosedList($At) {
     return $null
 }
 function Invoke-NuWheelOnList($e) {
+    Hide-NuHelpTip
     $list = Get-NuClosedList $e.OriginalSource
     if (-not $list) { return }
     $e.Handled = $true
@@ -1283,6 +1573,7 @@ function Connect-NuWheel([string]$Page) {
     $Scroll.Add_PreviewMouseWheel({ param($s, $e) try { Invoke-NuWheel $s $e } catch { } })
 }
 function Invoke-NuWheel($Scroll, $e) {
+    Hide-NuHelpTip
     if ($e.Handled -or [Math]::Abs($e.Delta) -lt 120 -or [Windows.Input.Mouse]::Captured -or [Windows.Input.Keyboard]::Modifiers -ne 'None' -or -not (Test-NuMoves)) { return }
     for ($at = $e.OriginalSource; $at -and -not [object]::ReferenceEquals($at, $Scroll);) {
         if ($at -is [Windows.Controls.ScrollViewer] -and $at.ScrollableHeight -gt 0) { return }
@@ -1686,6 +1977,74 @@ function Test-NuFrame([scriptblock]$check) {
     & $check ($fenced -ceq "Start-Game|Open-Path C:\somewhere$(if ($ui.PlayBtn.IsEnabled) { '|Invoke-OldClick PlayBtn' })/the test's own") "new face: in a test what reaches outside is noted and not done, and a test's own stand-in wins ($fenced)"
     $NuFencedCalls.Clear()
 
+    # Shared help card: 500 ms mouse timer, screen reader HelpText, never overlaps its target, hides on leave/page switch.
+    Show-NuPage 'Play'; Set-NuLayout 1200 800
+    $tipTarget = $nu.NuPlayBtn
+    Set-NuHelpTip $tipTarget 'Explanation in the shared card, long enough to wrap for German and Russian.'
+    $ht = [Windows.Automation.AutomationProperties]::GetHelpText($tipTarget)
+    Start-NuHelpTipTimer $tipTarget
+    $tipMs = if ($script:NuState.TipTimer) { [int]$script:NuState.TipTimer.Interval.TotalMilliseconds } else { -1 }
+    if ($script:NuState.TipTimer) { $script:NuState.TipTimer.Stop() }
+    Show-NuHelpTip $tipTarget 'focus'
+    $tipUp = $nu.NuFrameTip.Visibility -eq 'Visible' -and $nu.NuFrameTipText.Text -ceq $ht
+    $tPt = $tipTarget.TranslatePoint((New-Object Windows.Point(0, 0)), $script:NuRoot)
+    $tRect = New-Object Windows.Rect($tPt.X, $tPt.Y, $tipTarget.ActualWidth, $tipTarget.ActualHeight)
+    $cRect = New-Object Windows.Rect($script:NuState.TipShown.X, $script:NuState.TipShown.Y, $script:NuState.TipShown.W, $script:NuState.TipShown.H)
+    $noOverlap = -not $tRect.IntersectsWith($cRect)
+    Show-NuPage 'Settings'
+    $tipGone = $nu.NuFrameTip.Visibility -eq 'Collapsed'
+    Set-NuHelpTip $tipTarget ''
+    Show-NuPage 'Play'
+    & $check ($ht -like 'Explanation*' -and $tipMs -eq 500 -and $tipUp -and $noOverlap -and $tipGone) "new face: shared help card sets HelpText, waits 500 ms for mouse, never covers its control, and hides on leave ($tipMs ms, up=$tipUp, noOverlap=$noOverlap, gone=$tipGone)"
+
+    # Simple | Advanced switch: hidden by default, shown with XIAOHU_LAUNCHER_ADVANCED=1, persists ui_mode, Ctrl+M toggles.
+    $wasAdv = [bool]$script:NuState.ForceAdvanced; $wasMode = [string]$script:NuMode; $wasEnvAdv = $env:XIAOHU_LAUNCHER_ADVANCED
+    try {
+        $env:XIAOHU_LAUNCHER_ADVANCED = ''; $script:NuState.ForceAdvanced = $false; $script:NuState.ModeStamp = ''; Sync-NuModeUi
+        $offHidden = $nu.NuFrameModeBox.Visibility -eq 'Collapsed' -and (Get-NuMode) -ceq 'simple'
+        $script:NuState.ForceAdvanced = $true; $script:NuState.ModeStamp = ''; Sync-NuModeUi
+        $onShown = $nu.NuFrameModeBox.Visibility -eq 'Visible'
+        Set-NuMode 'advanced'
+        $savedAdv = ((Get-NuMode) -ceq 'advanced') -and ("$((Read-LauncherIni $script:SettingsDir)['ui_mode'])" -ceq 'advanced')
+        $mk = New-Object psobject -Property @{ Key = 'M'; SystemKey = 'None'; IsRepeat = $false; Handled = $false }
+        Invoke-NuKey $mk $ctrl
+        $ctrlBack = $mk.Handled -and ((Get-NuMode) -ceq 'simple')
+        $wasRo = $script:ReadOnlyMode; $script:ReadOnlyMode = $true
+        try { Set-NuMode 'advanced' } finally { $script:ReadOnlyMode = $wasRo }
+        $roUnwritten = ("$((Read-LauncherIni $script:SettingsDir)['ui_mode'])" -ceq 'simple')
+        & $check ($offHidden -and $onShown -and $savedAdv -and $ctrlBack -and $roUnwritten) "new face: Simple|Advanced switch is hidden by default, shown under flag, saved to launcher.ini, toggled by Ctrl+M, and read-only writes nothing ($offHidden/$onShown/$savedAdv/$ctrlBack/$roUnwritten)"
+    } finally {
+        $env:XIAOHU_LAUNCHER_ADVANCED = $wasEnvAdv; $script:NuState.ForceAdvanced = $wasAdv; $script:NuMode = $wasMode; $script:NuState.ModeStamp = ''; Sync-NuModeUi
+    }
+
+    # Top-level update card: visible across every page (Play, Before, Mods, Settings, Help), synced even when banner arrives before Build-NuFace.
+    if ($ui.UpdateBanner) {
+        $wasBannerVis = $ui.UpdateBanner.Visibility; $wasTitle = $ui.UpdateBannerTitle.Text; $wasSub = $ui.UpdateBannerSub.Text; $wasNowVis = $ui.UpdateNowBtn.Visibility; $wasNowEn = $ui.UpdateNowBtn.IsEnabled; $wasLaterVis = $ui.UpdateLaterBtn.Visibility
+        try {
+            $ui.UpdateBannerTitle.Text = 'Xiaohu 4.3.4 is out. Download now?'
+            $ui.UpdateBannerSub.Text = ''
+            $ui.UpdateNowBtn.Visibility = 'Visible'; $ui.UpdateNowBtn.IsEnabled = $true; $ui.UpdateNowBtn.Content = 'Update now'
+            $ui.UpdateLaterBtn.Visibility = 'Visible'; $ui.UpdateLaterBtn.Content = 'Later'
+            $ui.UpdateBanner.Visibility = 'Visible'
+            Build-NuFace
+            $onPlay = $nu.NuFrameUpdate.Visibility -eq 'Visible' -and $nu.NuFrameUpdateTitle.Text -ceq 'Xiaohu 4.3.4 is out. Download now?'
+            Show-NuPage 'Before'; $onBefore = $nu.NuFrameUpdate.Visibility -eq 'Visible'
+            Show-NuPage 'Settings'; $onSet = $nu.NuFrameUpdate.Visibility -eq 'Visible'
+            $updClicked = @{ Hits = @() }
+            & {
+                function Invoke-OldClick([string]$Name) { $updClicked.Hits += $Name; return $true }
+                $nu.NuFrameUpdateBtn.RaiseEvent((New-Object Windows.RoutedEventArgs -ArgumentList ([Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+                $nu.NuFrameUpdateLater.RaiseEvent((New-Object Windows.RoutedEventArgs -ArgumentList ([Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+            }
+            $ui.UpdateBanner.Visibility = 'Collapsed'; Sync-NuFrameUpdate
+            $hid = $nu.NuFrameUpdate.Visibility -eq 'Collapsed'
+            & $check ($onPlay -and $onBefore -and $onSet -and ($updClicked.Hits -join ',') -ceq 'UpdateNowBtn,UpdateLaterBtn' -and $hid) "new face: top-level update card appears on every page including Before and even when shown before Build-NuFace, wires Update now and Later, and hides cleanly ($onPlay/$onBefore/$onSet/$($updClicked.Hits -join ',')/$hid)"
+        } finally {
+            $ui.UpdateBanner.Visibility = $wasBannerVis; $ui.UpdateBannerTitle.Text = $wasTitle; $ui.UpdateBannerSub.Text = $wasSub; $ui.UpdateNowBtn.Visibility = $wasNowVis; $ui.UpdateNowBtn.IsEnabled = $wasNowEn; $ui.UpdateLaterBtn.Visibility = $wasLaterVis
+            Sync-NuFrameUpdate; Show-NuPage 'Play'
+        }
+    }
+
     # Sizes.
     Set-NuLayout 960 520; $small = "$($script:NuSmall)/$($nu.NuFrameTopRow.Height.Value)/$($nu.NuFrameFootRow.Height.Value)/$($nu.NuFrameSlotPlay.Padding.Left)"
     Set-NuLayout 1200 800; $large = "$($script:NuSmall)/$($nu.NuFrameTopRow.Height.Value)/$($nu.NuFrameFootRow.Height.Value)/$($nu.NuFrameSlotPlay.Padding.Left)"
@@ -1795,6 +2154,7 @@ function Invoke-NuSnapshot {
                 $wasReadings = $script:Readings
                 $state = Get-Variable -Scope Script -Name "Nu${p}State" -ErrorAction SilentlyContinue
                 $wasFacts = if ($state -and $state.Value -is [hashtable]) { $state.Value['Facts'] } else { $null }
+                $wasAdv = [bool]$script:NuState.ForceAdvanced; $wasMode = [string]$script:NuMode
                 try {
                     Show-NuPage $p
                     if ($shot.Set) { & $shot.Set }
@@ -1804,6 +2164,7 @@ function Invoke-NuSnapshot {
                 } catch { $code = 1; Write-Host "  page $p, shot $($shot.Name): $($_.Exception.Message)" }
                 finally {
                     $script:Readings = $wasReadings
+                    $script:NuState.ForceAdvanced = $wasAdv; $script:NuMode = $wasMode; $script:NuState.ModeStamp = ''; Sync-NuModeUi
                     if ($state -and $state.Value -is [hashtable]) { $state.Value['Facts'] = $wasFacts }
                     try { Hide-NuAsk } catch { }
                 }

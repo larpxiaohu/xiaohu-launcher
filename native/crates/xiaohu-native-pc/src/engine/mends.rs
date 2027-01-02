@@ -15,11 +15,13 @@
 //! - `real_time` (asked for): a frame shorter than the limit's length moves the game on by that whole length.
 //! - `script_time` (asked for): scripts that count their own updates wait too short, or go too fast, above 30 frames a second.
 //! - `lamp_maps` (asked for): with more than eight small lamps that throw shadows, one of them draws into a middle lamp's map.
+//! - `far_car_shadows` (asked for): moving cars past ~12 m lose their sun shadow in cascades 2 and 3.
 //!
 //! `timer_carry`, `short_steps`, `real_time` and the real rate for scripts (`script_rate`) are what more than 60 frames a second need: [`OVER_60`] asks for all four.
 //!
 //! The findings are in `CREDITS.md`. Each was read again in the title here; the code is our own.
 
+mod far_car_shadows;
 mod far_corners;
 mod first_move;
 mod hair_sun;
@@ -68,7 +70,11 @@ const MENDS: &[Mend] = &[
     real_time::MEND,
     script_time::MEND,
     lamp_maps::MEND,
+    far_car_shadows::MEND,
 ];
+
+/// Switch for the F1 row "Shadows under far cars".
+pub(crate) const FAR_CAR_SHADOWS: &str = far_car_shadows::MEND.switch;
 
 /// Asks for all that a rate above 60 frames a second needs, and for that rate where nobody chose one (`settings/by_screen.rs`). Of what it asks for each
 /// has a switch of its own, which goes first.

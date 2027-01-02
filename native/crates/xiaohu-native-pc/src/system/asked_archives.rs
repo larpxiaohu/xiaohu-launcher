@@ -486,6 +486,7 @@ pub(super) fn begins(folder: &Path) {
     *lock(&WATCH.ended.0) = false;
     WATCH.on.store(true, Relaxed);
     let work = move || {
+        super::cores::prefer_slow();
         // SAFETY: a plain order for this thread itself. (It writes some MiB a minute, and nobody waits for that.)
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         let mut hand = Hand::open(folder);

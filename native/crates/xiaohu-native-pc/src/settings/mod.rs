@@ -13,12 +13,14 @@ mod classic;
 mod controller;
 mod file;
 mod flare_floor;
+pub(crate) mod fog_cap;
 mod handheld;
 mod level_bias;
-mod optimised;
+pub(crate) mod optimised;
 pub(crate) mod shape;
 mod sooner;
 pub(crate) mod tries;
+mod vram_distance;
 pub(crate) mod world_at_speed;
 
 pub use classic::begin as begin_with_classics;
@@ -204,6 +206,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         // (The plain words for the model without rays: one lighter or heavier than the card's own, `render/dlss.rs`.)
         Target::DlssPreset if word == "faster" => Some(f64::from(crate::render::dlss::FASTER)),
         Target::DlssPreset if word == "sharper" => Some(f64::from(crate::render::dlss::SHARPER)),
+        Target::RrPreset if word == "lighter" => Some(f64::from(crate::render::rr::LIGHTER)),
         // (A letter or its number, also of models the menu does not have; 0: the library's own choice.)
         Target::DlssPreset | Target::RrPreset => match (text.parse::<u32>(), word.as_bytes()) {
             (Ok(n @ 0..=15), _) => Some(f64::from(n)),
@@ -348,6 +351,11 @@ const LAMP_STRUCTURES: &str = "XIAOHU_NATIVE_LAMP_STRUCTURES";
 /// shown, on an NVIDIA card, and what was chosen in Classic alone counts here then. Off until a run with lamps behind walls has shown the shadows.
 const LAMPS_BY_SETTING: &str = "XIAOHU_NATIVE_LAMPS_BY_SETTING";
 
+/// Whether [`LAMPS_BY_SETTING`] is on, from the switch's raw value already read: unset is off.
+fn lamps_by_setting_of(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.is_some_and(|_| xiaohu_native_core::switch::default_on_in(LAMPS_BY_SETTING, raw))
+}
+
 /// Whether the settings that count have lamps with structures of their own: [`LAMPS`] above `low`, and rays, without which the engine builds none.
 fn lamps_above_low(opts: &[Opt]) -> bool {
     if opts.iter().find(|o| o.def.key == RAYS).and_then(Opt::value) == Some(0.0) {
@@ -467,6 +475,15 @@ pub(crate) fn rt_sun_rays_active() -> bool {
 /// When Crisp shadows is on, holds `shadow_soft_shadows` at `low` (0.0) unless the player chose a value or `= own`.
 fn crisp_soft_shadows(key: &str, chosen: Option<f64>, alone: bool, own: f64, crisp_on: bool) -> Option<f64> {
     (crisp_on && key == "shadow_soft_shadows" && chosen.is_none() && !alone && own > 0.0).then_some(0.0)
+}
+
+/// Effective drawn scale for the active upscaler (`external`: DLSS/FSR `UpscalerScale`, else engine's `scale::wished`).
+fn drawn_scale(opts: &[Opt], external: bool) -> f64 {
+    if external {
+        opts.iter().find(|o| o.def.target == Target::UpscalerScale).and_then(Opt::value).unwrap_or_else(crate::render::upscaler::part_unsaid)
+    } else {
+        f64::from(f32::from_bits(crate::scale::wished()))
+    }
 }
 
 /// Whether the launcher says that [`SUN_RAYS`] was chosen while Native was selected ([`CHOSEN_FOR_NATIVE`]): then it counts, though it stands in Classic's
@@ -662,7 +679,7 @@ pub(crate) fn reflex_went_off() -> bool {
 }
 
 /// Files and folders beside `settings.ini` that only exist after Native itself has run (never created by setup or Classic save copying).
-const NATIVE_RAN_FILES: &[&str] = &["menu_style.ini", "crashes.log", "lost-with.txt", "lost-beside.txt", "watch-the-card.txt", "profiles.txt", "benchmark.txt"];
+const NATIVE_RAN_FILES: &[&str] = &["menu_style.ini", "crashes.log", "lost-with.txt", "lost-beside.txt", "lost-intel.txt", "watch-the-card.txt", "profiles.txt", "benchmark.txt"];
 const NATIVE_RAN_DIRS: &[&str] = &["GraphicsProfiles", "profiles"];
 
 /// Whether the menu's own file has nothing but the switches of the page Mods. The launcher writes them too, also before the first start: that is no sign
@@ -835,7 +852,7 @@ pub fn load(path: PathBuf) {
     }
     // (Not asked of the views here: there is no card yet, and what they answer first holds for the run.)
     let lamps_own = std::env::var_os(LAMP_STRUCTURES).is_some().then(|| xiaohu_native_core::switch::on(LAMP_STRUCTURES));
-    let (lamps_by_setting, lamps_above) = (xiaohu_native_core::switch::on(LAMPS_BY_SETTING), lamps_above_low(&opts));
+    let (lamps_by_setting, lamps_above) = (lamps_by_setting_of(std::env::var_os(LAMPS_BY_SETTING).as_deref()), lamps_above_low(&opts));
     let lamps_asked = lamps_own.is_none() && lamps_by_setting && lamps_above;
     crate::render::views::lamps_by_setting(lamps_asked);
     if lamps_asked {
@@ -867,6 +884,9 @@ pub fn load(path: PathBuf) {
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
     crate::session::settings(&path, &now, &later, opts.len());
     opts.iter().for_each(tell);
+    if !cfg!(test) {
+        engine::budget::keep_hud_custom(has_custom_hud(&opts));
+    }
     // (Behind them: they say which screen and which card.)
     let screen = crate::system::screens::first().map(|screen| screen.size().map(|side| side.max(0) as u32));
     let small_card = classic::is_small(crate::render::card_memory_to_be());
@@ -1044,6 +1064,40 @@ pub(crate) fn was_lost_beside_draws() -> bool {
     state().as_ref().is_some_and(|s| lost_with(&beside_draws(&s.path), VERSION))
 }
 
+/// Beside the settings: the version with which a run with automatic Intel hybrid placement did not end well (`lost-intel.txt`).
+fn intel_try_lost(path: &Path) -> PathBuf {
+    path.with_file_name("lost-intel.txt")
+}
+
+/// Records that a run of this version with automatic Intel hybrid placement did not end well.
+pub(crate) fn note_lost_intel_try(settings: &Path) {
+    let path = intel_try_lost(settings);
+    if let Err(e) = std::fs::write(&path, VERSION.trim()) {
+        tracing::warn!("settings: the next start does not know that Intel hybrid placement went off: {e}");
+    }
+}
+
+/// The card's device is gone while automatic Intel hybrid placement was still in its first-minutes probation window: stays off for this version.
+pub(crate) fn lost_with_intel_try() {
+    let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| intel_try_lost(&s.path))) else { return };
+    match std::fs::write(&path, VERSION.trim()) {
+        Ok(()) => tracing::warn!(
+            "settings: the card was lost while Intel hybrid thread placement was on by itself: with this version it stays off from the next start on (XIAOHU_NATIVE_INTEL_TRY=1: all the same)"
+        ),
+        Err(e) => tracing::warn!("settings: the next start does not know what the card was lost with: {e}"),
+    }
+}
+
+/// Whether automatic Intel hybrid placement went off after a bad end or device loss in this version (for `panels/f1/base/begin.rs`, before `settings::load`).
+pub(crate) fn was_lost_intel_try_at(settings: &Path) -> bool {
+    lost_with(&intel_try_lost(settings), VERSION)
+}
+
+/// Whether automatic Intel hybrid placement went off after a bad end or device loss in this version.
+pub(crate) fn was_lost_intel_try() -> bool {
+    state().as_ref().is_some_and(|s| lost_with(&intel_try_lost(&s.path), VERSION))
+}
+
 /// Beside the settings: the version with which a Radeon was lost while pieces of the game's memory were out of its reach (`system/pieces.rs`).
 fn pieces_away(path: &Path) -> PathBuf {
     path.with_file_name("lost-pieces.txt")
@@ -1169,6 +1223,15 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(Vec<&'st
 }
 
 // ---- What is ours -------------------------------------------------------------------------------------------------------------------------
+
+/// Whether the player changed `hud_scale` or `hud_placement` from its default: Auto then leaves narrow outputs on the 16:9 interface so those two keep working.
+fn has_custom_hud(opts: &[Opt]) -> bool {
+    opts.iter().any(|o| match o.def.target {
+        Target::HudScale => o.value().is_some_and(|v| (v - 1.0).abs() > 1e-4),
+        Target::HudPlacement => o.value().is_some_and(|v| v != 0.0),
+        _ => false,
+    })
+}
 
 /// Tells who has to know of an option that is not only a field of the engine's settings.
 fn tell(o: &Opt) {
@@ -1361,13 +1424,13 @@ pub(crate) fn shown() -> Vec<Shown> {
     };
     let opt_on = optimised::enabled();
     let crisp_on = engine::crisp_shadows::enabled();
+    let drawn = guard.as_ref().map_or_else(crate::render::upscaler::part_unsaid, |s| drawn_scale(&s.opts, external));
     let opt_scale = opt_on && guard.as_ref().is_some_and(|s| draw_scale(&s.opts, true).is_some_and(|(_, from_opt)| from_opt));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: o.def,
         usual: match o.def.key {
             "draw_distance" if opt_scale && optimised::further() => format!("{:.0}%", optimised::draw_scale_further(optimised::draw_scale_with(true).unwrap_or(1.0)) * 100.0),
-            "draw_distance" if opt_scale && optimised::small_sooner() => format!("{:.0}%", optimised::DRAW_SCALE_2 * 100.0),
-            "small_cull_threshold" if opt_scale && (optimised::small_sooner() || optimised::farther()) => {
+            "small_cull_threshold" | "grass_lod" if opt_scale && (optimised::small_sooner() || optimised::farther()) => {
                 o.own.map(|own| o.text(optimised::small_things(o.def.key, o.alone, own).unwrap_or(own))).unwrap_or_default()
             }
             "scaling_mode" => crate::scale::unsaid(o.def.choices.iter().map(|c| c.text)).unwrap_or_default().to_owned(),
@@ -1384,6 +1447,7 @@ pub(crate) fn shown() -> Vec<Shown> {
                 .and_then(|own| {
                     optimised::held_with(o.def.key, None, o.alone, own, opt_on)
                         .or_else(|| crisp_soft_shadows(o.def.key, None, o.alone, own, crisp_on))
+                        .or_else(|| fog_cap::expected(o.def.key, None, o.alone, own, output, drawn))
                 })
                 .map(|v| o.text(v))
                 .or_else(|| o.def.target.layer_default().map(str::to_owned))
@@ -1500,6 +1564,10 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting, Op
     }
     if def.target == Target::Upscaler && level_bias::enabled() {
         s.changed.push(level_bias::KEY);
+        mark_changed(true);
+    }
+    if (matches!(def.target, Target::Upscaler | Target::UpscalerScale) || def.key == "scaling_mode") && fog_cap::enabled() {
+        s.changed.push(fog_cap::KEY);
         mark_changed(true);
     }
     Ok((s.path.clone(), def, value))
@@ -1732,6 +1800,7 @@ unsafe fn applying_with_crisp(s: &mut State, block: Block, opt_on: bool, crisp_o
     }
     let upscaled = upscaled(&s.opts);
     let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
+    let drawn = drawn_scale(&s.opts, external);
     let scale = draw_scale(&s.opts, opt_on);
     let speed_blocked = draw_player_chosen(&s.opts) || optimised::farther();
     let mut ours = Vec::new();
@@ -1739,8 +1808,7 @@ unsafe fn applying_with_crisp(s: &mut State, block: Block, opt_on: bool, crisp_o
     unsafe {
         let output = s.output.or_else(|| chosen(&s.opts).map(|(shape, _)| shape.output)).or_else(|| {
             let o = s.opts.iter().find(|o| o.def.at_launch())?;
-            // SAFETY: by contract; the places of the fields are the table's.
-            let (w, h) = size_of(unsafe { block.has(o.def.target) }?);
+            let (w, h) = size_of(block.has(o.def.target)?);
             Some(shape::listed((w, h)))
         });
         for o in &mut s.opts {
@@ -1763,8 +1831,10 @@ unsafe fn applying_with_crisp(s: &mut State, block: Block, opt_on: bool, crisp_o
                         at_distance(o.def.key, own, scale)
                     })
                     .or_else(|| optimised::held_with(o.def.key, o.value(), o.alone, own, opt_on))
-                    .or_else(|| crisp_soft_shadows(o.def.key, o.value(), o.alone, own, crisp_on));
-                world_at_speed::adjust(o, own, base, speed_blocked)
+                    .or_else(|| crisp_soft_shadows(o.def.key, o.value(), o.alone, own, crisp_on))
+                    .or_else(|| fog_cap::for_engine(o.def.key, o.value(), o.alone, own, output, drawn));
+                let base = world_at_speed::adjust(o, own, base, speed_blocked);
+                vram_distance::adjust(o, own, base, speed_blocked)
             };
             let now = match o.def.when {
                 When::Start(_) if first => {
@@ -1823,6 +1893,7 @@ unsafe fn otherwise_with(s: &State, block: Block, opt_on: bool) -> String {
 unsafe fn otherwise_with_crisp(s: &State, block: Block, opt_on: bool, crisp_on: bool) -> String {
     let upscaled = upscaled(&s.opts);
     let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
+    let drawn = drawn_scale(&s.opts, external);
     let scale = draw_scale(&s.opts, opt_on);
     let speed_blocked = draw_player_chosen(&s.opts) || optimised::farther();
     let mut found = Vec::new();
@@ -1847,8 +1918,10 @@ unsafe fn otherwise_with_crisp(s: &State, block: Block, opt_on: bool, crisp_on: 
                     at_distance(o.def.key, own, scale)
                 })
                 .or_else(|| optimised::held_with(o.def.key, o.value(), o.alone, own, opt_on))
-                .or_else(|| crisp_soft_shadows(o.def.key, o.value(), o.alone, own, crisp_on));
-            world_at_speed::adjust(o, own, base, speed_blocked).unwrap_or(own)
+                .or_else(|| crisp_soft_shadows(o.def.key, o.value(), o.alone, own, crisp_on))
+                .or_else(|| fog_cap::expected(o.def.key, o.value(), o.alone, own, s.output, drawn));
+            let base = world_at_speed::adjust(o, own, base, speed_blocked);
+            vram_distance::adjust(o, own, base, speed_blocked).unwrap_or(own)
         };
         if (is - meant).abs() > 1e-3 {
             found.push(format!("{} = {} (F1 has {})", o.def.key, o.text(is), o.text(meant)));
@@ -1941,7 +2014,8 @@ fn restore_world_lod(s: &State, world: &mut f32) -> Option<f32> {
 
 fn restore_world_lod_with(s: &State, world: &mut f32, opt_on: bool) -> Option<f32> {
     let owned = draw_scale(&s.opts, opt_on).is_some()
-        || s.opts.iter().any(|o| o.def.key == "object_detail_distance" && o.value().is_some());
+        || s.opts.iter().any(|o| o.def.key == "object_detail_distance" && o.value().is_some())
+        || vram_distance::is_active();
     let lod = s.applied_lod?;
     if owned && *world == 1.0 && lod != 1.0 && lod > 0.0 && lod <= 4.0 {
         *world = lod;
@@ -2084,6 +2158,7 @@ unsafe fn changing_with(s: &mut State, block: Block, opt_on: bool) -> String {
     let farther = changed.contains(&"draw_distance") || (opt_on && changed.contains(&"object_detail_distance"));
     let upscaled = upscaled(&s.opts);
     let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
+    let drawn = drawn_scale(&s.opts, external);
     let scale = draw_scale(&s.opts, opt_on);
     let speed_blocked = draw_player_chosen(&s.opts) || optimised::farther();
     let mut given = Vec::new();
@@ -2107,8 +2182,10 @@ unsafe fn changing_with(s: &mut State, block: Block, opt_on: bool) -> String {
                     at_distance(key, own, scale)
                 })
                 .or_else(|| optimised::held_with(key, o.value(), o.alone, own, opt_on))
-                .or_else(|| crisp_soft_shadows(key, o.value(), o.alone, own, engine::crisp_shadows::enabled()));
-            world_at_speed::adjust(o, own, base, speed_blocked).unwrap_or(own)
+                .or_else(|| crisp_soft_shadows(key, o.value(), o.alone, own, engine::crisp_shadows::enabled()))
+                .or_else(|| fog_cap::for_engine(key, o.value(), o.alone, own, s.output, drawn));
+            let base = world_at_speed::adjust(o, own, base, speed_blocked);
+            vram_distance::adjust(o, own, base, speed_blocked).unwrap_or(own)
         };
         // SAFETY: by contract.
         let was = unsafe { block.has(o.def.target) };
@@ -2180,6 +2257,35 @@ extern "system" fn asked(manager: usize) -> u64 {
             pushed = true;
         }
         if pushed {
+            mark_changed(false);
+        }
+    }
+    if vram_distance::enabled() {
+        let eligible = state().as_ref().is_some_and(|s| {
+            s.output.is_some()
+                && !draw_player_chosen(&s.opts)
+                && !optimised::farther()
+                && s.opts.iter().any(|o| {
+                    o.def.key == world_at_speed::OBJECT_DETAIL
+                        && o.value().is_none()
+                        && !o.alone
+                        && o.own.is_some_and(|own| {
+                            let cur = draw_scale(&s.opts, optimised::enabled())
+                                .and_then(|(scale, _)| at_distance(o.def.key, own, scale))
+                                .unwrap_or(own);
+                            cur > vram_distance::STEP_TO + 1e-6
+                        })
+                })
+        });
+        if vram_distance::due(eligible)
+            && let Some(s) = state().as_mut()
+            && s.output.is_some()
+            && !draw_player_chosen(&s.opts)
+            && !optimised::farther()
+            && s.opts.iter().any(|o| o.def.key == world_at_speed::OBJECT_DETAIL && o.value().is_none() && !o.alone)
+            && !s.changed.contains(&world_at_speed::OBJECT_DETAIL)
+        {
+            s.changed.push(world_at_speed::OBJECT_DETAIL);
             mark_changed(false);
         }
     }
@@ -2301,6 +2407,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     }
     engine::cutscene_bars::show(wanted(Target::Ours(Ours::CutsceneBars)) != Some(0.0));
     world_at_speed::install();
+    fog_cap::install();
     Ok(())
 }
 
@@ -2983,6 +3090,7 @@ mod tests {
         // The plain words are for DLSS's own model alone, and no letters.
         assert_eq!(["faster", " Sharper ", "fast"].map(|t| meant(of("dlss_preset"), t)), [Some(100.0), Some(101.0), None]);
         assert_eq!(["faster", "sharper"].map(|t| meant(of("rr_preset"), t)), [None, None]);
+        assert_eq!(["lighter", " Lighter "].map(|t| meant(of("rr_preset"), t)), [Some(100.0), Some(100.0)]);
         // Each choice's word is the letter of its number, or one of those two.
         assert!(["dlss_preset", "rr_preset"].iter().flat_map(|k| of(k).choices.iter().map(move |c| (k, c))).all(|(k, c)| meant(of(k), c.text) == Some(c.value)));
     }
@@ -3070,6 +3178,19 @@ mod tests {
         // The older switch's own word goes first, either way, as before.
         assert!(lamps_will_be_shown(Some(true), false, false, false) && !lamps_will_be_shown(Some(false), true, true, true));
         assert!(is_nvidia("NVIDIA GeForce RTX 4070") && is_nvidia(" geforce gtx 1660 ") && !is_nvidia("AMD Radeon RX 6800 XT") && !is_nvidia("Intel(R) Arc(TM) A770"));
+    }
+
+    /// `LAMPS_BY_SETTING` stays off by itself until a live night run verifies shadows behind walls and cost.
+    #[test]
+    fn lamps_by_setting_stays_off_by_itself_until_asked_for() {
+        use std::ffi::OsStr;
+        assert!(!lamps_by_setting_of(None), "unset: off");
+        for off in ["0", "off", "false", "no", "", " 0 "] {
+            assert!(!lamps_by_setting_of(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", " 1 "] {
+            assert!(lamps_by_setting_of(Some(OsStr::new(on))), "{on:?}");
+        }
     }
 
     #[test]
@@ -3333,6 +3454,27 @@ mod tests {
         assert!(choose("no such thing", None).is_err());
         assert!(in_vain(Target::HudPlacement, (2560, 1440)) && !in_vain(Target::HudPlacement, (3440, 1440)));
         assert!(in_vain(Target::HudScale, (3840, 2160)) != engine::budget::has_room_apart() && !in_vain(Target::HudScale, (2560, 1440)));
+    }
+
+    #[test]
+    fn custom_hud_options_are_detected() {
+        let clean = |text| {
+            let mut all = opts(text);
+            all.iter_mut().for_each(|o| o.classic = None);
+            all
+        };
+        assert!(!has_custom_hud(&clean("")));
+        assert!(!has_custom_hud(&clean("hud_scale = default\nhud_placement = default\n")));
+        assert!(!has_custom_hud(&clean("hud_scale = 100%\nhud_placement = centered\n")));
+        assert!(has_custom_hud(&clean("hud_scale = 75%\n")));
+        assert!(has_custom_hud(&clean("hud_scale = 125%\n")));
+        assert!(has_custom_hud(&clean("hud_placement = screen edges\n")));
+        let mut from_env = clean("");
+        from_env.iter_mut().find(|o| o.def.target == Target::HudScale).unwrap().env = Some(0.8);
+        assert!(has_custom_hud(&from_env));
+        let mut from_classic = clean("");
+        from_classic.iter_mut().find(|o| o.def.target == Target::HudPlacement).unwrap().classic = Some(1.0);
+        assert!(has_custom_hud(&from_classic));
     }
 
     #[test]

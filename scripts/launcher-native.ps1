@@ -1789,7 +1789,7 @@ function Add-NativeOnlyRows($Schema) {
 # Behind "60 fps": "Extra fps" (row extra_fps of the F1 menu), two steps. What they are made of stands in one table, panels\f1\base\extra_fps.rs. $By: the row
 # it stands beside.
 $NativeExtraLabel = 'Extra fps (Native)'
-$NativeExtraAbout = 'Only in the Native engine. More drawn frames for a picture that is a little plainer. "Faster": a little softer where things move. "Fastest": softer as a whole, and what is small or far away appears later. What you set yourself in another row always counts first, then "60 fps", then this; both can be on. Off puts everything back. From the next start. Default: Fastest.'
+$NativeExtraAbout = 'Only in the Native engine. More drawn frames for a picture that is a little plainer. "Faster": a little softer where things move. "Fastest": softer as a whole, and what is small or far away appears later. What you set yourself in another row always counts first, then "60 fps", then this; both can be on. Off puts everything back. From the next start. Default: Faster.'
 function Get-NativeExtraRow($By) {
     $value = {
         param([string]$Id, [string]$Is, [string]$Key, [string]$Name, [string[]]$Also)
@@ -1799,7 +1799,7 @@ function Get-NativeExtraRow($By) {
     return [pscustomobject]@{
         id = 'extra_fps'; page = $By.page; section = $By.section; section_label_key = $By.section_label_key; section_label_fallback = $By.section_label_fallback
         label_key = 'setting.extra_fps.label'; label_fallback = $NativeExtraLabel; about_key = 'setting.extra_fps.about'; about_fallback = $NativeExtraAbout
-        key = 'XIAOHU_EXTRA_FPS'; read_keys = @('XIAOHU_EXTRA_FPS'); kind = 'choice'; default = 'fastest'; restart_needed = $true
+        key = 'XIAOHU_EXTRA_FPS'; read_keys = @('XIAOHU_EXTRA_FPS'); kind = 'choice'; default = 'faster'; restart_needed = $true
         values = @((& $value 'off' '0' 'off' 'Off' @('0', 'off', 'false', 'no')), (& $value 'faster' '1' 'extra_faster' 'Faster' @('1', 'faster', 'on', 'true', 'yes')), (& $value 'fastest' '2' 'extra_fastest' 'Fastest' @('2', 'fastest')))
     }
 }
@@ -4402,10 +4402,25 @@ function Get-NativeCrashLines([datetime]$Now = (Get-Date), [scriptblock]$Read = 
     return $out
 }
 
+# Whether Windows' recent Native crash lines fit an unstable processor or memory rather than one software bug: an illegal or
+# privileged instruction (0xc000001d, 0xc0000096), or two or more crashes at distinct module+offset places.
+function Test-NativeScatteredCrashes([string[]]$CrashLines) {
+    $places = @()
+    foreach ($l in @($CrashLines)) {
+        if ($l -notmatch ', (0x[0-9a-f]+) in ([\w.-]+) at (0x[0-9a-f]+|unknown)$') { continue }
+        $code = $Matches[1].ToLowerInvariant()
+        if ($code -in '0xc000001d', '0xc0000096') { return $true }
+        if ($code -in '0xc0000005', '0xc0000094', '0xc0000409') {
+            $places += "$($Matches[2].ToLowerInvariant())+$($Matches[3].ToLowerInvariant())"
+        }
+    }
+    return @($places | Select-Object -Unique).Count -ge 2
+}
+
 # What REPORT adds of the second engine, at most $Most lines; nothing where it was never used. The lines are raw: report.ps1
 # takes names and paths out of them as out of all others.
-# $Cpu: tests, as in Get-NativeCrashAdvice.
-function Get-NativeReportLines($Menu, [string]$Repo, [int]$Most = 45, [datetime]$Now = (Get-Date), $Cpu = $null) {
+# $Cpu, $ReadCrashes: tests, as in Get-NativeCrashAdvice and Get-NativeCrashLines.
+function Get-NativeReportLines($Menu, [string]$Repo, [int]$Most = 45, [datetime]$Now = (Get-Date), $Cpu = $null, [scriptblock]$ReadCrashes = $null) {
     $exe = Get-NativeExe $Repo
     $place = Get-NativePlace $Menu $Repo
     $logs = @(Get-NativeLogs $place)
@@ -4424,7 +4439,9 @@ function Get-NativeReportLines($Menu, [string]$Repo, [int]$Most = 45, [datetime]
     if ($seedLine) {
         [void]$out.Add($seedLine)
     }
-    foreach ($l in @(Get-NativeCrashLines $Now)) { [void]$out.Add($l) }
+    $crashLines = @(Get-NativeCrashLines $Now $ReadCrashes)
+    foreach ($l in $crashLines) { [void]$out.Add($l) }
+    $intelTold = $false
     # (Of the shaders that crashed while they were made: also where something else ran since.)
     $making = @($logs | Where-Object { $_.Name -like '*-making.log' -and ($Now - $_.LastWriteTime).TotalDays -le 14 } | Select-Object -First 1)
     if ($making.Count) {
@@ -4435,6 +4452,14 @@ function Get-NativeReportLines($Menu, [string]$Repo, [int]$Most = 45, [datetime]
         $pack = if ($exe) { ConvertTo-LongPath (Join-Path (Split-Path $exe -Parent) 'native\render.pack') } else { '' }
         if ($its.Count -and $its[-1] -match '^crash \d+ of' -and -not ($pack -and [IO.File]::Exists($pack) -and [IO.File]::GetLastWriteTime($pack) -gt $making[0].LastWriteTime)) {
             if (-not $Cpu) { $Cpu = Read-ProcessorIdentity }
+            [void]$out.Add("Native:    processor: $($Cpu.Name), microcode $(if ([int64]$Cpu.Microcode -gt 0) { '0x{0:X}' -f [int64]$Cpu.Microcode } else { 'not readable' })")
+            foreach ($l in @((Get-NativeCrashAdvice "making the game's shaders (render.pack) crashed 1 times" $Cpu 'en') -split '(?<=[.;])\s+' | Where-Object { $_ })) { [void]$out.Add("           $l") }
+            $intelTold = $true
+        }
+    }
+    if (-not $intelTold -and (Test-NativeScatteredCrashes $crashLines)) {
+        if (-not $Cpu) { $Cpu = Read-ProcessorIdentity }
+        if (Test-IntelWearingProcessor $Cpu.Name $Cpu.Identifier) {
             [void]$out.Add("Native:    processor: $($Cpu.Name), microcode $(if ([int64]$Cpu.Microcode -gt 0) { '0x{0:X}' -f [int64]$Cpu.Microcode } else { 'not readable' })")
             foreach ($l in @((Get-NativeCrashAdvice "making the game's shaders (render.pack) crashed 1 times" $Cpu 'en') -split '(?<=[.;])\s+' | Where-Object { $_ })) { [void]$out.Add("           $l") }
         }

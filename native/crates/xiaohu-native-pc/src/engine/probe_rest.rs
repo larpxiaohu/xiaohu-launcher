@@ -25,8 +25,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use xiaohu_native_game::hooks::Function;
 
 use super::beats::{self, Who};
-use super::parts::{EXPOSURE_REST, GATHER_DRIVE, GATHER_PACE, GATHER_REST, GI_CHECK_REST, MIRROR_DRIVE, MIRROR_DRY_AT_SPEED, MIRROR_REST, MIRROR_TURN, MOTION_REST, PROBE_REST, REST_BY_ROOMS, SKY_REST, STILL_REST};
-use super::water_rest::{PERIOD_US, Turn};
+use super::parts::{EXPOSURE_REST, GATHER_DRIVE, GATHER_PACE, GATHER_REST, GI_CACHE_SPREAD, GI_CHECK_REST, MIRROR_DRIVE, MIRROR_DRY_AT_SPEED, MIRROR_REST, MIRROR_TURN, MIRROR_WIDE, MOTION_REST, PROBE_REST, REST_BY_ROOMS, SKY_REST, SKY_SLOW, STILL_REST};
+use super::water_rest::{EARLY_US, PERIOD_US, Turn};
 
 /// `update()`: the caches of a frame (push r14; push rsi; push rdi; push rbx; sub rsp, 0E8h), called once a frame.
 const UPDATE: Function = Function { rva: 0x22_CBA0, entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xE8, 0, 0, 0], rip_relative: &[] };
@@ -432,6 +432,12 @@ impl Light {
         self.rooms.inside || self.rooms.last.1 != 0 || self.rooms.last.2 != 0 || share(self.rooms.last.0).is_none()
     }
 
+    /// Whether the camera is outdoors by the title's [`INDOORS`] share alone (`< 0.25`, matching `lamps_hidden::is_outdoors` and the title's own `> 0.5`
+    /// indoors rule), without being poisoned by non-zero exterior [`BUILDING`] or [`ROOM`] values.
+    pub(super) fn outdoors_by_share(&self) -> bool {
+        !self.rooms.inside && share(self.rooms.last.0).is_some_and(|s| s < 0.25)
+    }
+
     /// How the light differs from that of the frame before. Lamps are compared only between two frames that were both looked at.
     ///
     /// # Safety
@@ -518,7 +524,7 @@ impl Light {
 /// a second) nothing rests, for the console's pace is near (microseconds).
 pub(super) const CALM_US: u64 = 2_000_000;
 pub(super) const PAUSE_US: u64 = 100_000;
-const SLOW_US: u64 = 25_500;
+pub(super) const SLOW_US: u64 = 25_500;
 
 /// Why it ran in a frame, or that it did not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -579,13 +585,23 @@ impl Beat {
     }
 
     /// Whether it rests in turns with the others just now, and not by the clock.
-    fn goes_slowly(&self) -> bool {
+    pub(super) fn goes_slowly(&self) -> bool {
         self.slow.is_on(self.place, self.took_us)
+    }
+
+    /// Length of the current frame (microseconds), from [`Beat::frame`].
+    pub(super) fn took_us(&self) -> u64 {
+        self.took_us
+    }
+
+    /// As [`Beat::may_rest`], allowing slow frames up to `slow_us` (used by [`super::parts::FOG_DAY_REST`] when `REST_SLOW_EVEN` is off).
+    pub(super) fn may_rest_under(&self, now_us: u64, slow_us: u64) -> bool {
+        !self.is_calm(now_us) && (self.took_us <= slow_us || self.goes_slowly() || beats::Slow::allows_waver(self.place, self.took_us))
     }
 
     /// Whether nothing of the pace and of what lies behind speaks against a rest.
     pub(super) fn may_rest(&self, now_us: u64) -> bool {
-        !self.is_calm(now_us) && (self.took_us <= SLOW_US || self.goes_slowly())
+        self.may_rest_under(now_us, SLOW_US)
     }
 
     /// Whether it is still so soon behind a pause, a cut or another light that nothing rests.
@@ -607,46 +623,106 @@ impl Beat {
 
     /// As [`Beat::choose_in`], with an explicit target `period_us` (used at speed for 1/3-frame cadence).
     pub(super) fn choose_in_with(&mut self, now_us: u64, works: bool, change: Change, wanted: bool, common: bool, period_us: u64) -> Step {
-        self.choose_in_with_busy(now_us, works, change, wanted, common, period_us, false)
+        self.choose_in_with_all(now_us, works, change, wanted, common, period_us, false, SLOW_US, false)
+    }
+
+    /// As [`Beat::choose_in_with`], with an explicit slow-frame ceiling `slow_us`.
+    pub(super) fn choose_in_with_slow(&mut self, now_us: u64, works: bool, change: Change, wanted: bool, common: bool, period_us: u64, slow_us: u64) -> Step {
+        self.choose_in_with_all(now_us, works, change, wanted, common, period_us, false, slow_us, false)
     }
 
     /// As [`Beat::choose_in_with`], also deferring a scheduled `Step::Due` turn when `defer_busy` says an earlier pass already ran `Step::Due` in this frame
     /// (capped at [`beats::HALF_US`] past due so the average rate stays intact).
     pub(super) fn choose_in_with_busy(&mut self, now_us: u64, works: bool, change: Change, wanted: bool, common: bool, period_us: u64, defer_busy: bool) -> Step {
+        self.choose_in_with_all(now_us, works, change, wanted, common, period_us, defer_busy, SLOW_US, false)
+    }
+
+    /// As [`Beat::choose_in_with_busy`]; when `no_back_to_back_due` is set (`GI_CACHE_SPREAD`), enforces at least one rested frame between steady
+    /// `Step::Due` turns so sub-60 fps cadences (e.g. 44-45 fps at 2560x1440) never fire two cache runs back-to-back or collide with `gather_rest`,
+    /// while every `Lamp`, `Calm`, or `Held` wake still runs immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn choose_in_with_spread(
+        &mut self,
+        now_us: u64,
+        works: bool,
+        change: Change,
+        wanted: bool,
+        common: bool,
+        period_us: u64,
+        defer_busy: bool,
+        no_back_to_back_due: bool,
+    ) -> Step {
+        self.choose_in_with_all(now_us, works, change, wanted, common, period_us, defer_busy, SLOW_US, no_back_to_back_due)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn choose_in_with_all(
+        &mut self,
+        now_us: u64,
+        works: bool,
+        change: Change,
+        wanted: bool,
+        common: bool,
+        period_us: u64,
+        defer_busy: bool,
+        slow_us: u64,
+        no_back_to_back_due: bool,
+    ) -> Step {
         if change == Change::Whole {
             self.calm_until_us = now_us + CALM_US;
         }
         let must = if !works {
             Some(Step::Held)
-        } else if !self.may_rest(now_us) {
+        } else if !self.may_rest_under(now_us, slow_us) {
             Some(Step::Calm)
         } else {
             (wanted || change == Change::Lamp).then_some(Step::Lamp)
         };
+        // Align on fixed grids (`PERIOD_US` at rest/slow, `FAST_PERIOD_US` at full speed); skip modulo alignment during the transient 0.5 s ramp.
+        let fixed_grid = period_us <= PERIOD_US || period_us == super::motion_rest::FAST_PERIOD_US || period_us == super::motion_rest::STILL_CACHE_PERIOD_US;
+        let grid = period_us.max(PERIOD_US);
         if must.is_none() && self.goes_slowly() {
             self.rested = self.slow.rests(self.place, self.rested);
             if !self.rested {
-                // (So that the clock goes on from here when the frames get shorter.)
-                self.turn.due_us = now_us + PERIOD_US;
+                // Keep common-period phase staggered on exit so returning to fast frames never clusters all passes together.
+                self.turn.due_us = if common && fixed_grid {
+                    beats::next_place_in(now_us, self.place_us, grid)
+                } else {
+                    now_us + PERIOD_US
+                };
             }
             return if self.rested { Step::Rests } else { Step::Due };
         }
-        if must.is_none() && defer_busy && now_us < self.turn.due_us.saturating_add(beats::HALF_US) {
+        if must.is_none() && no_back_to_back_due && !self.rested {
             self.rested = true;
             return Step::Rests;
+        }
+        if must.is_none() && defer_busy {
+            // Cap deferral headroom so the next frame still lands inside the period without dropping 30 Hz passes to 15-20 Hz at 40-45 fps or 2:1 V-Sync.
+            let eff_us = self.took_us.max(self.slow.mean_us());
+            let headroom = beats::HALF_US.min(grid.saturating_sub(eff_us));
+            let two_us = beats::scale_threshold_us(beats::TWO_PER_PERIOD_US, grid);
+            let allow_streak = !self.rested || eff_us <= two_us;
+            if allow_streak && headroom > 0 && now_us < self.turn.due_us.saturating_add(headroom) {
+                self.rested = true;
+                return Step::Rests;
+            }
         }
         let runs = self.turn.runs_with(must.is_some(), now_us, period_us);
         self.rested = !runs;
         if must.is_some() {
             self.turn.due_us += self.behind_us;
         }
-        // Align on fixed grids (`PERIOD_US` at rest/slow, `FAST_PERIOD_US` at full speed); skip modulo alignment during the transient 0.5 s ramp.
-        let fixed_grid = period_us <= PERIOD_US || period_us == super::motion_rest::FAST_PERIOD_US || period_us == super::motion_rest::STILL_CACHE_PERIOD_US;
-        if runs && common && fixed_grid {
-            let grid = period_us.max(PERIOD_US);
-            if self.turn.due_us % grid != self.place_us % grid {
-                self.turn.due_us = beats::next_place_in(now_us, self.place_us, grid);
-            }
+        if runs && common && fixed_grid && self.turn.due_us % grid != self.place_us % grid {
+            let snapped = beats::next_place_in(now_us, self.place_us, grid);
+            // After a slow-frame `Step::Calm` (e.g. 60 Hz 2:1 V-Sync 16.7/16.7/33.3 ms), `next_place_in` can land up to 1.5x `grid` ahead
+            // (`> now_us + grid + EARLY_US`), causing both subsequent 16.7 ms frames to rest and starving the pass to 15 Hz. Step back one
+            // grid slot so the common-period phase stays aligned while the next turn still falls within one period.
+            self.turn.due_us = if must == Some(Step::Calm) && self.took_us > slow_us && snapped > now_us.saturating_add(grid).saturating_add(EARLY_US) {
+                snapped - grid
+            } else {
+                snapped
+            };
         }
         if runs { must.unwrap_or(Step::Due) } else { Step::Rests }
     }
@@ -727,6 +803,13 @@ static STATE: Mutex<(Beat, Light, Doors)> = Mutex::new((Beat::new(0), Light::new
 static FRAMES: [AtomicU64; STEPS] = [const { AtomicU64::new(0) }; STEPS];
 /// Whether the frame currently being recorded rested the light caches (read by `render/alpha_gi_rest.rs` when `ALPHA_GI_RAYS` is on).
 static RESTS: AtomicBool = AtomicBool::new(false);
+/// Telemetry for [`GI_CACHE_SPREAD`] gap rests on `probe_rest`: `[gap_rested, steady_due]`.
+static SPREAD_GAP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Drains `(gap_rested, steady_due)` counts for `render/gi_pace.rs::spread_line`.
+pub(crate) fn take_spread_gap() -> [u64; 2] {
+    [SPREAD_GAP[0].swap(0, Relaxed), SPREAD_GAP[1].swap(0, Relaxed)]
+}
 
 /// Feeds [`super::sky_rest::told`] when [`PROBE_REST`] is not in place, without altering the light caches.
 ///
@@ -737,6 +820,7 @@ unsafe fn tell_sky(title: Title) {
         return;
     }
     let now_us = beats::now_us();
+    beats::note_sky_frame(now_us);
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let (_, light, _) = &mut *state;
     // SAFETY: by contract.
@@ -778,9 +862,9 @@ unsafe extern "system" fn update() {
         super::motion_rest::update(now_us, jumped);
         // SAFETY: the same.
         let anew = jumped || rays && unsafe { !title.says(RAYS) } || caches.begins_anew();
-        beat.stands_at(beats::place(beats::Three::Caches));
-        beat.frame(now_us, anew);
         let works = PROBE_REST.works() && !crate::script_watch::cutscene_plays();
+        beat.stands_at(beats::place_for(beats::Three::Caches, works));
+        beat.frame(now_us, anew);
         // SAFETY: the same.
         // Keep lamp snapshots current across calm/slow frames so the first rest-eligible frame is not blind.
         let change = unsafe { light.changes(title, works) };
@@ -794,11 +878,23 @@ unsafe extern "system" fn update() {
         crate::render::exposure_rest::told(now_us, jumped || change == Change::Whole);
         let still_us = if rays && super::motion_rest::still_active() { super::motion_rest::STILL_CACHE_PERIOD_US } else { PERIOD_US };
         let period_us = super::motion_rest::cache_period_us(super::motion_rest::factor()).max(still_us);
-        let busy = beats::earlier_due(beats::Stage::Caches);
-        beat.choose_in_with_busy(now_us, works, change, caches.wanted_now(), beats::common(), period_us, beats::even() && busy)
+        let busy = beats::busy_for(beats::Stage::Caches, beat.took_us(), period_us);
+        // Heavy-pass beat balancing (`beats_balance`) owns pass ordering when active; `no_back_to_back_due` yields to it so the two never fight.
+        let spread = rays && GI_CACHE_SPREAD.on() && !beats::balance();
+        let was_active = !beat.rested;
+        let chosen = beat.choose_in_with_spread(now_us, works, change, caches.wanted_now(), beats::common(), period_us, beats::even() && busy, spread);
+        if spread && !beat.goes_slowly() {
+            if chosen == Step::Rests && was_active && now_us >= beat.turn.due_us {
+                SPREAD_GAP[0].fetch_add(1, Relaxed);
+            } else if chosen == Step::Due {
+                SPREAD_GAP[1].fetch_add(1, Relaxed);
+            }
+        }
+        chosen
     };
     beats::chose(Who::Caches, step);
     beats::note_due(beats::Stage::Caches, step);
+    beats::note_slow_rest(beats::Three::Caches, step == Step::Rests);
     FRAMES[step as usize].fetch_add(1, Relaxed);
     RESTS.store(step == Step::Rests, Release);
     if step == Step::Rests { caches.rests() } else { caches.runs(original) }
@@ -942,6 +1038,13 @@ pub(super) unsafe fn install(base: usize) {
                 if SKY_REST.wanted() {
                     SKY_REST.is_there("the steady programs of the sky hear of cuts, clock jumps, lightning and weather");
                 }
+                if SKY_SLOW.wanted() {
+                    if SKY_REST.is_in_place() {
+                        SKY_SLOW.is_there("the steady programs of the sky keep resting on slow frames down to 25 fps");
+                    } else {
+                        SKY_SLOW.is_not("sky_rest is not in place");
+                    }
+                }
                 if EXPOSURE_REST.wanted() {
                     crate::render::exposure_rest::watching();
                 }
@@ -957,7 +1060,7 @@ pub(super) unsafe fn install(base: usize) {
         }
     }
     let gather_drive = GATHER_REST.is_in_place() && crate::render::light::wanted() && (GATHER_DRIVE.is_asked_for() || GATHER_PACE.is_asked_for());
-    let mirror_drive = MIRROR_REST.is_in_place() && (MIRROR_DRIVE.is_asked_for() || MIRROR_DRY_AT_SPEED.is_asked_for() || MIRROR_TURN.is_asked_for());
+    let mirror_drive = MIRROR_REST.is_in_place() && (MIRROR_DRIVE.is_asked_for() || MIRROR_DRY_AT_SPEED.is_asked_for() || MIRROR_TURN.is_asked_for() || MIRROR_WIDE.is_asked_for());
     let drive_watch = gather_drive || mirror_drive || GI_CHECK_REST.wanted();
     if SKY_REST.wanted() || EXPOSURE_REST.wanted() || MOTION_REST.wanted() || STILL_REST.wanted() || drive_watch {
         // SAFETY: by contract.
@@ -968,6 +1071,13 @@ pub(super) unsafe fn install(base: usize) {
                 }
                 if SKY_REST.wanted() {
                     SKY_REST.is_there("the steady programs of the sky hear of cuts, clock jumps, lightning and weather without probe_rest");
+                }
+                if SKY_SLOW.wanted() {
+                    if SKY_REST.is_in_place() {
+                        SKY_SLOW.is_there("the steady programs of the sky keep resting on slow frames down to 25 fps without probe_rest");
+                    } else {
+                        SKY_SLOW.is_not("sky_rest is not in place");
+                    }
                 }
                 if EXPOSURE_REST.wanted() {
                     crate::render::exposure_rest::watching();
@@ -983,6 +1093,9 @@ pub(super) unsafe fn install(base: usize) {
                 if SKY_REST.wanted() {
                     SKY_REST.is_not(&e);
                 }
+                if SKY_SLOW.wanted() {
+                    SKY_SLOW.is_not(&e);
+                }
                 if EXPOSURE_REST.wanted() {
                     EXPOSURE_REST.is_not(&e);
                 }
@@ -994,6 +1107,8 @@ pub(super) unsafe fn install(base: usize) {
                 }
             }
         }
+    } else if SKY_SLOW.wanted() {
+        SKY_SLOW.is_not("sky_rest is not in place");
     }
 }
 
@@ -1425,5 +1540,96 @@ mod tests {
         now += 13_889;
         beat.frame(now, false);
         assert_eq!(beat.choose_in_with_busy(now, true, Change::Whole, false, true, fast, false), Step::Calm);
+    }
+
+    #[test]
+    fn outdoors_by_share_ignores_exterior_room_id_and_blocks_doorways() {
+        let mut light = Light::new();
+        // Outdoors with non-zero exterior ROOM/BUILDING IDs: `is_indoors` false-positives, `outdoors_by_share` stays true.
+        light.rooms.goes((0.07f32.to_bits(), 0x1000, u32::MAX));
+        assert!(light.is_indoors());
+        assert!(light.outdoors_by_share());
+        // Approaching a doorway (`INDOORS >= 0.25`) or inside (`> 0.5`) or non-finite fails closed (not outdoors).
+        light.rooms.goes((0.25f32.to_bits(), 0, 0));
+        assert!(!light.outdoors_by_share());
+        light.rooms.goes((0.60f32.to_bits(), 0, 0));
+        assert!(!light.outdoors_by_share());
+        light.rooms.goes((f32::NAN.to_bits(), 0, 0));
+        assert!(!light.outdoors_by_share());
+        // Stepping cleanly back outdoors restores `outdoors_by_share`.
+        light.rooms.goes((0.0f32.to_bits(), 0, u32::MAX));
+        assert!(light.outdoors_by_share());
+    }
+
+    #[test]
+    fn beat_slow_limit_override_rests_between_28_and_39_fps() {
+        const SLOW_36: u64 = 36_000;
+        let (mut beat, mut now) = settled(45);
+        // At 33 fps (30.3 ms/frame): default SLOW_US forces Calm every frame, while SLOW_36 rests ~40–50% at 20 Hz.
+        let mut rested = 0usize;
+        for _ in 0..120 {
+            now += 30_303;
+            beat.frame(now, false);
+            assert!(!beat.may_rest(now));
+            assert!(beat.may_rest_under(now, SLOW_36));
+            let step = beat.choose_in_with_slow(now, true, Change::Nothing, false, true, 50_000, SLOW_36);
+            assert_ne!(step, Step::Calm);
+            rested += usize::from(step == Step::Rests);
+        }
+        assert!((40..=65).contains(&rested), "33 fps 20 Hz rested={rested}/120");
+        // Below 28 fps (40 ms/frame > 36 ms): fails closed to Calm.
+        now += 40_000;
+        beat.frame(now, false);
+        assert_eq!(beat.choose_in_with_slow(now, true, Change::Nothing, false, true, 50_000, SLOW_36), Step::Calm);
+    }
+
+    #[test]
+    fn gi_cache_spread_caps_45fps_to_half_rate_without_back_to_back_runs_or_gather_collisions() {
+        // At 45 fps (22.22 ms): stock 30 Hz fires 2 of every 3 frames (~66.7%), while `no_back_to_back_due = true` caps caches to 50% (220/440)
+        // with zero back-to-back runs. `defer_busy` headroom is intentionally capped so 30 Hz `gather` never starves down to 22.5 Hz:
+        // with `gather` preserved at 30 Hz (2 of 3 frames = 293/440) and caches at 50% (220/440), the pigeonhole minimum overlap is
+        // `220 + 293 - 440 = 73` frames (1 in 6), which is half of stock 67% caches without starving `gather`.
+        let dt = 22_222u64;
+        let (mut caches_stock, mut caches_spread, mut gather) = (Beat::new(0), Beat::new(0), Beat::placed(0, beats::HALF_US));
+        let mut now = 0u64;
+        let (mut stock_ran, mut spread_ran, mut gather_ran, mut prev_spread, mut back_to_back, mut collisions) = (0usize, 0usize, 0usize, false, 0usize, 0usize);
+        for n in 1..=540u64 {
+            now += dt;
+            caches_stock.frame(now, false);
+            caches_spread.frame(now, false);
+            gather.frame(now, false);
+            let cs = caches_stock.choose_in_with_busy(now, true, Change::Nothing, false, true, PERIOD_US, false);
+            let cp = caches_spread.choose_in_with_spread(now, true, Change::Nothing, false, true, PERIOD_US, false, true);
+            let g = gather.choose_in_with_busy(now, true, Change::Nothing, false, true, PERIOD_US, cp == Step::Due);
+            if n > 100 {
+                stock_ran += usize::from(cs == Step::Due);
+                let ran = cp == Step::Due;
+                spread_ran += usize::from(ran);
+                gather_ran += usize::from(g == Step::Due);
+                if ran && prev_spread {
+                    back_to_back += 1;
+                }
+                prev_spread = ran;
+                if ran && g == Step::Due {
+                    collisions += 1;
+                }
+            }
+        }
+        assert!(stock_ran >= 285, "stock 45 fps runs ~67%: got {stock_ran}/440");
+        assert!((218..=222).contains(&spread_ran), "spread 45 fps runs 50%: got {spread_ran}/440");
+        assert!((290..=296).contains(&gather_ran), "gather preserves 30 Hz (~66.7%): got {gather_ran}/440");
+        assert_eq!(back_to_back, 0, "no back-to-back steady cache runs");
+        assert!(collisions <= 75, "collisions should stay at the 50%+66.7% pigeonhole floor (~73): got {collisions}");
+        // Lamp and Calm wakes still fire immediately even right after an active frame.
+        let (mut beat, mut t) = settled(45);
+        t += dt;
+        beat.frame(t, false);
+        assert_eq!(beat.choose_in_with_spread(t, true, Change::Lamp, false, true, PERIOD_US, false, true), Step::Lamp);
+        t += dt;
+        beat.frame(t, false);
+        assert_eq!(beat.choose_in_with_spread(t, true, Change::Lamp, false, true, PERIOD_US, false, true), Step::Lamp);
+        t += dt;
+        beat.frame(t, false);
+        assert_eq!(beat.choose_in_with_spread(t, true, Change::Whole, false, true, PERIOD_US, false, true), Step::Calm);
     }
 }

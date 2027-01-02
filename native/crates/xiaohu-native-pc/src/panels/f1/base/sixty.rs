@@ -19,7 +19,7 @@ pub(super) const FAR: &str = "XIAOHU_NATIVE_OPTIMISED";
 /// an RX 6600, 7600, 6700 XT and 7800 XT. Where the library refuses 3.1, it chooses itself as ever.
 const OLDER_FSR: &str = "XIAOHU_NATIVE_RADEON_FSR31_DEFAULT";
 /// `XIAOHU_NATIVE_FPS60_SMALL_SOONER=1` (off by itself): "60 fps" takes both sets of "Simpler far things" together (`XIAOHU_NATIVE_OPTIMISED=3`) in the
-/// place of the first alone. Since 4.2.4 a start where nobody chose has the second set by itself (small things sooner, drawn to 70 % of the distance:
+/// place of the first alone. Since 4.2.4 a start where nobody chose has the second set by itself (small things sooner; until 4.3.2 all was drawn to 70 % of the distance as well:
 /// 54.4 to 58.4 frames a second in the city on an RTX 4070), and "60 fps" put the first in its place (75 %, and small things as the console has them):
 /// so with it on more small things were drawn, and further, than without. Nobody has measured the first set against both.
 const SMALL_SOONER: &str = "XIAOHU_NATIVE_FPS60_SMALL_SOONER";

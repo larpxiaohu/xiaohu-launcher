@@ -566,4 +566,8 @@ fn stream_yield_bounds_read_deferral_and_lowers_unpack_priority_until_late() {
     assert_eq!(unpacked_at_yielding(THREAD_PRIORITY_NORMAL, true, LATE, LATE), THREAD_PRIORITY_NORMAL);
     assert_eq!(unpacked_at_yielding(THREAD_PRIORITY_NORMAL, false, fresh, LATE), THREAD_PRIORITY_NORMAL);
     assert_eq!(unpacked_at_yielding(THREAD_PRIORITY_BELOW_NORMAL, false, fresh, LATE), THREAD_PRIORITY_BELOW_NORMAL);
+    assert!(reads_use_slow(true, SOON, fresh));
+    assert!(!reads_use_slow(false, SOON, Duration::ZERO), "initial loading uses all cores");
+    assert!(!reads_use_slow(true, URGENT, Duration::ZERO), "urgent synchronous reads escape slow cores");
+    assert!(!reads_use_slow(true, SOON, LATE), "backed-up reads escape slow cores");
 }

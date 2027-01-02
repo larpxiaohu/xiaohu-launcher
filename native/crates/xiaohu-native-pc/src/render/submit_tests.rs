@@ -59,6 +59,9 @@ impl Bench {
             any_wasted: AtomicBool::new(false),
             any_held: AtomicBool::new(false),
             any_buffered: AtomicBool::new(false),
+            sixth: None,
+            any_sixth_unjoined: AtomicBool::new(false),
+            any_sixth_inflight: AtomicBool::new(false),
             refuses: AtomicU32::new(0),
         });
         let places = own_buffer(&gpu.device, 1024).unwrap();
@@ -788,4 +791,25 @@ fn submit_batch_coalesces_back_to_back_runs_with_identical_results() {
 
     crate::engine::parts::TEST_SUBMIT_BATCH.set(None);
     b.quiet();
+}
+
+#[test]
+fn sixth_watchdog_waits_for_ready_fence_before_starting_timeout() {
+    let t0 = Instant::now();
+    // Graphics queue backed up for 2 s before reaching `sixth.ready`: watchdog must NOT arm or fire.
+    let (started, expired) = sixth_watchdog_step(0, 1, None, t0 + Duration::from_secs(2), SIXTH_LIMIT);
+    assert_eq!((started, expired), (None, false));
+
+    // Once `sixth.ready` lands at t0 + 2 s, the 500 ms clock starts there.
+    let t_ready = t0 + Duration::from_secs(2);
+    let (started, expired) = sixth_watchdog_step(1, 1, None, t_ready, SIXTH_LIMIT);
+    assert_eq!((started, expired), (Some(t_ready), false));
+
+    // 499 ms after ready: still waiting.
+    let (started2, expired) = sixth_watchdog_step(1, 1, started, t_ready + Duration::from_millis(499), SIXTH_LIMIT);
+    assert_eq!((started2, expired), (Some(t_ready), false));
+
+    // 500 ms after ready: watchdog expires.
+    let (started3, expired) = sixth_watchdog_step(1, 1, started, t_ready + SIXTH_LIMIT, SIXTH_LIMIT);
+    assert_eq!((started3, expired), (Some(t_ready), true));
 }

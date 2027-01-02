@@ -247,7 +247,9 @@ impl Buffers {
     /// As [`Self::put`], and nobody writes the bytes at `from` meanwhile.
     unsafe fn put_anew(&self, s: &Seen, address: u64, from: usize, len: u64) {
         // (No number for the 64 KiB these bytes lie in: some of it is memory both see, or there is none yet.)
-        let turn = if !changed::is_for(len) || s.coherent() || self.space.stamp(address, len).is_none() {
+        let turn = if s.coherent() {
+            Turn::Now
+        } else if !changed::is_for(len) || self.space.stamp(address, len).is_none() {
             Turn::Whole
         } else if s.bind & WRITTEN != 0 {
             changed::is_the_cards(len);
@@ -256,8 +258,21 @@ impl Buffers {
             changed::takes(address, len)
         };
         let (number, mut kept, stretches) = match turn {
-            // SAFETY: the caller's.
-            Turn::Whole => return unsafe { self.put(address, from, len) },
+            Turn::Now => {
+                // SAFETY: the caller's.
+                return unsafe { self.put(address, from, len) };
+            }
+            Turn::Whole => {
+                // SAFETY: the caller's; when `CHANGED_BYTES` falls back to a full copy (`State::Whole`, `WRITTEN`, or `by_card`)
+                // for a non-coherent buffer, keep `PORTER`'s async offload active for `>= 256 KiB` buffers instead of blocking the unlocking thread.
+                if !s.coherent() && from as u64 == address && unsafe { porter::takes(&self.space, address, len) } {
+                    changed::filled(address, len);
+                    self.counts.bytes.fetch_add(len, Relaxed);
+                    return;
+                }
+                // SAFETY: the caller's.
+                return unsafe { self.put(address, from, len) };
+            }
             Turn::Keep(number) => {
                 // SAFETY: the caller's.
                 let all = unsafe { std::slice::from_raw_parts(from as *const u8, len as usize) }.to_vec();
@@ -394,8 +409,15 @@ impl Buffers {
                         self.counts.pooled.fetch_add(1, Relaxed);
                         self.begins(&s, &new);
                     } else if readable(s.address, s.len) {
-                        // SAFETY: just looked.
-                        unsafe { self.put(s.address, s.address as usize, s.len) };
+                        // SAFETY: just looked; offload large non-coherent newly created buffers (`>= 256 KiB`) to `pc-porter`
+                        // (`let_go`, `streamed_out`, `put`, `hands_out`, `fills`, and queue submission all drain via `porter::nothing_in`/`everything`).
+                        if !s.coherent() && unsafe { porter::takes(&self.space, s.address, s.len) } {
+                            changed::forget(s.address, s.len);
+                            self.counts.bytes.fetch_add(s.len, Relaxed);
+                        } else {
+                            // SAFETY: just looked.
+                            unsafe { self.put(s.address, s.address as usize, s.len) };
+                        }
                         // (Vertices of a file's: the title keeps these bytes as they are, so the card's copy may rest while nothing draws them.)
                         if !alone && rests::may_be(s.len, s.bind, s.flags) {
                             self.space.rests.comes(s.address, s.len, object);
@@ -517,7 +539,7 @@ impl Buffers {
             if written != 0 {
                 // SAFETY: the written prefix of the lock's memory.
                 unsafe {
-                    if from as u64 == address && porter::takes(&self.space, address + at, written) {
+                    if !s.coherent() && from as u64 == address && porter::takes(&self.space, address + at, written) {
                         changed::forget(address + at, written);
                         self.counts.bytes.fetch_add(written, Relaxed);
                     } else {
@@ -533,7 +555,7 @@ impl Buffers {
         unsafe {
             if !part && changed::is_for(len) {
                 self.put_anew(&s, address, from, len);
-            } else if from as u64 == address && porter::takes(&self.space, address + at, len) {
+            } else if !s.coherent() && from as u64 == address && porter::takes(&self.space, address + at, len) {
                 changed::forget(address + at, len);
                 self.counts.bytes.fetch_add(len, Relaxed);
             } else {

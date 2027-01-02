@@ -24,7 +24,7 @@ use super::decode::Part;
 use super::fast::Map;
 use super::textures::{DEPTH, TARGET, Tex, UNORDERED};
 use super::waits::{Wait, Waits};
-use crate::engine::parts::{COMPUTE_WAITS, DEPTH_COPY_DIRECT, FEWER_CHANGES, LAMP_MAPS_WHOLE, TWIN_ANEW, TWIN_PLANES, WRITTEN_LATE, WRITTEN_NAMED};
+use crate::engine::parts::{COMPUTE_WAITS, DEPTH_COPY_DIRECT, FEWER_CHANGES, LAMP_MAPS_WHOLE, TWIN_ANEW, TWIN_PLANES, TWIN_PLANES_LATE, WRITTEN_LATE, WRITTEN_NAMED};
 
 /// A layout a texture of ours can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -166,6 +166,21 @@ fn twin_planes() -> [bool; 2] {
     // (Both are asked, so that each is in place for its turns.)
     let (planes, anew) = (TWIN_PLANES.on(), TWIN_ANEW.on());
     [planes || anew, anew]
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`twin_planes_late`] on this thread.
+    static TEST_TWIN_PLANES_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether single-mip, single-slice two-plane depth textures stay at home until a command writes a plane through a UAV ([`TWIN_PLANES_LATE`]).
+fn twin_planes_late() -> bool {
+    #[cfg(test)]
+    if TEST_TWIN_PLANES_LATE.get() {
+        return true;
+    }
+    TWIN_PLANES_LATE.on()
 }
 
 impl Layout {
@@ -349,6 +364,10 @@ struct State {
     want: Layouts,
     /// The list being recorded may write it.
     wrote: bool,
+    /// Deferred `DISCARD` planes noted by [`Tracker::anew_of`] while a two-plane depth texture stayed at home ([`TWIN_PLANES_LATE`]).
+    anew_planes: u8,
+    /// This two-plane depth texture was deferred at `Layout::Home` on the current list ([`TWIN_PLANES_LATE`]); sticky until moved or list end so a concurrent compute-queue hand-over cannot orphan it.
+    deferred_planes: bool,
     twin: Twin,
 }
 
@@ -692,6 +711,10 @@ pub(crate) struct Counts {
     pub(crate) alike: u64,
     /// Textures that shaders were to write and that stayed at home for a whole list, because nothing in it could write them ([`WRITTEN_LATE`]).
     pub(crate) stayed: u64,
+    /// Planes of two-plane depth textures that shaders were to write and that stayed at home for a whole list ([`TWIN_PLANES_LATE`]).
+    pub(crate) stayed_planes: u64,
+    /// Forward two-plane depth hand-overs skipped before `CS_GenerateMaterialMasks` ([`MASKS_WHOLE`]).
+    pub(crate) masks_whole: u64,
 }
 
 /// See the module. One for each context.
@@ -710,6 +733,12 @@ pub(crate) struct Tracker {
     twins: bool,
     /// Defer whole single-plane depth `Home -> Written` transitions in [`Self::state`] as well as [`Self::enter`] ([`depth_copy_direct`]).
     defer_twins: bool,
+    /// Defer single-mip, single-slice two-plane depth `Home -> Written` transitions per-plane until a command writes them ([`twin_planes_late`]).
+    defer_planes: bool,
+    /// Some plane of a deferred two-plane depth texture that shaders are to write is at home still.
+    owed_planes: bool,
+    /// It was said which planes of two-plane depth textures the next command writes ([`Self::writes_planes_late`] / [`Self::writes_no_plane`]).
+    told_planes: bool,
     /// The list keeps count of what depth textures and their twins have in common; and it takes the engine at its word for both planes ([`twin_planes`]).
     planes: bool,
     both_anew: bool,
@@ -745,6 +774,9 @@ impl Default for Tracker {
             late: false,
             twins: false,
             defer_twins: false,
+            defer_planes: false,
+            owed_planes: false,
+            told_planes: false,
             planes: false,
             both_anew: false,
             out: false,
@@ -799,7 +831,7 @@ impl Tracker {
         self.states.entry(tex.id).or_insert_with(|| {
             tex.touch();
             let n = shape(tex).iter().product::<u32>() as usize;
-            State { tex: tex.clone(), now: Layouts::home(n, in_place), want: Layouts::home(n, in_place), wrote: false, twin: Twin::default() }
+            State { tex: tex.clone(), now: Layouts::home(n, in_place), want: Layouts::home(n, in_place), wrote: false, anew_planes: 0, deferred_planes: false, twin: Twin::default() }
         })
     }
 
@@ -814,6 +846,14 @@ impl Tracker {
         let [mips, slices, _] = shape(tex);
         let state = self.entry(tex);
         range.each(mips, slices).for_each(|i| state.want[i] = to);
+        if to == Layout::Home {
+            let [first, count] = range.planes;
+            let mask = (((1u32 << count) - 1) << first) as u8 & PLANES;
+            state.anew_planes &= !mask;
+            if !Self::is_owed(state) {
+                state.deferred_planes = false;
+            }
+        }
         let defer = now
             && self.defer_twins
             && !self.compute
@@ -821,11 +861,22 @@ impl Tracker {
             && matches!(tex.twins(), [Some(_), None])
             && range == Range::whole(tex)
             && self.states.get(&tex.id).is_some_and(|s| s.now.iter().all(|&l| l == Layout::Home));
+        let defer_planes = now
+            && self.defer_planes
+            && !self.compute
+            && to == Layout::Written
+            && Self::is_deferrable_planes(tex)
+            && self.states.get(&tex.id).is_some_and(|s| range.each(mips, slices).all(|i| s.now[i] == Layout::Home));
         let left_written = if defer {
             if !self.late {
                 (self.late, self.twins) = (true, true);
             }
             self.owed = true;
+            false
+        } else if defer_planes {
+            let state = self.states.get_mut(&tex.id).expect("just there");
+            state.deferred_planes = true;
+            self.owed_planes = true;
             false
         } else if now {
             let state = self.states.get_mut(&tex.id).expect("just there");
@@ -834,8 +885,14 @@ impl Tracker {
             Self::turn(&mut self.pending, &mut self.waits, state, range, |_| to);
             all_written
         } else {
+            if self.compute && to == Layout::Written {
+                self.owed = true;
+            }
             false
         };
+        if self.owed_planes && to == Layout::Home {
+            self.owed_planes = self.states.values().any(Self::is_owed_planes);
+        }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
         }
@@ -875,6 +932,16 @@ impl Tracker {
         for c in self.pending.changes[self.pending.batch..].iter_mut().filter(|c| is(c)) {
             c.anew |= within(c.range.unwrap_or_else(|| Range::whole(tex)));
         }
+        if self.defer_planes
+            && both
+            && let Some(state) = self.states.get_mut(&tex.id)
+        {
+            for p in range.planes[0]..range.planes[0] + range.planes[1] {
+                if let Some((&Layout::Home, &Layout::Written)) = state.now.get(p as usize).zip(state.want.get(p as usize)) {
+                    state.anew_planes |= 1 << p;
+                }
+            }
+        }
     }
 
     /// The next command writes `points` (across, down, slices) of these textures, by their numbers, from the first on. Where that is all of a depth texture,
@@ -886,6 +953,27 @@ impl Tracker {
                 let size = [s.tex.title.width as u32, s.tex.title.height, c.of[1]];
                 size.iter().zip(points).all(|(size, written)| written >= *size)
             });
+        }
+    }
+
+    /// As [`Self::made_whole`], for a two-plane depth+stencil texture whose program unconditionally writes every pixel of both planes
+    /// (`CS_GenerateMaterialMasks`, `MASKS_WHOLE`). Only skips the forward hand-over when the pending barrier transitions the whole single-mip
+    /// two-plane texture into `Layout::Written` and `points` covers `[width, height, slices]`.
+    pub(crate) fn made_whole_planes(&mut self, these: &[u32], points: [u32; 3]) {
+        for c in self
+            .pending
+            .changes
+            .iter_mut()
+            .filter(|c| these.contains(&c.id) && c.to == Layout::Written && c.hands_over() && c.twins[1] != 0 && c.of[0] == 1 && c.range.is_none())
+        {
+            let whole = self.states.get(&c.id).is_some_and(|s| {
+                let size = [s.tex.title.width as u32, s.tex.title.height, c.of[1]];
+                size.iter().zip(points).all(|(size, written)| written >= *size)
+            });
+            if whole && !c.anew {
+                c.anew = true;
+                self.counts.masks_whole += 1;
+            }
         }
     }
 
@@ -904,6 +992,19 @@ impl Tracker {
             if !there {
                 self.pending.take_out(*id);
                 (state.now[0], state.want[0]) = (Layout::Home, Layout::Home);
+            }
+        }
+    }
+
+    /// Textures just written on a concurrent compute queue (`sun_tiled_queue`) are already back at
+    /// `Home` (`COMMON`) when that list ends: clear their `want` layout on the graphics tracker so
+    /// the immediately following graphics list does not transition them into `Written` while the
+    /// sixth queue is still executing.
+    pub(crate) fn clear_wanted(&mut self, ids: &[u32]) {
+        for id in ids {
+            if let Some(state) = self.states.get_mut(id) {
+                state.want.fill(Layout::Home);
+                state.anew_planes = 0;
             }
         }
     }
@@ -977,8 +1078,9 @@ impl Tracker {
             self.writes(None);
         }
         if let Some(state) = self.states.get_mut(&tex.id) {
-            // (It may be copied into.)
+            // (It may be copied into; deferred two-plane depth textures stay at home without a round-trip twin copy.)
             state.twin.held = true;
+            state.anew_planes = 0;
             Self::turn(&mut self.pending, &mut self.waits, state, range, |_| Layout::Home);
         }
     }
@@ -996,6 +1098,7 @@ impl Tracker {
         self.entry(tex);
         let state = self.states.get_mut(&tex.id).expect("just there");
         state.twin.held = true;
+        state.anew_planes = 0;
         Self::turn(&mut self.pending, &mut self.waits, state, Range::whole(tex), |_| Layout::Open);
     }
 
@@ -1005,10 +1108,55 @@ impl Tracker {
             (state.twin.held, state.twin.alike) = (false, 0);
             let want = state.want.clone();
             Self::turn(&mut self.pending, &mut self.waits, state, range, |i| want[i]);
+            if !Self::is_owed(state) {
+                state.deferred_planes = false;
+            }
+        }
+        if self.owed_planes {
+            self.owed_planes = self.states.values().any(Self::is_owed_planes);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
         }
+    }
+
+    /// Returns a texture opened for an inline [`super::recorder::Recorder::aside`] pass to `Layout::Home`,
+    /// clearing twin-held state without emitting an intermediate transition to `state.want`.
+    pub(crate) fn after_visit_home(&mut self, tex: &Arc<Tex>, range: Range) {
+        if let Some(state) = self.states.get_mut(&tex.id) {
+            (state.twin.held, state.twin.alike) = (false, 0);
+            Self::turn(&mut self.pending, &mut self.waits, state, range, |_| Layout::Home);
+        }
+        if self.bound.iter().any(|b| b.tex.id == tex.id) {
+            self.settled = false;
+        }
+    }
+
+    /// Hands over tracked segment state (`want`) from a widened `old` texture (now at `Layout::Home`)
+    /// to its full-cast replacement `new` (freshly created at `Layout::Home`), transitioning `new` to
+    /// any non-`Home` layout the engine declared for `old` so subsequent UAV writes never hit an invalid
+    /// `COMMON` layout, and clearing `old`'s `want` and bound target entries.
+    pub(crate) fn hand_over_widened(&mut self, old: &Arc<Tex>, new: &Arc<Tex>) {
+        if self.bound.iter().any(|b| b.tex.id == old.id) {
+            self.bound.retain(|b| b.tex.id != old.id);
+            self.settled = false;
+        }
+        let Some(want) = self.states.get_mut(&old.id).map(|state| {
+            let prev = state.want.clone();
+            state.want.fill(Layout::Home);
+            prev
+        }) else {
+            return;
+        };
+        if want.iter().all(|&l| l == Layout::Home) {
+            return;
+        }
+        self.entry(new);
+        let state = self.states.get_mut(&new.id).expect("just entered");
+        let len = state.want.len().min(want.len());
+        state.want[..len].copy_from_slice(&want[..len]);
+        let whole = Range::whole(new);
+        Self::turn(&mut self.pending, &mut self.waits, state, whole, |i| want[i.min(want.len() - 1)]);
     }
 
     /// Whether this list defers single-plane depth `Home -> Written` transitions for direct `CopyResource` ([`depth_copy_direct`]).
@@ -1064,7 +1212,11 @@ impl Tracker {
 
     /// What was written into a list may never run: nothing is known of any depth texture and its twins.
     pub(crate) fn nothing_is_alike(&mut self) {
-        self.states.values_mut().for_each(|s| s.twin = Twin::default());
+        self.states.values_mut().for_each(|s| {
+            s.twin = Twin::default();
+            s.anew_planes = 0;
+            s.deferred_planes = false;
+        });
     }
 
     /// Whether [`Self::writes_planes`] wants to be told of the next command: twins are programs' to write, or will be by the barriers in front of it.
@@ -1081,6 +1233,9 @@ impl Tracker {
 
     /// The same for one that writes through no view: a copy, a clear of targets.
     pub(crate) fn writes_no_plane(&mut self) {
+        if self.owed_planes {
+            self.told_planes = true;
+        }
         if self.watches_planes() {
             self.coming = Some(Vec::new());
         }
@@ -1137,7 +1292,8 @@ impl Tracker {
     /// A list for a compute queue begins. What the engine said of textures in this segment holds for it too, but what shaders write stays at home until a
     /// command of this list may write it: the list before may have ended at a word, and who waited for that on another queue reads the texture there.
     pub(crate) fn enter_of_compute(&mut self) {
-        (self.compute, self.late, self.twins, self.defer_twins) = (true, false, false, false);
+        (self.compute, self.late, self.twins, self.defer_twins, self.defer_planes, self.owed_planes, self.told_planes) = (true, false, false, false, false, false, false);
+        self.states.values_mut().for_each(|s| s.deferred_planes = false);
         self.begins_planes([false; 2]);
         self.leaving = false;
         self.waits.all();
@@ -1161,12 +1317,84 @@ impl Tracker {
         self.twins && self.owed
     }
 
+    /// Whether any single-mip, single-slice two-plane depth texture has a plane that shaders are to write still at home ([`TWIN_PLANES_LATE`]).
+    #[inline]
+    pub(crate) fn owes_planes(&self) -> bool {
+        self.owed_planes
+    }
+
+    fn is_deferrable_planes(tex: &Tex) -> bool {
+        matches!(tex.twins(), [Some(_), Some(_)]) && counted(tex)
+    }
+
+    fn is_owed_planes(state: &State) -> bool {
+        state.deferred_planes && Self::is_owed(state)
+    }
+
+    fn owed_plane_count(state: &State) -> u64 {
+        state.now.iter().zip(state.want.iter()).filter(|&(now, want)| *now == Layout::Home && *want == Layout::Written).count() as u64
+    }
+
+    /// Transitions only the owed planes of deferred two-plane depth textures that the next command may write (`these`: `(tex_id, plane_mask)` pairs;
+    /// `None`: any). Fails closed on `None` by moving every owed plane of every deferred two-plane depth texture out of home.
+    pub(crate) fn writes_planes_late(&mut self, these: Option<&[(u32, u8)]>) {
+        if !self.owed_planes {
+            return;
+        }
+        self.told_planes = true;
+        let mut still_owed = false;
+        for state in self.states.values_mut().filter(|s| Self::is_owed_planes(s)) {
+            let mask = match these {
+                Some(list) => list.iter().filter(|(id, _)| *id == state.tex.id).fold(0u8, |all, (_, planes)| all | *planes),
+                None => PLANES,
+            };
+            let to_move = [0usize, 1].into_iter().fold(0u8, |m, p| {
+                if (mask >> p) & 1 != 0 && state.now[p] == Layout::Home && state.want[p] == Layout::Written {
+                    m | (1 << p)
+                } else {
+                    m
+                }
+            });
+            if to_move != 0 {
+                let range = match to_move {
+                    PLANES => Range::whole(&state.tex),
+                    1 => Range { mips: [0, 1], slices: [0, 1], planes: [0, 1] },
+                    _ => Range { mips: [0, 1], slices: [0, 1], planes: [1, 1] },
+                };
+                self.counts.entered += 1;
+                Self::turn(&mut self.pending, &mut self.waits, state, range, |_| Layout::Written);
+                if state.anew_planes & to_move == to_move {
+                    for c in self.pending.changes[self.pending.batch..].iter_mut().rev() {
+                        if c.id == state.tex.id && c.to == Layout::Written && c.hands_over() {
+                            c.anew = true;
+                            break;
+                        }
+                    }
+                }
+                state.anew_planes &= !to_move;
+            }
+            if Self::is_owed(state) {
+                still_owed = true;
+            } else {
+                state.deferred_planes = false;
+            }
+        }
+        self.owed_planes = still_owed;
+    }
+
     /// The list is one of our own, which has what it uses at home ([`super::recorder::Recorder::aside`]) and touches nothing else: what shaders are to write
     /// stays at home through it ([`WRITTEN_LATE`]).
     pub(crate) fn writes_nothing_of_the_engines(&mut self) {
         if self.owes_late() {
-            self.counts.stayed += self.states.values().filter(|s| Self::is_owed(s)).count() as u64;
+            self.counts.stayed += self.states.values().filter(|s| !s.deferred_planes && Self::is_owed(s)).count() as u64;
             self.owed = false;
+        }
+        if self.owed_planes {
+            for state in self.states.values_mut().filter(|s| s.deferred_planes) {
+                self.counts.stayed_planes += Self::owed_plane_count(state);
+                state.deferred_planes = false;
+            }
+            self.owed_planes = false;
         }
     }
 
@@ -1194,7 +1422,19 @@ impl Tracker {
     /// A list begins: what the engine said of textures in this segment holds for it too. `waited`: whatever runs in front of it in the same call ends
     /// with a wait for everything ([`Self::leave`]), so this one needs none.
     pub(crate) fn enter(&mut self, waited: bool) {
-        (self.compute, self.owed, self.told, self.defer_twins) = (false, false, false, depth_copy_direct());
+        debug_assert!(self.pending.changes.is_empty());
+        self.enter_states(waited);
+    }
+
+    /// Re-arms per-list deferred-write and state tracking after an inline [`super::recorder::Recorder::aside`]
+    /// pass left textures at `Layout::Home` with pending `Open -> Home` transitions and `waits.all()` already queued.
+    pub(crate) fn reenter_after_aside(&mut self) {
+        self.enter_states(true);
+    }
+
+    fn enter_states(&mut self, waited: bool) {
+        (self.compute, self.owed, self.told, self.defer_twins, self.defer_planes, self.owed_planes, self.told_planes) =
+            (false, false, false, depth_copy_direct(), twin_planes_late(), false, false);
         // (Asked once for each list, as the next.)
         self.begins_planes(twin_planes());
         self.leaving = false;
@@ -1202,18 +1442,33 @@ impl Tracker {
             self.waits.all();
         }
         self.settled = false;
-        debug_assert!(self.pending.changes.is_empty());
         // (Asked once for each list: a list is written in one form from its beginning to its end, so the part can take turns.)
         (self.late, self.twins) = (written_late(), false);
         if self.late {
-            self.owed = self.states.values().any(|s| s.want.iter().any(|w| *w != Layout::Home));
+            let defer_planes = self.defer_planes;
+            for state in self.states.values_mut() {
+                state.deferred_planes = false;
+                if defer_planes && Self::is_deferrable_planes(&state.tex) && Self::is_owed(state) {
+                    state.deferred_planes = true;
+                    self.owed_planes = true;
+                } else if state.want.iter().any(|w| *w != Layout::Home) {
+                    self.owed = true;
+                }
+            }
             return;
         }
         let twins_stay = twins_late();
+        let defer_planes = self.defer_planes;
         for state in self.states.values_mut() {
+            state.deferred_planes = false;
             if state.want.iter().any(|w| *w != Layout::Home) {
                 if twins_stay && matches!(state.tex.twins(), [Some(_), None]) && state.want.iter().all(|w| *w == Layout::Written) {
                     (self.late, self.twins, self.owed) = (true, true, true);
+                    continue;
+                }
+                if defer_planes && Self::is_deferrable_planes(&state.tex) && state.want.iter().all(|w| *w == Layout::Written) {
+                    state.deferred_planes = true;
+                    self.owed_planes = true;
                     continue;
                 }
                 self.counts.entered += 1;
@@ -1236,14 +1491,15 @@ impl Tracker {
     /// target or depth just now is not touched: it goes to what the engine said of it when it is bound no more ([`Self::back`]).
     fn writes_late(&mut self, these: Option<&[u32]>) {
         self.told = true;
+        let regular = |s: &State| !s.deferred_planes && Self::is_owed(s);
         if let Some(these) = these
-            && !these.iter().any(|id| self.states.get(id).is_some_and(Self::is_owed))
+            && !these.iter().any(|id| self.states.get(id).is_some_and(regular))
         {
             return;
         }
         self.owed = false;
         let alone = these.filter(|_| self.twins);
-        for state in self.states.values_mut().filter(|s| Self::is_owed(s)) {
+        for state in self.states.values_mut().filter(|s| regular(s)) {
             // (Of depth textures each goes for its own writer: with the others' texels nothing would be won.)
             if alone.is_some_and(|these| !these.contains(&state.tex.id)) {
                 self.owed = true;
@@ -1259,15 +1515,22 @@ impl Tracker {
     pub(crate) fn leave(&mut self) -> Vec<Arc<Tex>> {
         let written = self.written();
         if self.late && self.owed {
-            self.counts.stayed += self.states.values().filter(|s| Self::is_owed(s)).count() as u64;
+            self.counts.stayed += self.states.values().filter(|s| !s.deferred_planes && Self::is_owed(s)).count() as u64;
+        }
+        if self.owed_planes {
+            self.counts.stayed_planes += self.states.values().filter(|s| s.deferred_planes).map(Self::owed_plane_count).sum::<u64>();
         }
         // (What is at home still stays there.)
         self.owed = false;
+        self.owed_planes = false;
+        self.told_planes = false;
         self.leaving = true;
         self.bound.clear();
         self.settled = false;
         self.waits.all();
         for state in self.states.values_mut() {
+            state.anew_planes = 0;
+            state.deferred_planes = false;
             if self.in_place && state.now.iter().all(|&l| l == Layout::Home) {
                 continue;
             }
@@ -1279,6 +1542,9 @@ impl Tracker {
 
     /// Nothing recorded in the list is worth running: it is as if it had not begun (nothing was sent, everything is at home).
     pub(crate) fn forget(&mut self) {
+        self.leaving = false;
+        self.owed_planes = false;
+        self.told_planes = false;
         self.pending.clear();
         self.waits.clear();
         self.nothing_is_alike();
@@ -1297,7 +1563,7 @@ impl Tracker {
 
     /// Whether a texture is written by shaders as far as the engine said (for the log).
     #[cfg(test)]
-    fn layout(&self, tex: &Tex, subresource: usize) -> Layout {
+    pub(crate) fn layout(&self, tex: &Tex, subresource: usize) -> Layout {
         self.states.get(&tex.id).map_or(Layout::Home, |s| s.now[subresource])
     }
 
@@ -1364,6 +1630,10 @@ impl Tracker {
         if !std::mem::take(&mut self.told) {
             self.writes(None);
             self.told = false;
+        }
+        if !std::mem::take(&mut self.told_planes) {
+            self.writes_planes_late(None);
+            self.told_planes = false;
         }
         if self.pending.changes.is_empty() {
             if !self.waits.none() {
@@ -2880,5 +3150,176 @@ mod tests {
         t.bind(&[Bound { tex: dst2.clone(), range: Range::whole(&dst2), layout: Layout::Depth }]);
         assert!(!t.prepare_direct_depth_copy(&src2, &dst2), "bound Depth target declines direct copy");
         TEST_DEPTH_COPY_DIRECT.set(false);
+    }
+
+    #[test]
+    fn masks_whole_and_twin_planes_late_skip_unwritten_planes_and_full_overwrites() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let tex = texture(&textures, 1, 1, 118, DEPTH | UNORDERED);
+        assert!(tex.twins()[0].is_some() && tex.twins()[1].is_some());
+
+        // 1. `made_whole_planes` fails closed on partial extent and single-plane transitions, and marks full two-plane overwrites anew.
+        let mut t = Tracker::default();
+        t.enter(true);
+        t.state(&tex, Range::whole(&tex), true, true);
+        t.made_whole_planes(&[tex.id], [64, 32, 1]);
+        assert!(t.pending.changes.iter().all(|c| !c.anew), "partial extent must not skip forward copy");
+        t.made_whole_planes(&[tex.id], [64, 64, 1]);
+        assert_eq!(t.pending.changes.iter().filter(|c| c.hands_over() && c.anew).count(), 1);
+        t.pending.clear();
+        t.leave();
+        t.pending.clear();
+
+        let mut single = Tracker::default();
+        single.enter(true);
+        single.state(&tex, Range { mips: [0, 1], slices: [0, 1], planes: [1, 1] }, true, true);
+        single.made_whole_planes(&[tex.id], [64, 64, 1]);
+        assert!(single.pending.changes.iter().all(|c| !c.anew), "single-plane change must not be marked anew");
+
+        // 2. `twin_planes_late` defers two-plane depth Home -> Written per plane and fails closed on `None`.
+        TEST_TWIN_PLANES_LATE.set(true);
+        TEST_PLANES.set([true, false]);
+        let mut t = Tracker::default();
+        t.enter(true);
+        assert!(!t.state(&tex, Range::whole(&tex), true, true));
+        assert!(t.pending.changes.is_empty() && t.owes_planes(), "two-plane depth stays at home");
+        // Preceding command writing no depth plane keeps both planes at home.
+        t.writes_planes_late(Some(&[]));
+        assert!(t.pending.changes.is_empty() && t.owes_planes());
+        // Stencil-only command (plane 1 = 0b10) moves only plane 1, leaving plane 0 at home even on a fresh segment.
+        t.writes_planes_late(Some(&[(tex.id, 0b10)]));
+        assert_eq!((t.layout(&tex, 0), t.layout(&tex, 1)), (Layout::Home, Layout::Written));
+        assert_eq!(t.pending.changes.len(), 1);
+        assert_eq!(t.pending.changes[0].range, Some(Range { mips: [0, 1], slices: [0, 1], planes: [1, 1] }));
+        assert!(t.owes_planes(), "plane 0 is still owed");
+        gpu.run(|l| {
+            t.writes_planes(Some(vec![(tex.id, 0b10)]));
+            t.emit_said(l);
+            t.leave();
+            t.emit(l);
+        });
+        assert_eq!(t.counts.stayed_planes, 1, "plane 0 stayed at home for the whole list");
+
+        // 3. `twin_planes_late` + `masks_whole` together: `visit` on an unrelated texture keeps deferred planes at home,
+        // and two separate plane tuples combine to 0b11, transition whole, skip forward copy, and bump `masks_whole`.
+        let other = texture(&textures, 1, 1, 28, TARGET);
+        t.segment();
+        t.enter(true);
+        let handed_before = t.counts.handed;
+        let anew_before = t.counts.anew;
+        let masks_before = t.counts.masks_whole;
+        t.state(&tex, Range::whole(&tex), true, true);
+        t.visit(&other, Range::whole(&other));
+        assert_eq!((t.layout(&tex, 0), t.layout(&tex, 1)), (Layout::Home, Layout::Home), "visit on unrelated texture must not flush deferred planes");
+        assert!(t.owes_planes());
+        t.after_visit(&other, Range::whole(&other));
+        t.writes_planes_late(Some(&[(tex.id, 0b01), (tex.id, 0b10)]));
+        assert_eq!((t.layout(&tex, 0), t.layout(&tex, 1)), (Layout::Written, Layout::Written));
+        assert!(!t.owes_planes());
+        t.made_whole_planes(&[tex.id], [64, 64, 1]);
+        gpu.run(|l| {
+            t.writes_planes(Some(vec![(tex.id, 0b01), (tex.id, 0b10)]));
+            t.emit_said(l);
+            assert_eq!((t.counts.handed - handed_before, t.counts.anew - anew_before, t.counts.masks_whole - masks_before), (0, 1, 1));
+            t.leave();
+            t.emit(l);
+        });
+
+        // 4. Unknown views (`None`) fail closed and move every owed plane out of home.
+        t.segment();
+        t.enter(true);
+        t.state(&tex, Range::whole(&tex), true, true);
+        t.writes_planes_late(None);
+        assert_eq!((t.layout(&tex, 0), t.layout(&tex, 1)), (Layout::Written, Layout::Written));
+        assert!(!t.owes_planes());
+        t.leave();
+        t.pending.clear();
+        // 5. A concurrent compute-queue hand-over (`handed_on_another_queue`) after deferral must never orphan deferred planes at Home.
+        t.segment();
+        t.enter(true);
+        t.state(&tex, Range::whole(&tex), true, true);
+        assert!(t.owes_planes());
+        tex.handed_on_another_queue();
+        t.writes_planes_late(Some(&[(tex.id, 0b11)]));
+        assert_eq!((t.layout(&tex, 0), t.layout(&tex, 1)), (Layout::Written, Layout::Written));
+        assert!(!t.owes_planes());
+        TEST_PLANES.set([false; 2]);
+        TEST_TWIN_PLANES_LATE.set(false);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn clear_wanted_keeps_concurrent_queue_outputs_at_home_on_next_enter() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let [tex_a, tex_b] = [(); 2].map(|()| texture(&textures, 1, 1, 28, UNORDERED));
+        let mut t = Tracker::default();
+        // Segment has both textures marked Written before entering the sixth compute queue list.
+        t.enter(true);
+        t.state(&tex_a, Range::whole(&tex_a), true, true);
+        t.state(&tex_b, Range::whole(&tex_b), true, true);
+        t.leave();
+        t.pending.clear();
+        // Sixth compute queue list writes only `tex_a`, then leaves to Home and clears `tex_a`'s `want`.
+        t.enter_of_compute();
+        assert!(t.owes());
+        t.writes(Some(&[tex_a.id]));
+        assert_eq!((t.layout(&tex_a, 0), t.layout(&tex_b, 0)), (Layout::Written, Layout::Home));
+        t.leave();
+        t.pending.clear();
+        t.clear_wanted(&[tex_a.id]);
+        // The immediately following graphics list leaves `tex_a` untouched at Home while still restoring `tex_b`.
+        t.enter(true);
+        assert_eq!(t.layout(&tex_a, 0), Layout::Home);
+        assert!(t.pending.changes.iter().all(|c| c.id != tex_a.id));
+        assert!(t.pending.changes.iter().any(|c| c.id == tex_b.id && c.to == Layout::Written));
+    }
+
+    #[test]
+    fn deferred_compute_state_rearms_owed_without_eager_transition() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let [tex_a, tex_b] = [(); 2].map(|()| texture(&textures, 1, 1, 28, UNORDERED));
+        let mut t = Tracker::default();
+        t.enter_of_compute();
+        assert!(!t.owes());
+        // Recording a Written barrier with `now = false` while `beside_tiled` is open must not emit an eager barrier,
+        // yet must re-arm `owes()` so `writes(Some(&[...]))` transitions only textures actually written by the compute list.
+        t.state(&tex_b, Range::whole(&tex_b), true, false);
+        assert!(t.owes());
+        assert_eq!(t.layout(&tex_b, 0), Layout::Home);
+        assert!(t.pending.changes.is_empty());
+        t.writes(Some(&[tex_a.id]));
+        assert_eq!(t.layout(&tex_b, 0), Layout::Home);
+        assert!(t.owes());
+        t.writes(Some(&[tex_b.id]));
+        assert_eq!(t.layout(&tex_b, 0), Layout::Written);
+        assert!(!t.owes());
+    }
+
+    #[test]
+    fn hand_over_widened_transfers_written_layout_to_replacement() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let [old, new] = [(); 2].map(|()| texture(&textures, 1, 1, 28, TARGET | UNORDERED));
+        let mut t = Tracker::default();
+        t.enter(true);
+        t.state(&old, Range::whole(&old), true, true);
+        assert_eq!(t.layout(&old, 0), Layout::Written);
+        t.visit(&old, Range::whole(&old));
+        t.pending.clear();
+        t.after_visit_home(&old, Range::whole(&old));
+        t.hand_over_widened(&old, &new);
+        assert_eq!(t.layout(&old, 0), Layout::Home);
+        assert_eq!(t.layout(&new, 0), Layout::Written);
+        assert!(t.pending.changes.iter().any(|c| c.id == new.id && c.from == Layout::Home && c.to == Layout::Written));
+        // On subsequent list leave + enter, `old` stays at Home while `new` inherits Written.
+        t.leave();
+        t.pending.clear();
+        t.enter(true);
+        assert_eq!(t.layout(&old, 0), Layout::Home);
+        assert_eq!(t.layout(&new, 0), Layout::Written);
     }
 }

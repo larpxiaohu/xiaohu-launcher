@@ -97,6 +97,69 @@ mod numpad_tests {
     }
 }
 
+/// Primary and optional spare-key combo partner (F13-F24) for a `[native]` action, matching
+/// `KEYBIND`'s two-source handling for pad combos such as focus mode (L3 + R3).
+pub(crate) fn native_key_pair(keybind: &[(alloc::string::String, u16)], action: &str) -> (Option<u16>, Option<u16>) {
+    let mut first = None;
+    let mut second = None;
+    for (name, code) in keybind {
+        if name.as_str() != action {
+            continue;
+        }
+        let code = *code;
+        match first {
+            None => first = Some(code),
+            Some(f) if f != code && (0x7C..=0x87).contains(&code) && second.is_none() => second = Some(code),
+            _ => {}
+        }
+    }
+    (first, second)
+}
+
+/// Key code for one entry of a rebound hidden mapping: uses `second` for the R3 partner (or any
+/// entry after the first) when a combo partner is configured, so `FOCUSMAP` keeps two distinct
+/// sources held just like `SPECIAL_ABILITY`'s action-table mapping.
+pub(crate) fn hidden_entry_key(key: u16, second: Option<u16>, index: usize, src: u32) -> u16 {
+    match second {
+        Some(partner) if src == 0x300D || (src != 0x300A && index > 0) => partner,
+        _ => key,
+    }
+}
+
+#[cfg(test)]
+mod focus_map_tests {
+    use super::*;
+
+    #[test]
+    fn focus_combo_uses_two_distinct_keys_in_aiming_hidden_mapping() {
+        let (cfg, notes) = crate::config::Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert!(notes.is_empty(), "{notes:?}");
+        let (first, second) = native_key_pair(&cfg.keybind, "SPECIAL_ABILITY");
+        assert_eq!((first, second), (Some(0x14), Some(0x7D)));
+        let forward = [0x300A, 0x300D];
+        assert_eq!([0, 1].map(|i| hidden_entry_key(0x14, second, i, forward[i])), [0x14, 0x7D]);
+        let reversed = [0x300D, 0x300A];
+        assert_eq!([0, 1].map(|i| hidden_entry_key(0x14, second, i, reversed[i])), [0x7D, 0x14]);
+        // Non-combo hidden mappings (and single-key overrides) stay on their one key.
+        assert_eq!([0, 1].map(|i| hidden_entry_key(0x09, None, i, 0x3008)), [0x09, 0x09]);
+    }
+
+    #[test]
+    fn native_key_pair_keeps_first_key_and_spare_partner_only() {
+        let list = [
+            (alloc::string::String::from("SPECIAL_ABILITY"), 0x14u16),
+            (alloc::string::String::from("SPECIAL_ABILITY"), 0x14u16),
+            (alloc::string::String::from("SPECIAL_ABILITY"), 0x46u16), // non-spare ignored
+            (alloc::string::String::from("SPECIAL_ABILITY"), 0x7Du16), // F14 spare partner
+            (alloc::string::String::from("SPECIAL_ABILITY"), 0x7Eu16), // extra spare ignored
+            (alloc::string::String::from("OPEN_WHEEL_MENU"), 0x09u16),
+        ];
+        assert_eq!(native_key_pair(&list, "SPECIAL_ABILITY"), (Some(0x14), Some(0x7D)));
+        assert_eq!(native_key_pair(&list, "OPEN_WHEEL_MENU"), (Some(0x09), None));
+        assert_eq!(native_key_pair(&list, "MISSING"), (None, None));
+    }
+}
+
 #[cfg(not(test))]
 pub use game::*;
 
@@ -1214,7 +1277,7 @@ mod game {
             let caught = crate::srclookup::take_lb_mappings();
             let key_of = |n: &str| k.cfg.keybind.iter().find(|(a, _)| a == n).map(|&(_, c)| c);
             let wheel_key = key_of("OPEN_WHEEL_MENU");
-            let focus_key = key_of("SPECIAL_ABILITY");
+            let (focus_key, focus_combo) = crate::native_key_pair(&k.cfg.keybind, "SPECIAL_ABILITY");
             // The D-pad's left: its hidden mappings (the vehicle / radio menu's hold) go to a spare
             // key, F15, that nothing else is on: the default file toggles it with Q in vehicles
             // and holds it with the left arrow (key:F15), without the arrow's indicator.
@@ -1262,24 +1325,24 @@ mod game {
                         // by-source rules below.
                         let by_binding = HIDDEN_BY_BINDING.iter().find(|&&(b, _)| b == binding).and_then(|&(_, a)| key_of(a));
                         let keypad = k.cfg.keypad_key(binding, host::xiaohu_native::letter_here);
-                        let (tag, key) = if by_binding.is_some() {
-                            ("DPADMAP", by_binding)
+                        let (tag, key, second) = if by_binding.is_some() {
+                            ("DPADMAP", by_binding, None)
                         } else if keypad.is_some() {
-                            ("KEYPADMAP", keypad)
+                            ("KEYPADMAP", keypad, None)
                         } else if only_lb {
-                            ("WHEELMAP", wheel_key)
+                            ("WHEELMAP", wheel_key, None)
                         } else if focus {
-                            ("FOCUSMAP", focus_key)
+                            ("FOCUSMAP", focus_key, focus_combo)
                         } else if only_left {
-                            ("RADIOMAP", left_key)
+                            ("RADIOMAP", left_key, None)
                         } else if only_up {
-                            ("DPADMAP", Some(0x26u16))
+                            ("DPADMAP", Some(0x26u16), None)
                         } else if only_down {
-                            ("DPADMAP", Some(0x28u16))
+                            ("DPADMAP", Some(0x28u16), None)
                         } else if only_right {
-                            ("DPADMAP", Some(0x27u16))
+                            ("DPADMAP", Some(0x27u16), None)
                         } else {
-                            ("LOOKUP", None)
+                            ("LOOKUP", None, None)
                         };
                         let mut what = String::from("left alone");
                         if let (Some(key), true) = (key, count <= 4 && srcs.len() == count) {
@@ -1291,7 +1354,8 @@ mod game {
                                 ((list + 8) as *mut usize).write_unaligned(list + 0x10);
                                 for i in 0..count {
                                     let third = ((entries + 12 * i + 8) as *const u32).read_unaligned();
-                                    ((list + 0x10 + 12 * i) as *mut [u32; 3]).write_unaligned([u32::from(key), 0xF000, third]);
+                                    let kc = crate::hidden_entry_key(key, second, i, srcs[i]);
+                                    ((list + 0x10 + 12 * i) as *mut [u32; 3]).write_unaligned([u32::from(kc), 0xF000, third]);
                                 }
                                 adopt(&mut k.own_lists, k.lists_pad, list, cur, entries, count);
                                 ((m + 0x10) as *mut usize).write_unaligned(list);
@@ -1303,7 +1367,10 @@ mod game {
                                 mark(base + 0x0AB7_7B90);
                                 // (Xiaohu Native: its listeners are filed by the sources it had.)
                                 k.relisten = relisten(base);
-                                what = alloc::format!("rebound to {} (native)", config::key_name(key));
+                                what = match second {
+                                    Some(partner) => alloc::format!("rebound to {} + {} (native)", config::key_name(key), config::key_name(partner)),
+                                    None => alloc::format!("rebound to {} (native)", config::key_name(key)),
+                                };
                             }
                         }
                         alloc::format!("{tag} mapping {m:#x} binding {binding:x} sources {srcs:x?}: {what}")
@@ -1539,10 +1606,14 @@ mod game {
                         attach(dev);
                         let again = k.kb_dev < 32;
                         k.kb_dev = dev;
-                        if !k.kb_filtered && host::native::on() {
+                        if !k.kb_filtered {
                             let l = match crate::native_host::filter_keys(base_now + KEYBOARD_DEVICE, base_now + MAPPER, base_now + 0x041C_94D0) {
-                                Ok(()) => String::from("KEYBIND the host's mouse keys (F13-F19) are kept from the game"),
-                                Err(e) => alloc::format!("KEYBIND WARNING: the host's mouse keys (F13-F19) reach the game ({e})"),
+                                Ok(()) => String::from(if host::native::on() {
+                                    "KEYBIND the host's mouse keys (F13-F19) and flying arrows are filtered before the game"
+                                } else {
+                                    "KEYBIND flying arrow filter installed before the game's keyboard handler"
+                                }),
+                                Err(e) => alloc::format!("KEYBIND WARNING: keyboard filter not installed ({e})"),
                             };
                             k.log.line(&l);
                         }
@@ -2863,6 +2934,23 @@ mod game {
         k.pad_taps.retain(|&(_, _, until)| now < until);
         k.key_taps.retain(|&(_, _, until)| now < until);
         virt.extend(k.key_taps.iter().filter(|&&(_, on, _)| now >= on).map(|&(c, _, _)| c));
+        // Not while a layer that is on binds the button itself (the radio menu's clicks don't
+        // also shoot or aim).
+        // Nor while the weapon wheel is open (and a moment after its key is let go): its clicks
+        // pick items, they don't also shoot or aim behind it.
+        let wheel_open = wheel_key || now.saturating_sub(k.wheel_key_ms) < 300;
+        // While flying as driver with arrows bound to pitch / roll (`fly_keys = arrows` or custom
+        // arrow lines in `[heli]` / `[plane]`), rest their native D-pad jobs (radio, lights, etc.).
+        // Passenger, menus, phone, wheel and layers keep the arrows' native jobs untouched.
+        let mut arrow_mask = 0u8;
+        if focus.is_some() && !pad_mode && matches!(state, "heli" | "plane") && layers.is_empty() && !wheel_open && !phone_here {
+            for vk in 0x25u16..=0x28 {
+                if k.cfg.lookup(&chain, vk).is_some_and(|ts| !ts.is_empty() && !ts.iter().any(|t| matches!(&t.what, What::Key(c) if *c == vk))) {
+                    arrow_mask |= 1 << (vk - 0x25);
+                }
+            }
+        }
+        crate::native_host::set_suppress_arrows(arrow_mask);
         // Native mouse buttons: the game's keyboard device doesn't see them, so the mod
         // presses their codes for it.
         // Extended keys (arrows, Page Up / Down, Home, End, Insert, Delete) with a native
@@ -2871,15 +2959,13 @@ mod game {
         // where the host's code is right this is the same key down twice, which changes
         // nothing.
         for &c in &held {
-            if matches!(c, 0x21..=0x28 | 0x2D | 0x2E) && k.cfg.keybind.iter().any(|(_, kc)| *kc == c) {
+            if matches!(c, 0x21..=0x28 | 0x2D | 0x2E)
+                && !crate::native_host::arrow_suppressed(u32::from(c))
+                && k.cfg.keybind.iter().any(|(_, kc)| *kc == c)
+            {
                 virt.push(c);
             }
         }
-        // Not while a layer that is on binds the button itself (the radio menu's clicks don't
-        // also shoot or aim).
-        // Nor while the weapon wheel is open (and a moment after its key is let go): its clicks
-        // pick items, they don't also shoot or aim behind it.
-        let wheel_open = wheel_key || now.saturating_sub(k.wheel_key_ms) < 300;
         // [melee] only adds to the native left button (its other actions: photos, minigames, the gym).
         let layer_binds = |c: u16| layers.iter().any(|n| n != "melee" && k.cfg.binds_in(n, c)) || (wheel_open && k.cfg.binds_in("wheel", c));
         // The open pressure meter at zero: a held button that natively presses a pressure action is
