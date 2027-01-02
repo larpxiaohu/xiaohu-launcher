@@ -10199,6 +10199,7 @@ impl<'a> Lower<'a> {
             None => a,
         };
         let ri = self.s.m.bin(c, Bin::LShr, at, four);
+        let ri = self.row_within(ri);
         let r = self.s.op(
             c,
             "cbufferLoadLegacy.i32",

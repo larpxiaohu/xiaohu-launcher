@@ -1134,6 +1134,10 @@ impl Shader {
                 self.forget_barycentrics();
             }
         }
+        // (A cure, so without the clean-up as well. It changes nothing of what the code uses.)
+        if super::radeon::bare_halves() {
+            self.m.bare_halves();
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

@@ -1463,7 +1463,14 @@ struct Programs {
 
 /// The pass that notes where breakable glass is see-through, before it is drawn. On AMD's cards it brings the driver down or stops the card for good: seen
 /// on RX 6000 and 9000. Our classic engine leaves it out on RX 7000 too. Car windows may look darker without. (From NOTICE#04, GPL-3.0-or-later: VGLALALA.)
+/// An RX 9060 XT's driver (32.0.32031.5009) makes all of its pipelines without a complaint now, but nobody has seen it draw one: `XIAOHU_NATIVE_RADEON_GLASS=1`
+/// (off by default) draws it on an RX 9000.
 const GLASS: u64 = 0xcad3_ecfd_cdcf_2a7d;
+
+fn draws_glass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_GLASS"))
+}
 
 /// A pixel program drawn when glass breaks. An RTX 50 can stop for good at it (0x887a0006), when a car crashes or a window is shot: another project's
 /// finding on two RTX 5080 (`native/NOTICE.md`), not seen by us. In five players' records it comes in the same frame as two more programs for sprites with
@@ -1487,10 +1494,26 @@ fn leaves_glass_out(arch: super::arch::Arch, wine: bool, asked: bool) -> bool {
     asked && !wine && arch == super::arch::Arch::Blackwell
 }
 
-/// The same pass for the glass of car lamps. With it the lamps sparkle on Radeons; the glass itself is drawn by other programs and stays.
+/// The same pass for the glass of car lamps. With it the lamps sparkle on Radeons; the glass itself is drawn by other programs and stays. On an RX 9000 that
+/// was the compiler, which lost half of the movement of all glass on its way to the upscaler (`emit/bitcode/opt/halves.rs`): without that fault they are
+/// still, and with the pass they have their reflections and their frosted plastic.
 const LAMP_GLASS: u64 = 0x3f1c_61d9_54b4_6f31;
-/// A mesh program over which RX 9000 cards were lost. (These two as in our classic engine.)
+/// A mesh program over which RX 9000 cards were lost. (These two as in our classic engine.) An RX 9060 XT draws it since a computed row of a root constant
+/// buffer is held to the buffer (`emit/lower/radeon.rs`, `row_within`).
 const LOSES_RX_9000: u64 = 0x06a8_af4c_9121_76a2;
+
+/// `XIAOHU_NATIVE_RADEON_LEAVE_OUT=1` (off by default): an RX 9000 goes without [`LAMP_GLASS`] and [`LOSES_RX_9000`] as the other Radeons do. So it does
+/// where its programs are made without the cures that let it draw them (`XIAOHU_NATIVE_RADEON_CURES=0`).
+fn leave_out_more() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_LEAVE_OUT") || !xiaohu_native_core::switch::default_on("XIAOHU_NATIVE_RADEON_CURES"))
+}
+
+/// Without `XIAOHU_NATIVE_RADEON_BARE_HALVES=1`, [`LAMP_GLASS`] stays left out so lamps do not tremble on cards where the half-mask cure is off.
+fn leave_out_lamps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leave_out_more() || !xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_BARE_HALVES"))
+}
 
 /// The mesh program of cables. The engine asks for conservative rasterization in one of its pipelines, and RX 6000 and RX 7000 cards are lost in its draws.
 const CABLES: u64 = 0x38ad_582f_523f_d7cf;
@@ -1532,15 +1555,16 @@ fn not_conservative_with(mesh: Option<u64>, card: Option<Radeon>, wine: bool, as
 /// Whether the renderer's card goes without the program `hash`. `rx_9000`: it is one of those for sure. (Under Windows AMD's own driver has trouble with
 /// all three; under Wine there is another, and there the glass alone, which RX 7000 cards draw.)
 fn left_out(hash: u64, card: Option<Radeon>, rx_9000: bool, wine: bool) -> bool {
-    left_out_with(hash, card, rx_9000, wine, false)
+    left_out_with(hash, card, rx_9000, wine, false, false)
 }
 
-/// As [`left_out`], with `seats` (`XIAOHU_NATIVE_RADEON_SKIP_SEATS`) leaving out [`STADIUM_SEATS`] on RX 7000 under Windows.
-fn left_out_with(hash: u64, card: Option<Radeon>, rx_9000: bool, wine: bool, seats: bool) -> bool {
+/// As [`left_out`], with `seats` (`XIAOHU_NATIVE_RADEON_SKIP_SEATS`) leaving out [`STADIUM_SEATS`] on RX 7000 under Windows,
+/// and `more` ([`leave_out_more`]) what an RX 9000 draws now.
+fn left_out_with(hash: u64, card: Option<Radeon>, rx_9000: bool, wine: bool, seats: bool, more: bool) -> bool {
     match hash {
         GLASS => card.is_some() && (!wine || card != Some(Radeon::Rdna3)),
-        LAMP_GLASS => card.is_some() && !wine,
-        LOSES_RX_9000 => rx_9000 && !wine,
+        LAMP_GLASS => card.is_some() && (!rx_9000 || more) && !wine,
+        LOSES_RX_9000 => rx_9000 && more && !wine,
         STADIUM_SEATS => seats && card == Some(Radeon::Rdna3) && !wine,
         _ => false,
     }
@@ -1839,7 +1863,12 @@ impl Recipe {
     /// See [`left_out`].
     fn is_left_out(&self) -> bool {
         let goes_without = |hash| {
-            left_out_with(hash, card::radeon(), card::rx_9000(), crate::panels::on_wine(), skip_seats()) || hash == BREAKING_GLASS && goes_without_breaking_glass()
+            if hash == GLASS && card::rx_9000() && !crate::panels::on_wine() && draws_glass() {
+                return false;
+            }
+            left_out_with(hash, card::radeon(), card::rx_9000(), crate::panels::on_wine(), skip_seats(), leave_out_more())
+                || hash == LAMP_GLASS && card::radeon().is_some() && !crate::panels::on_wine() && leave_out_lamps()
+                || hash == BREAKING_GLASS && goes_without_breaking_glass()
         };
         goes_without(self.programs.first.hash) || matches!(&self.programs.pixel, Pixel::Of(p) if goes_without(p.hash))
     }
@@ -2315,7 +2344,9 @@ pub(crate) mod tests {
     fn some_of_amds_cards_go_without_the_pass_for_glass() {
         let of = |hash| [Some(Radeon::Rdna2), Some(Radeon::Later), Some(Radeon::Rdna3), None].map(|card| left_out(hash, card, false, false));
         assert_eq!((of(GLASS), of(LAMP_GLASS), of(GLASS + 1)), ([true, true, true, false], [true, true, true, false], [false; 4]));
-        assert_eq!([false, true].map(|rx_9000| left_out(LOSES_RX_9000, Some(Radeon::Later), rx_9000, false)), [false, true]);
+        let rx_9000 = |hash, more| left_out_with(hash, Some(Radeon::Later), true, false, false, more);
+        assert_eq!([GLASS, LAMP_GLASS, LOSES_RX_9000].map(|hash| [false, true].map(|more| rx_9000(hash, more))), [[true, true], [false, true], [false, true]]);
+        assert!(!left_out_with(LOSES_RX_9000, Some(Radeon::Later), false, false, false, true));
         assert_eq!([GLASS, LAMP_GLASS, LOSES_RX_9000].map(|hash| left_out(hash, Some(Radeon::Later), true, true)), [true, false, false]);
         assert_eq!([Some(Radeon::Rdna2), Some(Radeon::Rdna3), None].map(|card| left_out(GLASS, card, false, true)), [true, false, false]);
     }
@@ -2336,9 +2367,9 @@ pub(crate) mod tests {
         assert_eq!(cards.map(|c| not_conservative_with(Some(CABLES_SHADOW), c, false, true, false)), [false; 4]);
         assert!(!not_conservative_with(Some(CABLES_SHADOW), Some(Radeon::Rdna2), true, true, true));
         assert!(!not_conservative_with(Some(CABLES_SHADOW), Some(Radeon::Rdna3), false, false, true));
-        assert_eq!(cards.map(|c| left_out_with(STADIUM_SEATS, c, false, false, true)), [false, true, false, false]);
-        assert!(!left_out_with(STADIUM_SEATS, Some(Radeon::Rdna3), false, false, false));
-        assert!(!left_out_with(STADIUM_SEATS, Some(Radeon::Rdna3), false, true, true));
+        assert_eq!(cards.map(|c| left_out_with(STADIUM_SEATS, c, false, false, true, false)), [false, true, false, false]);
+        assert!(!left_out_with(STADIUM_SEATS, Some(Radeon::Rdna3), false, false, false, false));
+        assert!(!left_out_with(STADIUM_SEATS, Some(Radeon::Rdna3), false, true, true, false));
     }
 
     #[test]
