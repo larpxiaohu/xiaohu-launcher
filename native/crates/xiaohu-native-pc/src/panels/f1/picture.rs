@@ -57,6 +57,17 @@ const PRO: &str = "pro";
 /// set by another preset, beta rows, sharpening, LOD bias and ray-traced local/sun shadows untouched.
 const PHOTO: &str = "photo";
 
+/// What "Max" and [`PRO`] add on top of their picture and that costs them no frames: the title's sharper textures and the textures filtered at 16x, the two
+/// rows the Photographic preset brings for free too ([`photo_by_memory`]). Every other preset leaves these to the player.
+const CLEARER: [Set; 2] = [Set::Opt("sharper_textures", "on"), Set::Start("XIAOHU_NATIVE_ANISO", "16")];
+
+/// [`CLEARER`] for the presets it is meant for (`name`): "max", [`PRO`], and [`PHOTO`] too (under 10 GB it is `Max`, and it brings these rows from 10 GB on).
+fn clearer(name: &str, sets: &mut Vec<Set>) {
+    if name == "max" || name == PRO || name == PHOTO {
+        sets.extend(CLEARER);
+    }
+}
+
 /// What [`PRO`] raises above Series X's own, where rays are on: that console has its light at medium and its reflections at low. (Not at ultra: nobody has
 /// measured that, and light at ultra is said to turn fog outside white.)
 const FINER: [(&str, &str); 2] = [("global_illumination_quality", "high"), ("reflection_quality", "high")];
@@ -223,6 +234,7 @@ impl Preset {
         let memory = crate::render::card_memory();
         let memory = if memory > 0 { memory } else { crate::render::card_memory_to_be() };
         let mut sets = self.sets_for(screen, small_card, below_16gb(memory));
+        clearer(name, &mut sets);
         let most = (name == PRO).then(|| rig::pixels_like_a_pro(&crate::render::card_name().unwrap_or_default(), memory));
         if let Some(most) = most {
             like_a_pro(&mut sets, screen, small_card, most);
@@ -748,13 +760,14 @@ mod tests {
         for (card, mib, radeon) in [("NVIDIA GeForce RTX 3080", 10_240, false), ("NVIDIA GeForce RTX 4060", 8_188, false), ("AMD Radeon RX 9070 XT", 16_304, true)] {
             assert_eq!(of(card, mib, radeon), (false, false, false), "{card}");
         }
-        // The rows and their steps are there. Shadows by rays, sharpening, the frame rate, generated pictures and Ray Reconstruction are the player's.
+        // The rows and their steps are there. Shadows by rays, the frame rate, generated pictures and Ray Reconstruction are the player's. (The sharpening comes
+        // from [`CLEARER`], which names `upscaler_sharpening` for "Max" and [`PRO`] alike, and is not of what is raised here.)
         let rows = &super::super::base::settings::SETTINGS;
         for (key, text) in FINER.into_iter().chain([STRUCTURES]) {
             assert!(rows.iter().any(|row| row.key == key && row.choices.iter().any(|c| c.text == text)), "{key} = {text}");
         }
         assert!(SHADOWS.into_iter().all(|key| rows.iter().any(|row| row.key == key)));
-        let theirs = ["rt_directional_shadows", "rt_local_shadows", "upscaler_sharpening", "frame_rate", "frame_generation"];
+        let theirs = ["rt_directional_shadows", "rt_local_shadows", "frame_rate", "frame_generation"];
         assert!(!FINER.iter().map(|(key, _)| *key).chain(SHADOWS).any(|key| theirs.contains(&key)));
     }
 
@@ -821,6 +834,7 @@ mod tests {
     fn preset_sets(name: &str, mib: u64, radeon: bool) -> Vec<Set> {
         let memory = mib << 20;
         let mut sets = PRESETS.iter().find(|(n, _)| *n == name).unwrap().1.sets_for(None, false, below_16gb(memory));
+        clearer(name, &mut sets);
         four_k_by_memory(&mut sets, memory);
         whole_textures_by_memory(&mut sets, memory);
         if radeon {
@@ -905,6 +919,32 @@ mod tests {
                     Set::Start(var, value) => assert!(start_of(var, value).is_some(), "{mib}: {var} = {value}"),
                     Set::Console(_) => {}
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn max_and_like_a_ps5_pro_add_the_clearer_picture_and_no_other_preset() {
+        // (`Photographic` brings them too; its own test checks it.)
+        for name in ["max", PRO] {
+            let sets = preset_sets(name, 12_282, false);
+            assert!(CLEARER.iter().all(|set| sets.contains(set)), "{name}");
+        }
+        // (The rest leave the sharpening and the filtering to the player, as they did.)
+        for (name, _) in PRESETS.iter().filter(|(n, _)| !["max", PRO, PHOTO].contains(n)) {
+            let sets = preset_sets(name, 12_282, false);
+            assert!(!sets.iter().any(|set| CLEARER.contains(set)), "{name}");
+        }
+        // Every row it names is one the menu has, with that text.
+        let rows = &super::super::base::settings::SETTINGS;
+        for set in CLEARER {
+            match set {
+                Set::Opt(key, text) => {
+                    let def = rows.iter().find(|row| row.key == key).unwrap_or_else(|| panic!("{key} has no row"));
+                    assert!(super::super::parse(def, text).is_some(), "{key} = {text}");
+                }
+                Set::Start(var, value) => assert!(start_of(var, value).is_some(), "{var} = {value}"),
+                Set::Console(_) => panic!("no console of its own: {set:?}"),
             }
         }
     }
