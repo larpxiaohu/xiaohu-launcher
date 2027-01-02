@@ -86,7 +86,7 @@ const AT_A_TIME: u64 = 32 << 20;
 /// comes of it).
 fn gently() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_SOFT_MEMORY"))
+    *ON.get_or_init(|| xiaohu_native_core::switch::default_on("XIAOHU_NATIVE_PC_SOFT_MEMORY"))
 }
 
 /// How many buffers for rows stay. `left`: what the PC has of its memory for others.
