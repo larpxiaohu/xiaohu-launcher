@@ -71,7 +71,8 @@ of one table with each other, not with a game started from the launcher.
 What it reads, from `test scene: READY` to the end of the drive, in the 5-second lines of `render::frames` and `host`: the mean
 of the windows' fps, the median / p95 / p99 of their ms a frame (nearest rank), the mean draws/frame, the highest card memory in
 use, and how many lines say `hitch: frame ... took ... ms`. The result is a table on the console and one CSV row per
-configuration in `bench-results\<UTC>\results.csv`; `-DryRun` prints what each configuration would change and launch.
+configuration in `bench-results\<UTC>\results.csv`; `-DryRun` prints what each configuration would change and launch. A row
+is `ok` only when its run reached `test scene: READY` and ended; a run left in the menu has the menu's numbers and is `no scene`.
 
 `scripts\bench-settings.example.json` holds the default and the six groups of rows tagged UNTESTED in `F1_MENU.md` (shadows,
 water, textures and LOD, volumetrics, light, the rest), each group with every one of its rows at its cheapest value.

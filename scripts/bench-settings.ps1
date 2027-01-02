@@ -22,7 +22,8 @@
 #   - the newest log is read from "test scene: READY" on: every 5-second line of render::frames and of host gives fps, ms a
 #     frame and draws/frame; of those windows it takes the mean fps, the median / p95 / p99 of ms a frame (nearest rank), the
 #     mean draws/frame, the highest card memory in use and how many lines say "hitch: frame ... took ... ms".
-#   - one row per configuration goes to bench-results\<UTC>\results.csv, and the whole table to the console.
+#   - one row per configuration goes to bench-results\<UTC>\results.csv, and the whole table to the console. A row is "ok"
+#     only when its run reached "test scene: READY" and ended; one left in the menu is "no scene".
 #
 # The start is a short form of the launcher's: nothing of the launcher's Settings page goes along, and no folder of FSR or
 # XeSS. So compare the rows of one table with each other, not with a game started from the launcher.
@@ -178,6 +179,15 @@ function Measure-BenchLog([string]$Text) {
     return [pscustomobject]$o
 }
 
+# What the status of a run says: only a run whose log shows the scene ("test scene: READY") and that ended is 'ok'. One left
+# in the menu has the menu's numbers, which measure nothing of the scene.
+function Get-BenchStatus($Measured, [bool]$Ended) {
+    if (-not $Measured.Windows) { return 'no samples' }
+    if (-not $Measured.Ready) { return 'no scene' }
+    if ($Ended) { return 'ok' }
+    return 'timeout'
+}
+
 # Starts Native as the launcher does, with the bench scene: of the switches of Classic it keeps none (XIAOHU_NATIVE_* goes on,
 # for tests), and $Vars of the configuration goes last.
 function New-BenchStart([string]$Exe, [string]$GameExe, [string]$Scene, [string]$NativeData, [string]$GameFolder, [string]$InputScript, [string]$Repo, [hashtable]$Vars) {
@@ -243,11 +253,12 @@ function Stop-BenchRun([datetime]$Since) {
     }
 }
 
-# The logs of Native's logs folder written at or after $Since, oldest first. (A run that reloads the title goes on in a second
-# file, "<name>-again2.log", so a run is read as all of them together and not as the newest alone.)
+# The logs of Native's logs folder made at or after $Since, oldest first. (A run that reloads the title goes on in a second
+# file, "<name>-again2.log", so a run is read as all of them together and not as the newest alone. When they were made,
+# not when they were last written: the log of the run before is not this run's, however close its last write is.)
 function Get-BenchLogs([string]$LogsDir, [datetime]$Since) {
     $files = @(Get-ChildItem -LiteralPath $LogsDir -File -Filter 'native-*.log' -ErrorAction SilentlyContinue |
-        Where-Object { $_.LastWriteTime -ge $Since.AddSeconds(-5) } | Sort-Object LastWriteTime)
+        Where-Object { $_.CreationTime -ge $Since } | Sort-Object LastWriteTime)
     Write-Output -NoEnumerate @($files | ForEach-Object { $_.FullName })
 }
 
@@ -416,11 +427,7 @@ foreach ($c in $configs) {
             $row.vram_peak_mb = "$($m.VramPeakMB)"
             $row.hitches = "$($m.Hitches)"
             $row.windows = $m.Windows
-            if (-not $status) {
-                if (-not $m.Windows) { $status = 'no samples' }
-                elseif ($ended) { $status = 'ok' }
-                else { $status = 'timeout' }
-            }
+            if (-not $status) { $status = Get-BenchStatus $m $ended }
         } elseif (-not $status) {
             $status = 'no log'
         }

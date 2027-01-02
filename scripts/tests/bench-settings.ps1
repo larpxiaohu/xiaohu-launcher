@@ -87,6 +87,26 @@ Say ($hostOnly.Windows -eq 2 -and [Math]::Abs($hostOnly.MsMedian - 20.1) -lt 0.0
 $empty = Measure-BenchLog 'nothing to see here'
 Say ($empty.Windows -eq 0 -and $null -eq $empty.FpsMean) 'a log without a window gives no numbers'
 
+# The status of a run: a log left in the menu has windows, and is no measure of the scene.
+$menu = Measure-BenchLog ((@('render::frames: 1000.0 fps, 1.0 ms a frame, the longest 1.1 ms; 1000 fps with generated ones; 1700 of 11242 MiB on the card, 10 beside it') * 3) -join "`n")
+Say ((-not $menu.Ready) -and ((Get-BenchStatus $menu $true) -ceq 'no scene')) "a run that never reached the scene is not ok ($(Get-BenchStatus $menu $true))"
+Say (((Get-BenchStatus $m $true) -ceq 'ok') -and ((Get-BenchStatus $m $false) -ceq 'timeout')) 'a run that reached the scene and ended is ok, one that did not end is a timeout'
+Say ((Get-BenchStatus $empty $true) -ceq 'no samples') 'a run without a window has no samples'
+
+# Only the logs made after the run began are its own: a log of the run before is left out however close its last write is.
+$logsDir = Join-Path ([IO.Path]::GetTempPath()) ("bench-logs-test-{0}-{1}" -f $PID, ([guid]::NewGuid().ToString('N').Substring(0, 6)))
+[void][IO.Directory]::CreateDirectory($logsDir)
+try {
+    [IO.File]::WriteAllText((Join-Path $logsDir 'native-1-game.log'), 'the run before')
+    Start-Sleep -Milliseconds 50
+    $since = Get-Date
+    [IO.File]::WriteAllText((Join-Path $logsDir 'native-2-game.log'), 'this run')
+    $got = @(Get-BenchLogs $logsDir $since | ForEach-Object { Split-Path $_ -Leaf })
+    Say ($got.Count -eq 1 -and $got[0] -ceq 'native-2-game.log') "only the log made after the run began is read ($($got -join ', '))"
+} finally {
+    if ([IO.Directory]::Exists($logsDir)) { [IO.Directory]::Delete($logsDir, $true) }
+}
+
 # 4. -DryRun: it prints every configuration and writes nothing
 $psExe = (Get-Process -Id $PID).Path
 $before = @(Get-ChildItem -LiteralPath (Join-Path $repo 'bench-results') -ErrorAction SilentlyContinue).Count
