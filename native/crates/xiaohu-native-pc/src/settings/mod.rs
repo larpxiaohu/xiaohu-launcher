@@ -344,9 +344,14 @@ fn lamps_not_by_classic_of(raw: Option<&str>) -> bool {
 
 /// `XIAOHU_NATIVE_LAMP_STRUCTURES`: `1` shows the lamps' own structures for rays to the programs, `0` never (`render/views.rs`).
 const LAMP_STRUCTURES: &str = "XIAOHU_NATIVE_LAMP_STRUCTURES";
-/// `XIAOHU_NATIVE_LAMPS_BY_SETTING=1` (off by itself; after pull request 32, where it was so without a word): [`LAMPS`] above `low` is enough to have them
-/// shown, on an NVIDIA card, and what was chosen in Classic alone counts here then. Off until a run with lamps behind walls has shown the shadows.
+/// `XIAOHU_NATIVE_LAMPS_BY_SETTING` (on by itself since 2 Jan 2027, `=0` turns it off; before that, after pull request 32, it was off by itself): [`LAMPS`] above `low` is enough to have them
+/// shown, on an NVIDIA card, and what was chosen in Classic alone counts here then. The first run that shows lamps behind walls is what says whether it holds.
 const LAMPS_BY_SETTING: &str = "XIAOHU_NATIVE_LAMPS_BY_SETTING";
+
+/// Whether `LAMPS_BY_SETTING` is on, from the switch's raw value already read: unset is on ([`xiaohu_native_core::switch::default_on_in`]).
+fn lamps_by_setting_of(raw: Option<&std::ffi::OsStr>) -> bool {
+    xiaohu_native_core::switch::default_on_in(LAMPS_BY_SETTING, raw)
+}
 
 /// Whether the settings that count have lamps with structures of their own: [`LAMPS`] above `low`, and rays, without which the engine builds none.
 fn lamps_above_low(opts: &[Opt]) -> bool {
@@ -835,11 +840,11 @@ pub fn load(path: PathBuf) {
     }
     // (Not asked of the views here: there is no card yet, and what they answer first holds for the run.)
     let lamps_own = std::env::var_os(LAMP_STRUCTURES).is_some().then(|| xiaohu_native_core::switch::on(LAMP_STRUCTURES));
-    let (lamps_by_setting, lamps_above) = (xiaohu_native_core::switch::on(LAMPS_BY_SETTING), lamps_above_low(&opts));
+    let (lamps_by_setting, lamps_above) = (lamps_by_setting_of(std::env::var_os(LAMPS_BY_SETTING).as_deref()), lamps_above_low(&opts));
     let lamps_asked = lamps_own.is_none() && lamps_by_setting && lamps_above;
     crate::render::views::lamps_by_setting(lamps_asked);
     if lamps_asked {
-        tracing::info!("settings: {LAMPS} is above low: on an NVIDIA card the lamps' own structures for rays are shown to the programs ({LAMPS_BY_SETTING}=1; {LAMP_STRUCTURES}=0: not)");
+        tracing::info!("settings: {LAMPS} is above low: on an NVIDIA card the lamps' own structures for rays are shown to the programs ({LAMPS_BY_SETTING}=0: not; {LAMP_STRUCTURES}=0: not)");
     }
     // (Which cards there are is asked only where it matters.)
     if !lamps_will_be_shown(lamps_own, lamps_by_setting, lamps_above, lamps_asked && is_for_an_nvidia(&opts)) {
@@ -3062,7 +3067,7 @@ mod tests {
         let mut all = opts("");
         opt(&mut all, "rt_directional_shadows").classic = high;
         assert!(!lamps_above_low(&all));
-        // Off by itself: without a word of either switch nothing is shown, whatever the settings and the card.
+        // Without a word of either switch: nothing is shown until the switch that reads the settings asks for it.
         assert!(!lamps_will_be_shown(None, false, true, true));
         // Asked for: only with such lamps, and only where an NVIDIA card draws.
         assert!(lamps_will_be_shown(None, true, true, true));
@@ -3070,6 +3075,19 @@ mod tests {
         // The older switch's own word goes first, either way, as before.
         assert!(lamps_will_be_shown(Some(true), false, false, false) && !lamps_will_be_shown(Some(false), true, true, true));
         assert!(is_nvidia("NVIDIA GeForce RTX 4070") && is_nvidia(" geforce gtx 1660 ") && !is_nvidia("AMD Radeon RX 6800 XT") && !is_nvidia("Intel(R) Arc(TM) A770"));
+    }
+
+    /// `LAMPS_BY_SETTING` is on by itself: the settings and an NVIDIA card alone ask for it, and `=0` (its off word) turns it off.
+    #[test]
+    fn lamps_by_setting_is_on_by_itself_unless_turned_off() {
+        use std::ffi::OsStr;
+        assert!(lamps_by_setting_of(None), "unset: on");
+        for on in ["1", "on", "true", " 1 "] {
+            assert!(lamps_by_setting_of(Some(OsStr::new(on))), "{on:?}");
+        }
+        for off in ["0", "off", "false", "no", "", " 0 "] {
+            assert!(!lamps_by_setting_of(Some(OsStr::new(off))), "{off:?}");
+        }
     }
 
     #[test]

@@ -263,7 +263,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
-| Crisp shadows | menu `crisp_shadows` | next start (`XIAOHU_NATIVE_CRISP_SHADOWS`, `engine/crisp_shadows.rs`, `settings/mod.rs`); off by default, visible outside Expert too. Coordinates High sun shadow map size by free card memory (4096 on 16 GB+, 3072 on 10–12 GB, capped at 2048 under 10 GB / UMA / 8 GB mode / tight VRAM / `rt_directional_shadows` > Low, title's own on <= 6 GB), cascade reach lambda, full-res every-pixel CSM, no cascade-0 bubble, `shadow_soft_shadows = low` unless chosen by hand, near edge sharpness, and 4th cascade with rays off |
+| Crisp shadows | menu `crisp_shadows` | next start (`XIAOHU_NATIVE_CRISP_SHADOWS`, `engine/crisp_shadows.rs`, `settings/mod.rs`); on by itself since 2 Jan 2027 (`=0` or the row Off turns all of it off; a safe start leaves it out), visible outside Expert too. Coordinates High sun shadow map size by free card memory (4096 on 16 GB+, 3072 on 10–12 GB, capped at 2048 under 10 GB / UMA / 8 GB mode / tight VRAM / `rt_directional_shadows` > Low, title's own on <= 6 GB), cascade reach lambda, full-res every-pixel CSM, no cascade-0 bubble, `shadow_soft_shadows = low` unless chosen by hand, near edge sharpness, and 4th cascade with rays off |
 
 ### Ray-traced shadows
 

@@ -126,8 +126,9 @@ fn says_lamp_rays() -> bool {
 /// Whether views of structures for rays in the heap show them, with the mark: `XIAOHU_NATIVE_LAMP_STRUCTURES=1` (off by itself). Without it the lamps that
 /// "Ray-traced local shadows" above Low gives structures of their own shine through walls, and what is built for them is built for nothing.
 ///
-/// Without a word of that switch's own they are shown where the player's settings ask for such lamps and `XIAOHU_NATIVE_LAMPS_BY_SETTING=1` says that this
-/// is enough ([`lamps_by_setting`]; after pull request 32, where that was so by itself): on an NVIDIA card alone, by the number of the card that draws. A
+/// Without a word of that switch's own they are shown where the player's settings ask for such lamps and `XIAOHU_NATIVE_LAMPS_BY_SETTING` says that this
+/// is enough ([`lamps_by_setting`]; on by itself since 2 Jan 2027, `=0` turns it off; after pull request 32 it was off by itself, and before that so
+/// without a word): on an NVIDIA card alone, by the number of the card that draws. A
 /// mark left standing over memory nothing was built in can stop an RX 6000 for good ([`Traced`]), and no run has shown them on any card yet.
 pub(crate) fn shows_lamp_structures() -> bool {
     static SHOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3454,7 +3455,7 @@ mod tests {
         assert!(!lamps_shown(None, false, true), "nobody asked");
         assert!(!lamps_shown(Some(false), true, true), "its own word leaves them out");
         assert!(lamps_shown(Some(true), false, false), "its own word shows them, as before");
-        // (Nobody has said anything in this thread's run: off by itself.)
+        // (Nothing has said so in this thread's run: `settings::load` is not run in the tests, and what it says there is kept here.)
         assert!(!LAMPS_BY_SETTING.load(Relaxed));
     }
 

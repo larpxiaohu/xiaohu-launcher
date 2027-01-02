@@ -1308,10 +1308,14 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
 }
 
 #[test]
-fn crisp_shadows_row_is_ready_defaults_off_and_localized_in_all_twelve_locales() {
+fn crisp_shadows_row_is_ready_on_by_itself_and_localized_in_all_twelve_locales() {
     let i = extra::start("crisp_shadows").expect("crisp_shadows row");
     let row = &extra::STARTS[i];
     assert_eq!((row.first, row.values[0].0, row.values[1].0), (Some(crate::engine::crisp_shadows::SWITCH), "0", "1"));
+    // On by itself: the row shows the value it is by itself, `1`, where nobody chose (and its Off is written to the menu's file).
+    assert!(base::begin::BY_THEMSELVES.contains(&"crisp_shadows"));
+    assert_eq!(base::begin::value_by_itself("crisp_shadows"), "1");
+    assert_eq!(row.values.last().unwrap().0, base::begin::value_by_itself("crisp_shadows"));
     assert!(extra::from_next_start(row.key));
     assert!(base::begin::has(row.key) && base::ready::start(row.key));
     let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");

@@ -429,7 +429,8 @@ pub(crate) static BEATS_EVEN: Part = Part::new("beats_even", "XIAOHU_NATIVE_PC_B
 /// What rests goes on resting along houses: the title's number of how far indoors the camera is slides there, outdoors, and counted as another room ([`super::probe_rest`],
 /// `Rooms`). For the light caches and for the fog. Not by itself until a run has shown what it is worth, and films that the light is there at a tunnel's mouth.
 pub(crate) static REST_BY_ROOMS: Part = Part::new("rest_by_rooms", "XIAOHU_NATIVE_PC_REST_BY_ROOMS", When::Never);
-/// The sun's shadows near the eye have sharper edges ([`super::shadow_sharpness`]). It is seen, so never by itself.
+/// The sun's shadows near the eye have sharper edges ([`super::shadow_sharpness`]). It is seen, so never by itself; Crisp shadows, on by itself since
+/// 2 Jan 2027, turns it on at 30 (`crisp_shadows::wants_shadow_sharpness`).
 pub(crate) static SHADOW_SHARPNESS: Part = Part::new("shadow_sharpness", "XIAOHU_NATIVE_SHADOW_SHARPNESS", When::Never);
 /// Sun maps wider than High's 2048 points keep High's depth bias, against rings of shadow in low sun ([`super::sun_bias`]). It is seen, so never by itself.
 /// (Not among those that take turns: the title works the bias out when settings are applied, not in every frame.)

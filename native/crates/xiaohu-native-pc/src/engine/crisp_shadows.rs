@@ -1,5 +1,7 @@
-//! Player-facing "Crisp shadows" for the sun (`XIAOHU_NATIVE_CRISP_SHADOWS=1`, F1 > Shadows > Crisp shadows;
-//! off by default, title build 1.0.2.1 only). Off, not one byte of the title changes.
+//! Player-facing "Crisp shadows" for the sun (`XIAOHU_NATIVE_CRISP_SHADOWS`, F1 > Shadows > Crisp shadows;
+//! **on by itself** since 2 Jan 2027, title build 1.0.2.1 only). `=0` or the row Off turns all of it off, and then not
+//! one byte of the title changes. The menu row Off is given as `=0` at the start (`panels/f1/base/begin.rs`, `early`),
+//! and a safe start leaves it out (`safe_start.rs`).
 //!
 //! Coordinates the title's directional sun shadow map settings for the card's memory and for whether ray
 //! tracing is on or off, without overriding any setting the player chose by hand:
@@ -16,7 +18,7 @@
 //! - **Every pixel** ([`CHEQUERED`]): stops the title evaluating CSM on every second pixel (checkerboard) on
 //!   beaches, coast roads and motorways, which looks grainy under DLSS/FSR.
 //! - **No tight cascade-0 bubble** ([`BUBBLE`]): stops shrinking the first cascade to a ~4 m bubble around the player.
-//! - **Narrower sun edge** (`engine/shadow_sharpness.rs`): 30% (4x narrower) at 0 ms / 0 MiB unless set by hand.
+//! - **Narrower sun edge** (`engine/shadow_sharpness.rs`): 30% (`100^0.30`, about 2x narrower) at 0 ms / 0 MiB unless set by hand.
 //! - **Soft shadow filter** (`settings/mod.rs`): holds `shadow_soft_shadows = low` unless chosen by hand or `= own`.
 //! - **Fourth cascade without ray tracing** (`engine/small.rs`): unlocks the 4th cascade (~160 m vs ~40 m) using
 //!   the already-allocated 4th atlas slice (0 MiB extra VRAM) when ray tracing is off.
@@ -33,7 +35,7 @@ use xiaohu_native_loader::DetourError;
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
-/// Master bundle switch (F1 > Shadows > Crisp shadows; off by default).
+/// Master bundle switch (F1 > Shadows > Crisp shadows; on by itself, `=0` or an off word turns all of it off).
 pub(crate) const SWITCH: &str = "XIAOHU_NATIVE_CRISP_SHADOWS";
 /// Optional override for High-tier sun map width: `2048`, `3072`, `4096`, or `game`/`0`.
 pub(crate) const DETAIL_SWITCH: &str = "XIAOHU_NATIVE_SUN_SHADOW_DETAIL";
@@ -121,9 +123,14 @@ static PATCHED_SUN_SIZES: AtomicBool = AtomicBool::new(false);
 static PATCHED_HALF: AtomicBool = AtomicBool::new(false);
 static PATCHED_SPLITS: AtomicBool = AtomicBool::new(false);
 
-/// Whether the master "Crisp shadows" switch is on in this process (off by default).
+/// Whether the master "Crisp shadows" switch is on in this process (on by itself: off only where the switch says so).
 pub(crate) fn enabled() -> bool {
-    xiaohu_native_core::switch::on(SWITCH)
+    enabled_of(std::env::var_os(SWITCH).as_deref())
+}
+
+/// [`enabled`] from the switch's raw value already read: unset is on ([`xiaohu_native_core::switch::default_on_in`]).
+fn enabled_of(value: Option<&std::ffi::OsStr>) -> bool {
+    xiaohu_native_core::switch::default_on_in(SWITCH, value)
 }
 
 /// Whether Crisp shadows asks `shadow_sharpness.rs` to narrow the sun's near edge (zero GPU/VRAM cost).
@@ -516,7 +523,7 @@ unsafe fn apply_all(base: usize, items: &[PatchItem]) -> Result<(), DetourError>
 }
 
 /// Installs Crisp shadows sun-shadow hooks when requested on retail build 1.0.2.1.
-/// Off by default: touches zero bytes of the title unless requested.
+/// On by itself: touches zero bytes of the title where the switch says off.
 ///
 /// # Safety
 /// `base` is the mapped title image of [`crate::title::BUILD`], never unmapped; no title thread runs yet.
@@ -637,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn off_by_default_changes_nothing() {
+    fn turned_off_changes_nothing() {
         let mut input = base_input(16_384);
         input.crisp = false;
         let p = plan(input);
@@ -645,6 +652,21 @@ mod tests {
         assert_eq!(p.sun_sizes, None);
         assert_eq!(p.lambda, None);
         assert!(!p.no_half_res && !p.no_bubble && !p.no_chequered);
+    }
+
+    /// The switch is on by itself: nobody has to ask for it, and `=0` (its off word) is what turns it off.
+    #[test]
+    fn on_by_itself_unless_the_switch_says_off() {
+        use std::ffi::OsStr;
+        assert!(enabled_of(None), "unset: on");
+        for on in ["1", "on", "true", " 1 "] {
+            assert!(enabled_of(Some(OsStr::new(on))), "{on:?}");
+        }
+        for off in ["0", "off", "false", "no", "", " 0 "] {
+            assert!(!enabled_of(Some(OsStr::new(off))), "{off:?}");
+        }
+        // What the switch is on by itself asks: 2048 + lambda 0.78 + full-res, every pixel, no bubble (no override crosses it).
+        assert!(plan(base_input(16_384)).no_half_res);
     }
 
     #[test]
