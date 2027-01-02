@@ -38,9 +38,12 @@ pub const NO_BOXES: u32 = 1 << 10;
 /// On the cards after the RX 6000: the moving bodies of people without the test an RX 7000's compiler is reported to take the wrong side of ([`folds_search`]).
 /// Off unless asked for: no Radeon has run it here.
 pub const PEOPLE: u32 = 1 << 11;
+/// The halves of a word are widened without a mask of the low 16 bits (`bitcode/opt/halves.rs`). Proven on an RX 9060 XT (gfx1200, driver 32.0.32031.5009);
+/// off unless asked for until confirmed on other RX 9000 / RX 7000 parts (e.g. 9070 XT, 7900 XTX).
+pub const BARE_HALVES: u32 = 1 << 12;
 
 /// Each with its switch's name.
-pub const GROUPS: [(u32, &str); 12] = [
+pub const GROUPS: [(u32, &str); 13] = [
     (CURES, "XIAOHU_NATIVE_RADEON_CURES"),
     (JOINS, "XIAOHU_NATIVE_RADEON_JOINS"),
     (TAILS, "XIAOHU_NATIVE_RADEON_TAILS"),
@@ -53,10 +56,11 @@ pub const GROUPS: [(u32, &str); 12] = [
     (KILLS, "XIAOHU_NATIVE_RADEON_KILLS_GO_ON"),
     (NO_BOXES, "XIAOHU_NATIVE_RADEON_NO_BOXES"),
     (PEOPLE, "XIAOHU_NATIVE_RADEON_PEOPLE"),
+    (BARE_HALVES, "XIAOHU_NATIVE_RADEON_BARE_HALVES"),
 ];
 pub const ALL: u32 = (1 << GROUPS.len()) - 1;
 /// Those that are on where nothing is asked, but on an RX 9000 ([`usual`]).
-pub const USUAL: u32 = ALL & !(TEST | WAVES | KILLS | NO_BOXES | PEOPLE);
+pub const USUAL: u32 = ALL & !(TEST | WAVES | KILLS | NO_BOXES | PEOPLE | BARE_HALVES);
 
 /// Those that are on where nothing is asked: each kind of card has the form that has run on it, and an RX 7000 the RX 6000's.
 pub const fn usual(rx_9000: bool) -> u32 {
@@ -159,7 +163,7 @@ pub(crate) fn holds_scalar_reads() -> bool {
 
 /// Whether the halves of a word are widened without a mask that says nothing (`bitcode/opt/halves.rs`): an RX 9000's compiler loses one of them over it.
 pub(crate) fn bare_halves() -> bool {
-    rx_9000_has(CURES)
+    has(BARE_HALVES)
 }
 
 /// How far the bodies of people moved since the frame before, for what rays hit. It looks for a record, asks whether it found one, and then asks once more
@@ -227,7 +231,7 @@ mod tests {
         }
         assert!(!with(None, ALL, false, || kills_go_on(some)));
         assert_eq!((usual(false) & (WAVES | KILLS | TEST), usual(true) & (WAVES | KILLS | TEST)), (0, WAVES | KILLS));
-        assert_eq!([false, true].map(|rx_9000| usual(rx_9000) & (NO_BOXES | PEOPLE)), [0; 2], "only when it is asked for");
+        assert_eq!([false, true].map(|rx_9000| usual(rx_9000) & (NO_BOXES | PEOPLE | BARE_HALVES)), [0; 2], "only when it is asked for");
     }
 
     #[test]
@@ -236,5 +240,9 @@ mod tests {
         assert!(!with(Some(Radeon::Later), ALL, false, holds_scalar_reads));
         assert!(!with(Some(Radeon::Later), ALL & !CURES, true, holds_scalar_reads));
         assert!(!with(None, ALL, true, holds_scalar_reads));
+        assert!(with(Some(Radeon::Later), ALL, true, bare_halves));
+        assert!(with(Some(Radeon::Later), ALL, false, bare_halves));
+        assert!(!with(Some(Radeon::Later), ALL & !BARE_HALVES, true, bare_halves));
+        assert!(!with(None, ALL, true, bare_halves));
     }
 }

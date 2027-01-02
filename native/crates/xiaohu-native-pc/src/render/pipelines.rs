@@ -1509,6 +1509,12 @@ fn leave_out_more() -> bool {
     *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_LEAVE_OUT") || !xiaohu_native_core::switch::default_on("XIAOHU_NATIVE_RADEON_CURES"))
 }
 
+/// Without `XIAOHU_NATIVE_RADEON_BARE_HALVES=1`, [`LAMP_GLASS`] stays left out so lamps do not tremble on cards where the half-mask cure is off.
+fn leave_out_lamps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leave_out_more() || !xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_BARE_HALVES"))
+}
+
 /// The mesh program of cables. The engine asks for conservative rasterization in one of its pipelines, and RX 6000 and RX 7000 cards are lost in its draws.
 const CABLES: u64 = 0x38ad_582f_523f_d7cf;
 /// The same cables in the shadows of lamps, drawn with conservative rasterization as well.
@@ -1860,7 +1866,9 @@ impl Recipe {
             if hash == GLASS && card::rx_9000() && !crate::panels::on_wine() && draws_glass() {
                 return false;
             }
-            left_out_with(hash, card::radeon(), card::rx_9000(), crate::panels::on_wine(), skip_seats(), leave_out_more()) || hash == BREAKING_GLASS && goes_without_breaking_glass()
+            left_out_with(hash, card::radeon(), card::rx_9000(), crate::panels::on_wine(), skip_seats(), leave_out_more())
+                || hash == LAMP_GLASS && card::radeon().is_some() && !crate::panels::on_wine() && leave_out_lamps()
+                || hash == BREAKING_GLASS && goes_without_breaking_glass()
         };
         goes_without(self.programs.first.hash) || matches!(&self.programs.pixel, Pixel::Of(p) if goes_without(p.hash))
     }

@@ -4,7 +4,7 @@ Everything here is on by itself for AMD's cards and does nothing for any other: 
 programs are byte for byte what they are without this file. (To see it again: `crates/xiaohu-native-pack/tests/forms.rs`, once before and once after.)
 
 ## Groups, each with a switch
-`0`, `off`, `false` or `no` turns one off, `1` and the like on. All but `TEST`, `NO_BOXES`, `PEOPLE` and `KILLS_GO_ON` are on: they are what Radeons run with in our classic engine. What is
+`0`, `off`, `false` or `no` turns one off, `1` and the like on. All but `TEST`, `NO_BOXES`, `PEOPLE`, `BARE_HALVES` and `KILLS_GO_ON` are on: they are what Radeons run with in our classic engine. What is
 otherwise stands in the word for the kind of card (`amd-64-later-other4`), so the pack is made again with it.
 
 | Switch `XIAOHU_NATIVE_RADEON_...` | What | Where |
@@ -20,6 +20,7 @@ otherwise stands in the word for the kind of card (`amd-64-later-other4`), so th
 | `TEST` (off) | What no Radeon has run: four more programs with rays by the converter, and the light of the frames before by hand | `pack/src/radeon.rs` |
 | `NO_BOXES` (off) | The rays of the programs by hand are told that there are only triangles (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`), as the converter's always are: 53 of the 64 looked for boxes, too. Needs `CURES`; `TEST` goes before it for its four | `pack/build_radeon.rs`, `boxless` |
 | `PEOPLE` (off) | RX 7000 and 9000: in `dd24ff46af3ae6ee` (how people's bodies moved, with rays) a test made twice is made once. AMD's compiler for the RX 7000 is reported to take the wrong side of the second | `emit/bitcode/opt/people.rs` |
+| `BARE_HALVES` (off) | Halves of a word widened without `& 0xffff`. Proven on an RX 9060 XT (gfx1200, driver 32.0.32031.5009); off until confirmed on other RX 9000 / RX 7000 parts | `emit/bitcode/opt/halves.rs` |
 | `KILLS_GO_ON` (on with an RX 9000, off with an RX 7000) | Killed lanes of a pixel program go on to its end, but for the seven programs cards were lost over. Off, they leave at the kill as on an RX 6000. An RX 9060 XT ran 36,000 frames with it on | `emit/radeon.rs`, `kills_go_on` |
 
 ## The cures
@@ -96,10 +97,10 @@ Found on an RX 9060 XT (gfx1200, driver 32.0.32031.5009, 1 Jan 2027). Both are c
   `((c & 0xfffffff) + 0xfffffff) << 4` in 64 bits and keeps the carry, so the scalar read goes 4 GiB past the buffer (`s_add_nc_u64 s[28:29], s[28:29], 0xfffffff0`).
   Every computed row is held to the 4096 there are (`lower/radeon.rs`, `row_within`). With the mask taken out of three programs alone the card stops again.
 - **Lamps and windows tremble as the camera moves.** `00ae3e9b98a0ae26` hands the movement of all glass to the upscaler: `f16tof32(v & 0xffff)` and
-  `f16tof32((v >> 16) & 0xffff)` to a target of two halves. The compiler writes `v >> 16`, that is (high, 0). The masks say nothing and are left out (`bitcode/opt/halves.rs`, RX 9000
-  alone); 22 programs had them so. Counted in the game: 11 of 104,286 pixels of glass right before, 56,592 of 56,592 after.
+  `f16tof32((v >> 16) & 0xffff)` to a target of two halves. The compiler writes `v >> 16`, that is (high, 0). The masks say nothing and are left out (`bitcode/opt/halves.rs`, behind
+  `XIAOHU_NATIVE_RADEON_BARE_HALVES=1`, off until confirmed on other RX 9000 / RX 7000 parts); 22 programs had them so. Counted in the game: 11 of 104,286 pixels of glass right before, 56,592 of 56,592 after.
 
-With both an RX 9000 draws `3f1c61d954b46f31` (the glass of lamps, which "sparkled") and `06a8af4c912176a2`. `XIAOHU_NATIVE_RADEON_LEAVE_OUT=1` leaves them out as before, and so
+With `row_within` an RX 9000 draws `06a8af4c912176a2`. With `XIAOHU_NATIVE_RADEON_BARE_HALVES=1` as well it draws `3f1c61d954b46f31` (the glass of lamps, which "sparkled"). `XIAOHU_NATIVE_RADEON_LEAVE_OUT=1` leaves both out as before, and so
 does `RADEON_CURES=0`. `cad3ecfdcdcf2a7d` stays left out: its pipelines are made without a complaint, but it was never seen to draw. `XIAOHU_NATIVE_RADEON_GLASS=1` draws it on an RX 9000.
 
 F1 says beside Ray tracing on every RX 9000 that it is experimental there, with rays or without: that is the one thing such a card has otherwise without them.
