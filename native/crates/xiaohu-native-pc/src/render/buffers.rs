@@ -144,11 +144,31 @@ struct Counts {
     nowhere: AtomicU64,
     /// Those in the pool of the render targets, which only the card writes: it has memory for them, and there are no bytes to copy.
     pooled: AtomicU64,
+    /// Of their memory, as they got it: places that were looked at, those that held something, and the buffers with such a place ([`Buffers::begins`]).
+    pool_looked: AtomicU64,
+    pool_held: AtomicU64,
+    pool_unclean: AtomicU64,
     unlocks: AtomicU64,
     parts: AtomicU64,
     bytes: AtomicU64,
     filled: AtomicU64,
     microseconds: AtomicU64,
+}
+
+/// `XIAOHU_NATIVE_POOL_CLEAN=1` (off by itself): the memory of a buffer in the engine's pool is made nought as it gets it ([`Buffers::begins`]).
+fn pool_clean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_POOL_CLEAN"))
+}
+
+/// The bytes of a buffer by granules ([address, length]), those of them that have no memory yet.
+fn without_memory(address: u64, len: u64, backed: impl Fn(u64, u64) -> bool) -> Vec<[u64; 2]> {
+    let end = address + len;
+    (address / GRANULE..end.div_ceil(GRANULE))
+        .map(|g| [address.max(g * GRANULE), end.min((g + 1) * GRANULE)])
+        .map(|[from, to]| [from, to - from])
+        .filter(|&[from, bytes]| bytes != 0 && !backed(from, bytes))
+        .collect()
 }
 
 /// Whether the processor may read all of the bytes, of which there are some.
@@ -365,11 +385,14 @@ impl Buffers {
             false
         };
         if !shown {
+            let pooled = memory::in_pool(s.address);
+            let new = if pooled { without_memory(s.address, s.len, |at, len| self.space.backed(at, len)) } else { Vec::new() };
             match self.space.hold(s.address, s.len) {
                 Ok(moved) => {
                     self.books().insert(object, s.address, s.len);
-                    if memory::in_pool(s.address) {
+                    if pooled {
                         self.counts.pooled.fetch_add(1, Relaxed);
+                        self.begins(&s, &new);
                     } else if readable(s.address, s.len) {
                         // SAFETY: just looked.
                         unsafe { self.put(s.address, s.address as usize, s.len) };
@@ -398,6 +421,27 @@ impl Buffers {
             }
         }
         self.took(began);
+    }
+
+    /// A buffer in the engine's pool, which only the card writes, got its memory: `new` is what of it had none. Nothing is copied there, so it begins with what lies
+    /// in the card's memory. On the console that is nought when the game starts. Here it is as a rule, but the driver may give a heap with what lay in another of
+    /// this process's before (the copy of the frames' data had that, `Space::in_a_row`). If the engine counts on noughts somewhere, the light or the exposure
+    /// could begin with any number: in some starts and not in others. So each is looked at once; the engine makes some 130 of them, all while it starts.
+    fn begins(&self, s: &Seen, new: &[[u64; 2]]) {
+        /// So many are named.
+        const TOLD: u64 = 8;
+        let [looked, held] = self.space.as_it_was(new, pool_clean());
+        self.counts.pool_looked.fetch_add(looked, Relaxed);
+        self.counts.pool_held.fetch_add(held, Relaxed);
+        if held != 0 && self.counts.pool_unclean.fetch_add(1, Relaxed) < TOLD {
+            tracing::info!(
+                "PC renderer: a buffer of the engine's pool begins with what lay there before: {} bytes at {:#x}, bind {:#x}, {held} of {looked} places looked at{}",
+                s.len,
+                s.address,
+                s.bind,
+                if pool_clean() { "; it is nought now (XIAOHU_NATIVE_POOL_CLEAN=1)" } else { "" }
+            );
+        }
     }
 
     /// The processor is through with writing, by the engine's record of its lock (before the engine's own function ends that). `written`: how many bytes
@@ -836,6 +880,12 @@ impl Buffers {
             n(&c.bytes) >> 20,
             n(&c.microseconds) as f64 / 1000.0,
             self.whys.lock().unwrap_or_else(|e| e.into_inner()),
+        ) + &format!(
+            "; of the card's alone {} began with what lay there before ({} of {} places looked at{})",
+            n(&c.pool_unclean),
+            n(&c.pool_held),
+            n(&c.pool_looked),
+            if pool_clean() { ", nought since" } else { "" }
         ) + &changed::line()
             + &noted::line()
             + &rings::line()
@@ -1197,7 +1247,31 @@ mod tests {
         unsafe { buffers.created(at(&f)) };
         assert!(space.backed(pool as u64 + 0x100, 16) && memory::in_pool(pool as u64) && !memory::in_pool(pool as u64 + (1 << 20)));
         assert_eq!((buffers.whys.lock().unwrap().values().sum::<u64>(), buffers.counts.pooled.load(Relaxed)), (1, 1));
+        // It was looked at, once: made again it has its memory already.
+        let looked = buffers.counts.pool_looked.load(Relaxed);
+        // SAFETY: as above.
+        unsafe { buffers.created(at(&f)) };
+        assert_eq!((looked != 0, buffers.counts.pool_looked.load(Relaxed)), (space.pointer(pool as u64 + 0x100).is_some(), looked));
+        // What lies there is seen, and is nought afterwards if that is asked for. What is beside it stays.
+        let there = [pool as u64 + 0x100, 0x1000];
+        if let Some(bytes) = space.pointer(there[0]) {
+            // SAFETY: memory of the test's buffer and behind it, in one granule.
+            unsafe { bytes.write_bytes(7, 0x1008) };
+            assert_eq!([space.as_it_was(&[there], false), space.as_it_was(&[there], true), space.as_it_was(&[there], false)], [[4, 4], [4, 4], [4, 0]]);
+            // SAFETY: as above.
+            assert_eq!(unsafe { bytes.add(0x1000).read() }, 7);
+        }
         assert!(gpu.complaints().is_empty());
+    }
+
+    /// Only what has no memory yet is looked at or made nought: a neighbour in the same 64 KiB may be in use.
+    #[test]
+    fn what_has_memory_already_is_left_alone() {
+        const G: u64 = GRANULE;
+        assert_eq!(without_memory(3 * G + 0x100, 2 * G, |_, _| false), [[3 * G + 0x100, G - 0x100], [4 * G, G], [5 * G, 0x100]]);
+        assert_eq!(without_memory(3 * G + 0x100, 2 * G, |at, _| at == 4 * G), [[3 * G + 0x100, G - 0x100], [5 * G, 0x100]]);
+        assert_eq!(without_memory(3 * G, G, |_, _| false), [[3 * G, G]]);
+        assert!(without_memory(3 * G, 0, |_, _| false).is_empty() && without_memory(3 * G, G, |_, _| true).is_empty());
     }
 
     /// What the engine fills straight on the card is there, its own memory is left alone, and when a buffer is filled as ever again the card still has all that was

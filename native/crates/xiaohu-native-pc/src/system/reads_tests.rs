@@ -551,3 +551,19 @@ fn burst_mode_wakes_helpers_earlier_caps_packed_batch_and_matches_old_byte_for_b
     assert_eq!(new_out, whole);
     assert!(burst_helpers > 0, "helpers must join a 12-piece burst when burst mode is active");
 }
+
+#[test]
+fn stream_yield_bounds_read_deferral_and_lowers_unpack_priority_until_late() {
+    let young = YIELD_MAX_AGE - Duration::from_millis(1);
+    assert!(should_yield_read(true, 1, Duration::ZERO));
+    assert!(should_yield_read(true, YIELD_MAX_WAITING - 1, young));
+    assert!(!should_yield_read(false, 1, Duration::ZERO), "off when stream_yield is inactive");
+    assert!(!should_yield_read(true, YIELD_MAX_WAITING, Duration::ZERO), "backlog cap wakes reads");
+    assert!(!should_yield_read(true, 1, YIELD_MAX_AGE), "age cap prevents late textures");
+
+    let fresh = LATE - Duration::from_millis(1);
+    assert_eq!(unpacked_at_yielding(THREAD_PRIORITY_NORMAL, true, fresh, LATE), THREAD_PRIORITY_BELOW_NORMAL);
+    assert_eq!(unpacked_at_yielding(THREAD_PRIORITY_NORMAL, true, LATE, LATE), THREAD_PRIORITY_NORMAL);
+    assert_eq!(unpacked_at_yielding(THREAD_PRIORITY_NORMAL, false, fresh, LATE), THREAD_PRIORITY_NORMAL);
+    assert_eq!(unpacked_at_yielding(THREAD_PRIORITY_BELOW_NORMAL, false, fresh, LATE), THREAD_PRIORITY_BELOW_NORMAL);
+}

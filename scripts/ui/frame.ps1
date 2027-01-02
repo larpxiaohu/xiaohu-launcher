@@ -728,7 +728,7 @@ function Update-NuPage([string]$Page) {
     if (-not $script:NuState.Built -or $script:NuState.Failed.ContainsKey($Page)) { return }
     if (@($script:NuState.Later) -contains $Page) { return }   # (not built yet: it is refreshed when it opens)
     if (-not (Get-Command "Update-Nu$Page" -ErrorAction SilentlyContinue)) { return }
-    try { $null = & "Update-Nu$Page"; $script:NuState.Errors.Remove($Page) }
+    try { $null = Use-OneAnswer { & "Update-Nu$Page" }; $script:NuState.Errors.Remove($Page) }
     catch {
         $said = [string]$_.Exception.Message
         if ([string]$script:NuState.Errors[$Page] -ne $said) {

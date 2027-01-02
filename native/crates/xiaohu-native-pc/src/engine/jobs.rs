@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use super::bedside;
 use super::own_core::Rest;
-use super::parts::{FEW_AWAKE, FEW_LOOK, LOOK_FREE, LOOK_RESTS, WAKES};
+use super::parts::{FEW_AWAKE, FEW_LOOK, GAP_AWAKE, LOOK_FREE, LOOK_RESTS, WAKES};
 
 mod few_awake;
 mod look_free;
@@ -122,6 +122,26 @@ struct Look {
 const USUAL: Look = Look { micros: 30, at_once: ALL };
 /// As the engine has it: a worker that finds no job sleeps at once.
 const SLEEP_AT_ONCE: Look = Look { micros: 0, at_once: ALL };
+/// While the 112-job serial gap graph runs (`GAP_AWAKE`), recording threads stand idle, so workers stay awake longer to skip kernel wake-ups.
+/// With twelve processors or fewer, at most half the processors look on at once (at least one) so spinning workers do not starve the running graph job,
+/// the engine's main thread, sound, or the driver on 4 to 8 threads.
+const GAP_AWAKE_US: u32 = 250;
+
+const fn gap_awake_look(processors: usize) -> Look {
+    let at_once = if processors > FEW {
+        ALL
+    } else if processors >= 2 {
+        (processors / 2) as u32
+    } else {
+        1
+    };
+    Look { micros: GAP_AWAKE_US, at_once }
+}
+
+/// Whether [`next`] was installed by [`install`] (false when `XIAOHU_NATIVE_PC_JOB_WAKE_GRADED=1` replaced it).
+pub(super) fn has_next() -> bool {
+    TAKE.load(Relaxed) != 0
+}
 const ALL: u32 = 64;
 /// So many processors or fewer: workers sleep at once by themselves. (All of them count, not the fast ones alone: beside slow cores those have room for who looks on.)
 const FEW: usize = xiaohu_native_core::few::TWELVE;
@@ -142,6 +162,11 @@ fn sleep_on_few_threads() -> bool {
 /// What the workers do without `XIAOHU_NATIVE_PC_JOB_LOOK`, by how many processors the game has.
 fn default_look(processors: usize, sleep_small: bool) -> Look {
     if sleep_small && processors <= FEW { SLEEP_AT_ONCE } else { USUAL }
+}
+
+#[cfg(test)]
+pub(super) fn sleeps_at_once_for(processors: usize, sleep_small: bool) -> bool {
+    default_look(processors, sleep_small) == SLEEP_AT_ONCE
 }
 /// Short quiet stretch before extra workers sleep and leave one tail looker per pool (`XIAOHU_NATIVE_PC_JOB_TAIL=1`).
 const SHORT_US: u32 = 15;
@@ -283,6 +308,8 @@ struct State {
     tail_only: bool,
     /// One active tail-looker slot per pool.
     tails: [Alone; 2],
+    /// Look window and concurrency cap used while the gap graph runs (`GAP_AWAKE`).
+    gap_look: Look,
 }
 
 /// (On a line of its own: all of the workers write it.)
@@ -313,6 +340,7 @@ impl State {
             looking: Alone(AtomicU32::new(0)),
             tail_only: false,
             tails: [Alone(AtomicU32::new(0)), Alone(AtomicU32::new(0))],
+            gap_look: gap_awake_look(xiaohu_native_core::few::counted()),
         }
     }
 
@@ -436,6 +464,19 @@ fn all_of(what: What) -> u64 {
     counts.iter().flat_map(|c| &c.0).map(|turn| turn[what as usize].load(Relaxed)).sum()
 }
 
+/// Look parameters for a worker that found no job: during the gap graph with `GAP_AWAKE` active, stay awake up to `gap_look`
+/// (capped by processor count so spinning workers do not starve other threads on 4 to 8 threads).
+#[inline]
+const fn effective_look(base: Look, full: bool, gap_awake: bool, gap_look: Look) -> Look {
+    if gap_awake {
+        Look { micros: if base.micros > gap_look.micros { base.micros } else { gap_look.micros }, at_once: gap_look.at_once }
+    } else if full {
+        SLEEP_AT_ONCE
+    } else {
+        base
+    }
+}
+
 /// In place of the engine's function where a worker asks its own pool.
 unsafe extern "system" fn next(pool: *const Pool) -> usize {
     // SAFETY: the function this stands in for, and the pool it was called with.
@@ -443,11 +484,20 @@ unsafe extern "system" fn next(pool: *const Pool) -> usize {
     // SAFETY: as above.
     let job = unsafe { take(pool) };
     match STATE.get() {
-        // (A pool with one worker has work now and then: that one sleeps. So do all while the processors are full, where [`look_free`] is there.)
-        Some(state) if job == 0 && pool.count > 1 && !look_free::full() => {
+        // (A pool with one worker has work now and then: that one sleeps. So do all while the processors are full, unless the gap graph runs with `GAP_AWAKE`.)
+        Some(state) if job == 0 && pool.count > 1 => {
+            let gap_awake = GAP_AWAKE.is_in_place() && super::gap::runs_now() && GAP_AWAKE.works();
             let turn = state.now.load(Relaxed);
-            // SAFETY: as above.
-            MINE.with(|mine| unsafe { look_on(state, state.look(turn), pool, take, |what, n| mine.add(turn, what, n)) })
+            let base = state.look(turn);
+            let full = look_free::full();
+            let look = effective_look(base, full, gap_awake, state.gap_look);
+            if look.micros > 0 {
+                let normal_micros = if full { 0 } else { base.micros };
+                // SAFETY: as above.
+                MINE.with(|mine| unsafe { look_on(state, look, gap_awake.then_some(normal_micros), pool, take, |what, n| mine.add(turn, what, n)) })
+            } else {
+                0
+            }
         }
         _ => job,
     }
@@ -474,7 +524,7 @@ fn tail_slot(pool: &Pool) -> usize {
 ///
 /// # Safety
 /// `take` takes a job out of a pool.
-unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: impl Fn(What, u64)) -> usize {
+unsafe fn look_on(state: &State, look: Look, gap_until_normal: Option<u32>, pool: &Pool, take: Take, count: impl Fn(What, u64)) -> usize {
     /// Between two looks: about a tenth of a microsecond, in which the processor is the neighbour's.
     const PAUSES: u32 = 8;
     if look.micros == 0 {
@@ -487,6 +537,7 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         // SAFETY: the engine's own, or none.
         let second = unsafe { pool.second.as_ref() };
         let (begun, most) = (ticks(), u64::from(look.micros) * state.ticks);
+        let normal_most = gap_until_normal.map(|m| u64::from(m) * state.ticks);
         let short_ticks = u64::from(SHORT_US) * state.ticks;
         let check_tail = state.tail_only && short_ticks < most;
         let slot = tail_slot(pool);
@@ -508,7 +559,7 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
             }
             let now = ticks();
             let gone = now.saturating_sub(begun);
-            if found != 0 || gone >= most || pool.runs.load(Relaxed) == 0 {
+            if found != 0 || gone >= most || pool.runs.load(Relaxed) == 0 || normal_most.is_some_and(|n| gone >= n && !super::gap::runs_now()) {
                 break gone;
             }
             if check_tail && !has_tail {
@@ -622,6 +673,9 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if LOOK_FREE.wanted() {
             LOOK_FREE.is_not("XIAOHU_NATIVE_PC_JOB_WAKE_GRADED is active");
         }
+        if GAP_AWAKE.wanted() {
+            GAP_AWAKE.is_not("XIAOHU_NATIVE_PC_JOB_WAKE_GRADED is active");
+        }
         let others = ["XIAOHU_NATIVE_PC_WARM_WAKES", "XIAOHU_NATIVE_PC_JOB_LOOK", "XIAOHU_NATIVE_PC_JOB_TAIL", SLEEP_SMALL];
         for other in others.into_iter().filter(|name| std::env::var_os(name).is_some()) {
             tracing::warn!("the engine: {other} does nothing beside XIAOHU_NATIVE_PC_JOB_WAKE_GRADED=1");
@@ -641,7 +695,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if let Some(asked) = &asked {
             tracing::warn!("the engine: XIAOHU_NATIVE_PC_JOB_LOOK={asked} says nothing: microseconds[xworkers], up to {MOST} of them");
         }
-        let all = xiaohu_native_core::processors::usable();
+        let all = xiaohu_native_core::few::counted();
         let look = default_look(all, sleep_on_few_threads());
         if look == SLEEP_AT_ONCE {
             if std::env::var_os(SLEEP_SMALL).is_none() {
@@ -803,7 +857,7 @@ mod tests {
 
     fn look_for(state: &State, look: Look, pool: &Pool) -> (usize, [u64; 3]) {
         let counted = [const { std::cell::Cell::new(0) }; 3];
-        let job = unsafe { look_on(state, look, pool, take, |what, n| counted[what as usize].set(counted[what as usize].get() + n)) };
+        let job = unsafe { look_on(state, look, None, pool, take, |what, n| counted[what as usize].set(counted[what as usize].get() + n)) };
         (job, counted.map(|n| n.get()))
     }
 
@@ -899,5 +953,30 @@ mod tests {
         assert_eq!(state.tails[slot0].0.load(Relaxed), 0);
         // FEW_LOOK uses SHORT_US directly, so tail_only does not shorten it further.
         assert!(fewer(12).micros <= SHORT_US);
+    }
+
+    #[test]
+    fn gap_awake_keeps_workers_looking_during_the_gap_graph_only() {
+        let wide = gap_awake_look(16);
+        assert_eq!(wide, Look { micros: GAP_AWAKE_US, at_once: ALL });
+        assert_eq!([1, 4, 6, 8, 12, 13, 16].map(|n| gap_awake_look(n).at_once), [1, 2, 3, 4, 6, ALL, ALL]);
+        // Off during normal tick/recording: identical to base / look_free.
+        assert_eq!(effective_look(USUAL, false, false, wide), USUAL);
+        assert_eq!(effective_look(USUAL, true, false, wide), SLEEP_AT_ONCE);
+        assert_eq!(effective_look(SLEEP_AT_ONCE, false, false, wide), SLEEP_AT_ONCE);
+        // Active during the gap graph: raises look window to gap_look even when normally sleeping or full, capped by processor count.
+        let four = gap_awake_look(4);
+        assert_eq!(effective_look(USUAL, false, true, wide), wide);
+        assert_eq!(effective_look(USUAL, true, true, wide), wide);
+        assert_eq!(effective_look(SLEEP_AT_ONCE, false, true, four), Look { micros: GAP_AWAKE_US, at_once: 2 });
+        let longer = Look { micros: 500, at_once: 4 };
+        assert_eq!(effective_look(longer, false, true, wide), Look { micros: 500, at_once: ALL });
+        assert_eq!(effective_look(longer, false, true, four), Look { micros: 500, at_once: 2 });
+        // Once the gap graph ends (`runs_now() == false`), a worker looking only for the gap exits immediately instead of spilling 250 us into recording.
+        let (state, pools) = (State::new(0, vec![SLEEP_AT_ONCE]), pools([8, 5]));
+        let begun = Instant::now();
+        let job = unsafe { look_on(&state, Look { micros: 60_000, at_once: 2 }, Some(0), &pools[0], take, |_, _| {}) };
+        assert_eq!(job, 0);
+        assert!(begun.elapsed() < Duration::from_millis(5));
     }
 }

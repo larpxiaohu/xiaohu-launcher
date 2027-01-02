@@ -17,6 +17,7 @@
 //! | `XIAOHU_NATIVE_GRASS_NEAR` | off by itself, and seen: the ground's plants thin out and end at a distance ([`plants_near`]) | not measured |
 //! | `XIAOHU_NATIVE_GROUP_VOTE` | off by itself: groups of plants on bones that lie past one side of the picture, however the wind blows, are not drawn ([`votes`]) | too little to be seen in the city; two of five groups go |
 //! | `XIAOHU_NATIVE_FAR_LEAVES` | off by itself, and seen: from 20 to 60 m on trees and bushes lose a share of their leaves, and the others grow ([`far_leaves`]) | not measured |
+//! | `XIAOHU_NATIVE_SHORT_LEAVES` | off by itself: 32-thread short-chain mesh program for skinned leaves (`89a622617919c92a`), same bits (`super::renewed`) | not measured |
 //! | `XIAOHU_NATIVE_AS_TRANSLATED` | off by itself: the programs it names run as the translation makes them, although there are ones of ours: [`Kept`] | not measured |
 //!
 //! All others but the ground's plants are on by themselves with an NVIDIA card (`0` turns one off) and nothing with another: neither has such a card's pack
@@ -50,6 +51,8 @@ const LEAVES: [(u64, &[u64]); 4] = [
 ];
 /// The one of those pixel programs that does what the translation does, and is there for its pair alone.
 const WITH_ITS_PAIR: u64 = 0xd3bf_7d8d_c468_a3d7;
+/// The skinned-leaf mesh program whose 32-thread short-chain forms live in [`super::renewed`].
+const SHORT_LEAVES_MESH: u64 = LEAVES[1].0;
 /// The mesh programs of cars that stood in the g-buffer's times on an RTX 4070, near ones first: what is dearest there, and what grows most where the
 /// g-buffer does. By [`super::meshtrim`]'s rule the first two leave room for one group of 128 corners (53 numbers a corner), and for two with their halves
 /// two in a number (about 40). The two behind them come to three only if what nobody reads goes too (31 numbers): hence both for whoever is named.
@@ -240,12 +243,14 @@ pub(super) struct Asked {
     wide_pairs: bool,
     pairs: Pairs,
     trim: bool,
+    /// 32-thread short-chain mesh forms for [`SHORT_LEAVES_MESH`] from [`super::renewed`].
+    short_leaves: bool,
     /// These are the translation's, whatever the switch of their group says.
     as_translated: Kept,
 }
 
 /// Nothing of it.
-const NONE: Asked = Asked { ground: false, boned: false, leaves: false, light: false, rays: false, hidden: [false; 2], near: false, votes: false, fewer: false, fog: false, wide: Wide::No, wide_pairs: false, pairs: Pairs::No, trim: false, as_translated: Kept(&[]) };
+const NONE: Asked = Asked { ground: false, boned: false, leaves: false, light: false, rays: false, hidden: [false; 2], near: false, votes: false, fewer: false, fog: false, wide: Wide::No, wide_pairs: false, pairs: Pairs::No, trim: false, short_leaves: false, as_translated: Kept(&[]) };
 
 impl Asked {
     /// By what the environment `says`. `wine`: the wide builds were not measured there, and are taken if they are asked for alone.
@@ -260,6 +265,9 @@ impl Asked {
         // (Those that take turns in this run have to be there as well: `engine/parts.rs`.)
         let turns = word("XIAOHU_NATIVE_PC_PARTS");
         let part = |name: &str, part: &str| asked(name) || says(name).is_none() && turns.split([',', ':']).any(|p| p.trim() == part);
+        // (The renewed culling programs take `OWN`'s place, so asking for them brings `OWN` in even where neither closer test is on.)
+        let renewed = part("XIAOHU_NATIVE_CULL_READS", "cull_reads") || part("XIAOHU_NATIVE_SMALL_MESHLETS", "small_meshlets");
+        let small_speed = part("XIAOHU_NATIVE_SMALL_PARTS_AT_SPEED", "small_parts_at_speed");
         Asked {
             ground: on("XIAOHU_NATIVE_GROUND_PLANTS"),
             boned: on("XIAOHU_NATIVE_BONED_THINGS"),
@@ -267,7 +275,10 @@ impl Asked {
             light: asked("XIAOHU_NATIVE_LIGHT_FORMS"),
             fog: asked(FOG_SWITCH),
             rays: asked("XIAOHU_NATIVE_RAY_JOBS"),
-            hidden: [part("XIAOHU_NATIVE_SKIP_HIDDEN", "closer_things"), part("XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS", "closer_plants")],
+            hidden: [
+                part("XIAOHU_NATIVE_SKIP_HIDDEN", "closer_things") || renewed || small_speed,
+                part("XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS", "closer_plants") || renewed,
+            ],
             near: part("XIAOHU_NATIVE_GRASS_NEAR", "grass_near"),
             votes: part("XIAOHU_NATIVE_GROUP_VOTE", "group_vote"),
             fewer: part("XIAOHU_NATIVE_FAR_LEAVES", "far_leaves"),
@@ -284,6 +295,7 @@ impl Asked {
                 word => Pairs::named(word),
             },
             trim: asked("XIAOHU_NATIVE_MESH_TRIM"),
+            short_leaves: asked(super::renewed::SHORT_LEAVES_SWITCH),
             as_translated: Kept::named(&word("XIAOHU_NATIVE_AS_TRANSLATED")),
         }
     }
@@ -347,6 +359,10 @@ impl Asked {
             // (A pack that has none that asks has the others.)
             Some(true) if self.asks(hash) && self.wide == Wide::No => &[super::pack::OWN + super::pack::ASKS, super::pack::OWN],
             Some(true) if self.asks(hash) => &[super::pack::WIDE + super::pack::ASKS, super::pack::OWN + super::pack::ASKS, super::pack::WIDE, super::pack::OWN],
+            // (The 32-thread short-chain form in `renewed` replaces `OWN`, whose bindings differ from `WIDE`.)
+            Some(true) if self.short_leaves && hash == SHORT_LEAVES_MESH => &[super::pack::OWN],
+            // (`4fb416369fc50b6e.reads.dxil` replaces `OWN` with wind-margin inflation; never let a `WIDE` form bypass it.)
+            Some(true) if hash == HIDDEN[1] => &[super::pack::OWN],
             Some(true) if self.wide == Wide::No => &[super::pack::OWN],
             Some(true) => &[super::pack::WIDE, super::pack::OWN],
             None if self.wide.takes(hash) => &[super::pack::WIDE],
@@ -380,12 +396,19 @@ fn fog_by_itself(card: &str, wine: bool) -> bool {
 
 /// The maker and the name of the renderer's card are known.
 pub(super) fn drawn_with(maker: u32, card: &str, wine: bool) {
-    // (What nobody says one word may ask for: [`super::faster_rays`], [`super::leaner_objects`].)
+    // (What nobody says one word may ask for: [`super::faster_rays`], [`super::leaner_objects`], `engine/parts.rs`'s `SAVINGS`.)
     let says = |name: &str| {
         std::env::var(name)
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| (super::faster_rays::asks(name) || super::leaner_objects::asks(name) || name == FOG_SWITCH && fog_by_itself(card, wine)).then(|| "1".to_owned()))
+            .or_else(|| {
+                (super::faster_rays::asks(name)
+                    || super::leaner_objects::asks(name)
+                    || crate::engine::parts::saving_asked(name)
+                    || name == "XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS" && crate::engine::parts::CLOSER_PLANTS.wanted()
+                    || name == FOG_SWITCH && fog_by_itself(card, wine))
+                .then(|| "1".to_owned())
+            })
     };
     let asked = *ASKED.get_or_init(|| Asked::by_itself(maker, wine, &says));
     if asked != NONE {
@@ -407,7 +430,11 @@ pub(super) fn key() -> Vec<u8> {
 
 fn key_of(asked: Asked) -> Vec<u8> {
     // (Who names no program has the key of the versions before there was a word for it, or every pipeline would be looked through again.)
-    if asked == NONE { Vec::new() } else { format!("{asked:?}").replace(", as_translated: []", "").into_bytes() }
+    if asked == NONE {
+        Vec::new()
+    } else {
+        format!("{asked:?}").replace(", short_leaves: false", "").replace(", as_translated: []", "").into_bytes()
+    }
 }
 
 fn asked() -> Asked {
@@ -483,15 +510,117 @@ fn trims_of(asked: Asked, hash: u64) -> bool {
     asked.trim || asked.pairs.names(hash)
 }
 
+/// Minimum projected bounding-sphere diameter in tenths of a render pixel for `SMALL_MESHLETS`: 0.5 px by itself (0.86 display px at 1440p Balanced), 0.2 to 4.0 px.
+const SMALL_TENTHS: (u32, u32, u32) = (5, 2, 40);
+
+fn small_tenths_of(said: Option<&str>) -> u32 {
+    let px = said.and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(SMALL_TENTHS.0 as f32 * 0.1);
+    (px.clamp(SMALL_TENTHS.1 as f32 * 0.1, SMALL_TENTHS.2 as f32 * 0.1) * 10.0).round() as u32
+}
+
+fn small_tenths_configured() -> u32 {
+    static TENTHS: OnceLock<u32> = OnceLock::new();
+    *TENTHS.get_or_init(|| {
+        let tenths = small_tenths_of(std::env::var("XIAOHU_NATIVE_SMALL_MESHLETS_PX").ok().as_deref());
+        tracing::info!(
+            "PC renderer: mesh groups smaller than {:.1} px on both axes of the main picture are culled (XIAOHU_NATIVE_SMALL_MESHLETS, XIAOHU_NATIVE_SMALL_MESHLETS_PX)",
+            tenths as f32 * 0.1
+        );
+        tenths
+    })
+}
+
+/// Whether `phase` is a main G-buffer colour/batch-culling phase (never shadow maps, reflection maps, water/puddles, depth prepass, RT structures, or unknown).
+fn is_main_gbuffer_phase(phase: Option<u32>) -> bool {
+    matches!(phase, Some(66 | 67 | 69..=71 | 73..=77 | 79 | 82..=85))
+}
+
+fn small_meshlets_tenths_in(on: bool, phase: Option<u32>, cutscene: impl FnOnce() -> bool, tenths: impl FnOnce() -> u32) -> u32 {
+    if !on || !is_main_gbuffer_phase(phase) || cutscene() {
+        return 0;
+    }
+    tenths()
+}
+
+/// Minimum projected bounding-sphere diameter in tenths of a render pixel for `SMALL_PARTS_AT_SPEED` on single objects (`HIDDEN[0]`: cars, props, houses):
+/// 2.0 px by itself (~3.4 display px at 1440p Balanced), clamped to 0.5..=6.0 px (`XIAOHU_NATIVE_SMALL_PARTS_SPEED_PX`).
+const SMALL_SPEED_TENTHS: (u32, u32, u32) = (20, 5, 60);
+
+fn small_speed_tenths_of(said: Option<&str>) -> u32 {
+    let px = said.and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(SMALL_SPEED_TENTHS.0 as f32 * 0.1);
+    (px.clamp(SMALL_SPEED_TENTHS.1 as f32 * 0.1, SMALL_SPEED_TENTHS.2 as f32 * 0.1) * 10.0).round() as u32
+}
+
+fn small_speed_tenths_configured() -> u32 {
+    static TENTHS: OnceLock<u32> = OnceLock::new();
+    *TENTHS.get_or_init(|| {
+        let tenths = small_speed_tenths_of(std::env::var("XIAOHU_NATIVE_SMALL_PARTS_SPEED_PX").ok().as_deref());
+        tracing::info!(
+            "PC renderer: single-object mesh groups (cars, props) smaller than {:.1} px on both axes of the main picture are culled at driving speed (XIAOHU_NATIVE_SMALL_PARTS_AT_SPEED, XIAOHU_NATIVE_SMALL_PARTS_SPEED_PX)",
+            tenths as f32 * 0.1
+        );
+        tenths
+    })
+}
+
+/// Speed-gated small-group culling tenths for single objects (`HIDDEN[0]`: cars, props, houses) alone.
+/// Leaves `HIDDEN[1]` (trees/foliage), shadow/reflection/depth/RT passes, standing/walking, cutscenes, and Photo Mode untouched.
+fn small_parts_at_speed_tenths_in(
+    on: bool,
+    hash: Option<u64>,
+    fast: bool,
+    phase: Option<u32>,
+    cutscene: impl FnOnce() -> bool,
+    tenths: impl FnOnce() -> u32,
+) -> u32 {
+    if !on || hash != Some(HIDDEN[0]) || !fast || !is_main_gbuffer_phase(phase) || cutscene() {
+        return 0;
+    }
+    tenths()
+}
+
 /// The word the programs in the place of [`HIDDEN`] ask for (`shaders/nvidia/hidden_groups.hlsli`): bit 0 for single objects, bit 1 for what is drawn in
-/// batches. Without its bit a program makes the title's tests alone, so each can take turns in a run.
+/// batches. Without its bit a program makes the title's tests alone, so each can take turns in a run. Bit 2: the reads are asked for together, which the programs
+/// of [`super::renewed`] in their place can do (`READS`); the pack's do not look at it. Bits 3 to 9: minimum projected extent in tenths of a render pixel for
+/// `SMALL_MESHLETS` or `SMALL_PARTS_AT_SPEED` on the main picture alone (0: off; `READS` alone).
+fn closer_in(things: bool, plants: bool, reads: bool, together: bool, small_tenths: u32) -> u32 {
+    // Bit 1 requires the renewed wind-inflated shader (`together`) so older packs never run un-inflated sphere culling on swaying leaves.
+    u32::from(things) | u32::from(together && plants) << 1 | u32::from(together && reads) << 2 | if together { (small_tenths & 0x7f) << 3 } else { 0 }
+}
+
+fn closer_for_hash(hash: Option<u64>) -> (u32, bool, bool) {
+    use crate::engine::parts::{CLOSER_PLANTS, CLOSER_THINGS, CULL_READS, SMALL_MESHLETS, SMALL_PARTS_AT_SPEED};
+    let together = super::renewed::reads_together();
+    let (small, base_active, speed_active) = if together {
+        let phase = crate::engine::order::phase();
+        let base = small_meshlets_tenths_in(
+            SMALL_MESHLETS.on(),
+            phase,
+            crate::script_watch::cutscene_plays,
+            small_tenths_configured,
+        );
+        let speed = small_parts_at_speed_tenths_in(
+            SMALL_PARTS_AT_SPEED.on(),
+            hash,
+            super::samplers::is_fast(),
+            phase,
+            crate::script_watch::cutscene_plays,
+            small_speed_tenths_configured,
+        );
+        (base.max(speed), base > 0, speed > 0)
+    } else {
+        (0, false, false)
+    };
+    (closer_in(CLOSER_THINGS.on(), CLOSER_PLANTS.on(), CULL_READS.on(), together, small), base_active, speed_active)
+}
+
+#[cfg(test)]
 pub(super) fn closer() -> u32 {
-    use crate::engine::parts::{CLOSER_PLANTS, CLOSER_THINGS};
-    u32::from(CLOSER_THINGS.on()) | u32::from(CLOSER_PLANTS.on()) << 1
+    closer_for_hash(None).0
 }
 
 /// How often the two words were asked for since the log's last line, each with its test on and off: for a draw of plants ([`votes`]), and for a dispatch of
-/// the first and of the second of [`HIDDEN`] ([`closer`]).
+/// the first and of the second of [`HIDDEN`] ([`closer_for`]).
 static TESTED: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
 
 /// [`votes`], counted.
@@ -501,13 +630,71 @@ pub(super) fn votes_for_a_draw() -> u32 {
     word
 }
 
-/// [`closer`], counted for the program of this sum.
+/// [`closer_for_hash`], counted for the program of this sum.
 pub(super) fn closer_for(hash: Option<u64>) -> u32 {
-    let word = closer();
+    let (word, base_active, speed_active) = closer_for_hash(hash);
     if let Some(i) = hash.and_then(|hash| HIDDEN.iter().position(|h| *h == hash)) {
         TESTED[1 + i][usize::from(((word >> i) & 1) == 0)].fetch_add(1, Relaxed);
+        if super::renewed::reads_together() {
+            READ[usize::from(word & 4 == 0)].fetch_add(1, Relaxed);
+            SMALL[usize::from(!base_active)].fetch_add(1, Relaxed);
+            if i == 0 && crate::engine::parts::SMALL_PARTS_AT_SPEED.is_in_place() {
+                SMALL_SPEED[usize::from(!speed_active)].fetch_add(1, Relaxed);
+            }
+        }
     }
     word
+}
+
+/// Dispatches of the programs that can ask for their reads together since the log's last line: that did, and that did not.
+static READ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Dispatches of the same programs with static sub-pixel group culling on and off since the log's last line.
+static SMALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Dispatches of `HIDDEN[0]` (single objects) with speed-gated small-part culling active vs baseline since the log's last line.
+static SMALL_SPEED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the log: since the last time. Nothing where those programs are not in place.
+pub(super) fn reads_line() -> Option<String> {
+    reads_said_with_speed(
+        READ.each_ref().map(|n| n.swap(0, Relaxed)),
+        SMALL.each_ref().map(|n| n.swap(0, Relaxed)),
+        SMALL_SPEED.each_ref().map(|n| n.swap(0, Relaxed)),
+        small_tenths_configured,
+        small_speed_tenths_configured,
+        super::samplers::camera_speed_mps,
+    )
+}
+
+#[cfg(test)]
+fn reads_said([together, one_by_one]: [u64; 2], [small_on, small_off]: [u64; 2], tenths: impl FnOnce() -> u32) -> Option<String> {
+    reads_said_with_speed([together, one_by_one], [small_on, small_off], [0, 0], tenths, || unreachable!(), || 0.0)
+}
+
+fn reads_said_with_speed(
+    [together, one_by_one]: [u64; 2],
+    [small_on, small_off]: [u64; 2],
+    [speed_on, speed_off]: [u64; 2],
+    tenths: impl FnOnce() -> u32,
+    speed_tenths: impl FnOnce() -> u32,
+    speed_mps: impl FnOnce() -> f32,
+) -> Option<String> {
+    (together + one_by_one > 0).then(|| {
+        let small = if small_on > 0 {
+            format!("; {small_on} dispatches culled groups under {:.1} px and {small_off} kept all (XIAOHU_NATIVE_SMALL_MESHLETS, small_meshlets)", tenths() as f32 * 0.1)
+        } else {
+            String::new()
+        };
+        let speed = if speed_on + speed_off > 0 {
+            format!(
+                "; at speed ({:.1} m/s): {speed_on} single-object dispatches culled groups under {:.1} px and {speed_off} kept baseline (XIAOHU_NATIVE_SMALL_PARTS_AT_SPEED, small_parts_at_speed)",
+                speed_mps(),
+                speed_tenths() as f32 * 0.1
+            )
+        } else {
+            String::new()
+        };
+        format!("the culling of mesh groups: {together} dispatches read the depth pyramid in sixteens and {one_by_one} place by place (XIAOHU_NATIVE_CULL_READS, cull_reads){small}{speed}")
+    })
 }
 
 /// For the log: since the last time. Without it nobody sees that a part is on and has no work.
@@ -572,6 +759,7 @@ fn lacking(asked: Asked, pack: &Pack) -> Vec<String> {
         (asked.near && asked.ground, "XIAOHU_NATIVE_GRASS_NEAR", any(&GROUND, Stage::Mesh, OWN + ASKS)),
         (asked.votes && asked.leaves, "XIAOHU_NATIVE_GROUP_VOTE", any(&VOTING, Stage::Mesh, OWN + ASKS)),
         (asked.fewer && asked.leaves, "XIAOHU_NATIVE_FAR_LEAVES", any(&FEWER, Stage::Mesh, OWN + ASKS) && any(&FEWER, Stage::Pixel, OWN_PAIR + ASKS)),
+        (asked.short_leaves && asked.leaves, super::renewed::SHORT_LEAVES_SWITCH, there(SHORT_LEAVES_MESH, Stage::Mesh, OWN) && there(SHORT_LEAVES_MESH, Stage::Mesh, OWN_PAIR)),
         (asked.wide != Wide::No, "XIAOHU_NATIVE_WIDE_LOADS", any(&BASE, Stage::Compute, WIDE)),
         (asked.wide_pairs, "XIAOHU_NATIVE_WIDE_PAIRS", any(&leaves, Stage::Mesh, OWN_PAIR_WIDE)),
         (asked.pairs == Pairs::All, "XIAOHU_NATIVE_PAIR_PACK", any(&GROUND, Stage::Mesh, OWN_PAIR)),
@@ -650,6 +838,9 @@ fn pair_of(asked: Asked, pack: &Pack, mesh: u64, pixel: u64) -> Option<Pair> {
     // (A program that is named had its wide build before, and shall not lose it for the pair.)
     if (asked.wide_pairs || words && asked.pairs.names(mesh)) && asked.wide != Wide::No {
         for (i, (hash, stage, further)) in [(mesh, Stage::Mesh, further[0]), (pixel, Stage::Pixel, further[1])].into_iter().enumerate().filter(|(i, half)| forms[*i] == OWN_PAIR + half.2) {
+            if asked.short_leaves && hash == SHORT_LEAVES_MESH && stage == Stage::Mesh && further == 0 {
+                continue;
+            }
             // (It binds what the wide build that stands alone does. The other half stays as it is if it has none.)
             if let (Some(code), Some(Ok(alone))) = (pack.code_beside(hash, stage, OWN_PAIR_WIDE + further), pack.beside(hash, stage, WIDE + further)) {
                 (codes[i], stands[i]) = (code, Some(alone));
@@ -947,8 +1138,35 @@ pub(super) mod tests {
         assert_eq!(there(&[("XIAOHU_NATIVE_PC_PARTS", "closer_things"), ("XIAOHU_NATIVE_SKIP_HIDDEN", "0")]), [false; 2]);
         assert_eq!(Asked::of(0x1002, false, |_| Some("1".to_owned())).hidden, [false; 2]);
         assert_ne!(key_of(says(&[])), key_of(says(&[("XIAOHU_NATIVE_SKIP_HIDDEN", "1")])));
-        // The word has no other bits.
-        assert_eq!(closer() >> 2, 0);
+        // Asking for `cull_reads` or `small_meshlets` brings `OWN` in even where neither closer test is on (e.g. without rays).
+        assert_eq!(there(&[("XIAOHU_NATIVE_CULL_READS", "1")]), [true; 2]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_PC_PARTS", "cull_reads,nothing:40")]), [true; 2]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_PC_PARTS", "cull_reads"), ("XIAOHU_NATIVE_CULL_READS", "0")]), [false; 2]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_SMALL_MESHLETS", "1")]), [true; 2]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_PC_PARTS", "small_meshlets,nothing:40")]), [true; 2]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_PC_PARTS", "small_meshlets"), ("XIAOHU_NATIVE_SMALL_MESHLETS", "0")]), [false; 2]);
+        assert_eq!([None, Some(""), Some("0.5"), Some("0.8"), Some("1.0"), Some("0.01"), Some("99"), Some("1e38"), Some("-1"), Some("nan"), Some("inf")].map(small_tenths_of), [5, 5, 5, 8, 10, 2, 40, 40, 2, 5, 5]);
+        // Only main G-buffer phases allow sub-pixel culling; shadows, reflections, water, depth prepass, RT structures and unknown phases never do.
+        for phase in [66, 67, 69, 70, 71, 73, 74, 75, 76, 77, 79, 82, 83, 84, 85] {
+            assert!(is_main_gbuffer_phase(Some(phase)), "main g-buffer phase {phase}");
+        }
+        for phase in [None, Some(1), Some(11), Some(15), Some(17), Some(18), Some(21), Some(22), Some(23), Some(24), Some(25), Some(26), Some(42), Some(43), Some(46), Some(47), Some(48), Some(65), Some(78)] {
+            assert!(!is_main_gbuffer_phase(phase), "non-main-gbuffer phase {phase:?}");
+        }
+        assert_eq!(small_meshlets_tenths_in(false, Some(67), || unreachable!(), || unreachable!()), 0);
+        assert_eq!(small_meshlets_tenths_in(true, Some(21), || unreachable!(), || unreachable!()), 0);
+        assert_eq!(small_meshlets_tenths_in(true, None, || unreachable!(), || unreachable!()), 0);
+        assert_eq!(small_meshlets_tenths_in(true, Some(67), || true, || unreachable!()), 0);
+        assert_eq!(small_meshlets_tenths_in(true, Some(67), || false, || 5), 5);
+        assert_eq!(closer_in(true, false, true, false, 5), 1);
+        assert_eq!(closer_in(true, true, true, true, 5), 1 | 2 | 4 | (5 << 3));
+        assert_eq!(closer_in(false, false, false, true, 40) >> 10, 0);
+        assert_eq!(reads_said([0, 0], [0, 0], || unreachable!()), None);
+        assert!(!reads_said([10, 2], [0, 12], || unreachable!()).unwrap().contains("small_meshlets"));
+        let line = reads_said([10, 2], [7, 5], || 5).unwrap();
+        assert!(line.contains("7 dispatches culled groups under 0.5 px and 5 kept all (XIAOHU_NATIVE_SMALL_MESHLETS, small_meshlets)"), "{line}");
+        // The word has no other bits, and bits 2..9 only where a program that knows of them is in place.
+        assert_eq!((closer() >> 10, closer() >> 2 != 0 && !crate::render::renewed::reads_together()), (0, false));
     }
 
     /// "Faster ray tracing on NVIDIA" asks for the programs of the light and the closer test of single things, and for nothing else here.
@@ -1118,5 +1336,105 @@ pub(super) mod tests {
         assert_eq!(&program_of(all, &pack, grass, Stage::Mesh, None).unwrap().code[..], b"ours, wide");
         assert_eq!(&program_of(says(&[("XIAOHU_NATIVE_WIDE_LOADS", "0")]), &pack, grass, Stage::Mesh, None).unwrap().code[..], b"ours");
         assert!(program_of(all, &pack, 1, Stage::Mesh, None).is_none());
+    }
+
+    #[test]
+    fn short_leaves_defaults_off_and_uses_own_forms_for_89a62261_alone() {
+        let (mesh_b, pixel_b) = (Data::of(MESH).written(), Data::of(PIXEL).written());
+        let (skinned, pixel, rigid) = (SHORT_LEAVES_MESH, LEAVES[1].1[0], LEAVES[0].0);
+        let base = says(&[]);
+        let short = says(&[("XIAOHU_NATIVE_SHORT_LEAVES", "1")]);
+        assert!(!base.short_leaves && short.short_leaves && !NONE.short_leaves);
+        assert_eq!(Asked::of(0x1002, false, |_| Some("1".to_owned())), NONE);
+        // Default key omits `short_leaves: false`; enabling changes the pipeline key.
+        assert!(!String::from_utf8(key_of(base)).unwrap().contains("short_leaves"));
+        assert_ne!(key_of(base), key_of(short));
+        // Only 89a62261 drops WIDE -> OWN; rigid leaves and other groups keep WIDE, OWN.
+        assert_eq!(base.forms(skinned, Stage::Mesh, None), [WIDE, OWN]);
+        assert_eq!(short.forms(skinned, Stage::Mesh, None), [OWN]);
+        assert_eq!(short.forms(rigid, Stage::Mesh, None), [WIDE, OWN]);
+        assert_eq!(short.forms(pixel, Stage::Pixel, Some(skinned)), [WIDE, OWN]);
+        // LEAVES=0 and AS_TRANSLATED still take precedence over SHORT_LEAVES.
+        assert!(says(&[("XIAOHU_NATIVE_SHORT_LEAVES", "1"), ("XIAOHU_NATIVE_LEAVES", "0")]).forms(skinned, Stage::Mesh, None).is_empty());
+        assert!(says(&[("XIAOHU_NATIVE_SHORT_LEAVES", "1"), ("XIAOHU_NATIVE_AS_TRANSLATED", "89a622617919c92a")]).forms(skinned, Stage::Mesh, None).is_empty());
+        // GROUP_VOTE / FAR_LEAVES keep using their ASKS builds instead of SHORT_LEAVES.
+        assert_eq!(
+            says(&[("XIAOHU_NATIVE_SHORT_LEAVES", "1"), ("XIAOHU_NATIVE_GROUP_VOTE", "1")]).forms(skinned, Stage::Mesh, None),
+            [WIDE + FURTHER, OWN + FURTHER, WIDE, OWN]
+        );
+        // With WIDE_PAIRS=1, 89a62261 pair keeps OWN_PAIR / OWN when SHORT_LEAVES=1 so `renewed` stays in place.
+        let words = |part, end: &[u8]| [container(part, &[value("halves", 0, 1, 0xf)]), end.to_vec()].concat();
+        let pack = pack(
+            "nvidia-short-leaves",
+            &[
+                (skinned, 4, 0, mesh_b.clone(), b"title's".to_vec()),
+                (skinned, 4, OWN, mesh_b.clone(), b"ours".to_vec()),
+                (skinned, 4, WIDE, mesh_b.clone(), b"ours, wide".to_vec()),
+                (skinned, 4, OWN_PAIR, vec![], words(b"OSG1", b"pair")),
+                (skinned, 4, OWN_PAIR_WIDE, vec![], words(b"OSG1", b"wide")),
+                (pixel, 2, 0, pixel_b.clone(), b"title's".to_vec()),
+                (pixel, 2, OWN, pixel_b, b"ours".to_vec()),
+                (pixel, 2, OWN_PAIR, vec![], words(b"ISG1", b"")),
+            ],
+        );
+        let wide_only = says(&[("XIAOHU_NATIVE_WIDE_PAIRS", "1")]);
+        let wide_short = says(&[("XIAOHU_NATIVE_WIDE_PAIRS", "1"), ("XIAOHU_NATIVE_SHORT_LEAVES", "1")]);
+        let p_wide = pair_of(wide_only, &pack, skinned, pixel).unwrap();
+        let p_short = pair_of(wide_short, &pack, skinned, pixel).unwrap();
+        assert!(p_wide.codes[0].ends_with(b"wide") && p_wide.stands[0].as_ref().unwrap().code.ends_with(b"wide"));
+        assert!(p_short.codes[0].ends_with(b"pair") && &p_short.stands[0].as_ref().unwrap().code[..] == b"ours");
+    }
+
+    /// `SAVINGS` brings `closer_plants` and `SHORT_LEAVES` through `says` on NVIDIA alone; a switch of their own goes first.
+    #[test]
+    fn savings_switches_enable_closer_plants_and_short_leaves_and_own_switch_wins() {
+        let from_savings = |maker, own: &'static [(&str, &str)]| {
+            Asked::of(maker, false, |name| {
+                own.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_owned())
+                    .or_else(|| {
+                        ["XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS", super::super::renewed::SHORT_LEAVES_SWITCH]
+                            .contains(&name)
+                            .then(|| "1".to_owned())
+                    })
+            })
+        };
+        let on = from_savings(NVIDIA, &[]);
+        assert_eq!((on.hidden, on.short_leaves), ([false, true], true));
+        assert_ne!(key_of(on), key_of(says(&[])));
+        assert_eq!(from_savings(0x1002, &[]), NONE);
+        let back = from_savings(NVIDIA, &[("XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS", "0"), ("XIAOHU_NATIVE_SHORT_LEAVES", "0")]);
+        assert_eq!((back.hidden, back.short_leaves), ([false, false], false));
+    }
+
+    #[test]
+    fn small_parts_at_speed_targets_single_objects_at_speed_alone() {
+        let there = |said: &'static [(&str, &str)]| HIDDEN.map(|h| says(said).forms(h, Stage::Compute, None).contains(&OWN));
+        // Brings OWN for HIDDEN[0] (single objects: cars, props) alone, never HIDDEN[1] (batched trees/foliage).
+        assert_eq!(there(&[("XIAOHU_NATIVE_SMALL_PARTS_AT_SPEED", "1")]), [true, false]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_PC_PARTS", "small_parts_at_speed,nothing:60")]), [true, false]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_PC_PARTS", "small_parts_at_speed"), ("XIAOHU_NATIVE_SMALL_PARTS_AT_SPEED", "0")]), [false, false]);
+        assert_eq!(Asked::of(0x1002, false, |_| Some("1".to_owned())).hidden, [false, false]);
+        assert_eq!(
+            [None, Some(""), Some("2.0"), Some("1.5"), Some("0.1"), Some("99"), Some("-1"), Some("nan"), Some("inf")].map(small_speed_tenths_of),
+            [20, 20, 20, 15, 5, 60, 5, 20, 20]
+        );
+        // Only active for HIDDEN[0] while fast, in main G-buffer phases, outside cutscenes.
+        assert_eq!(small_parts_at_speed_tenths_in(false, Some(HIDDEN[0]), true, Some(67), || unreachable!(), || unreachable!()), 0);
+        assert_eq!(small_parts_at_speed_tenths_in(true, Some(HIDDEN[1]), true, Some(67), || unreachable!(), || unreachable!()), 0);
+        assert_eq!(small_parts_at_speed_tenths_in(true, None, true, Some(67), || unreachable!(), || unreachable!()), 0);
+        assert_eq!(small_parts_at_speed_tenths_in(true, Some(HIDDEN[0]), false, Some(67), || unreachable!(), || unreachable!()), 0);
+        assert_eq!(small_parts_at_speed_tenths_in(true, Some(HIDDEN[0]), true, Some(25), || unreachable!(), || unreachable!()), 0);
+        assert_eq!(small_parts_at_speed_tenths_in(true, Some(HIDDEN[0]), true, Some(43), || unreachable!(), || unreachable!()), 0);
+        assert_eq!(small_parts_at_speed_tenths_in(true, Some(HIDDEN[0]), true, Some(67), || true, || unreachable!()), 0);
+        assert_eq!(small_parts_at_speed_tenths_in(true, Some(HIDDEN[0]), true, Some(67), || false, || 20), 20);
+        // Monotonic composition with static SMALL_MESHLETS: never weakens baseline, raises at speed.
+        assert_eq!(5u32.max(small_parts_at_speed_tenths_in(true, Some(HIDDEN[0]), false, Some(67), || false, || 20)), 5);
+        assert_eq!(5u32.max(small_parts_at_speed_tenths_in(true, Some(HIDDEN[0]), true, Some(67), || false, || 20)), 20);
+        assert_eq!(closer_in(false, false, true, true, 20), 4 | (20 << 3));
+        let line = reads_said_with_speed([10, 0], [0, 10], [6, 4], || unreachable!(), || 20, || 24.5).unwrap();
+        assert!(!line.contains("small_meshlets"), "must not report static small_meshlets when off: {line}");
+        assert!(line.contains("at speed (24.5 m/s): 6 single-object dispatches culled groups under 2.0 px and 4 kept baseline"), "{line}");
     }
 }

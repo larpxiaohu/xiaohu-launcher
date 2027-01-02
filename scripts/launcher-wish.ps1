@@ -116,6 +116,81 @@ $WishEnglish = @{
     w_ram16         = 'Why: this PC has {0} GB of memory, and the game needs settings that take less.'
 }
 function Get-WishText([string]$Key, [object[]]$With = @(), [string]$Language = '') { return (Get-LauncherText "launcher.wish.$Key" ([string]$WishEnglish[$Key]) $With $Language) }
+# Said since 4.3.2, in every language here (Get-TableText): what of a look stays as the player set it, and what a click on a mode turns on.
+$WishMoreSaid = @{
+    'en' = @{
+        stays     = 'You chose these yourself, so this look leaves them as they are: {0}. You can change them in Settings.'
+        mode_both = 'Mode {0} runs with frame generation and without a frame limit. You can change both in Settings.'
+        mode_fg   = 'Mode {0} runs with frame generation. You can change that in Settings.'
+        mode_free = 'Mode {0} runs without a frame limit. You can change that in Settings.'
+    }
+    'de' = @{
+        stays     = 'Das hast du selbst gew\u00e4hlt, darum bleibt es auch hier, wie es ist: {0}. \u00c4ndern kannst du es in den Einstellungen.'
+        mode_both = 'Modus {0} l\u00e4uft mit Frame Generation und ohne FPS-Limit. Beides kannst du in den Einstellungen \u00e4ndern.'
+        mode_fg   = 'Modus {0} l\u00e4uft mit Frame Generation. Das kannst du in den Einstellungen \u00e4ndern.'
+        mode_free = 'Modus {0} l\u00e4uft ohne FPS-Limit. Das kannst du in den Einstellungen \u00e4ndern.'
+    }
+    'es' = @{
+        stays     = 'Esto lo elegiste t\u00fa, as\u00ed que aqu\u00ed se queda como est\u00e1: {0}. Puedes cambiarlo en Ajustes.'
+        mode_both = 'El modo {0} funciona con generaci\u00f3n de fotogramas y sin l\u00edmite de fps. Puedes cambiar ambas cosas en Ajustes.'
+        mode_fg   = 'El modo {0} funciona con generaci\u00f3n de fotogramas. Puedes cambiarlo en Ajustes.'
+        mode_free = 'El modo {0} funciona sin l\u00edmite de fps. Puedes cambiarlo en Ajustes.'
+    }
+    'fr' = @{
+        stays     = 'Tu as choisi ceci toi-m\u00eame, donc rien n''y change ici : {0}. Tu peux le modifier dans les Param\u00e8tres.'
+        mode_both = 'Le mode {0} tourne avec la g\u00e9n\u00e9ration d''images et sans limite de FPS. Tu peux modifier les deux dans les Param\u00e8tres.'
+        mode_fg   = 'Le mode {0} tourne avec la g\u00e9n\u00e9ration d''images. Tu peux le modifier dans les Param\u00e8tres.'
+        mode_free = 'Le mode {0} tourne sans limite de FPS. Tu peux le modifier dans les Param\u00e8tres.'
+    }
+    'it' = @{
+        stays     = 'Questo lo hai scelto tu, quindi qui resta com''\u00e8: {0}. Puoi cambiarlo nelle Impostazioni.'
+        mode_both = 'La modalit\u00e0 {0} usa la generazione di frame e non ha limite di frame rate. Puoi cambiare entrambe le cose nelle Impostazioni.'
+        mode_fg   = 'La modalit\u00e0 {0} usa la generazione di frame. Puoi cambiarlo nelle Impostazioni.'
+        mode_free = 'La modalit\u00e0 {0} non ha limite di frame rate. Puoi cambiarlo nelle Impostazioni.'
+    }
+    'pl' = @{
+        stays     = 'To zosta\u0142o wybrane r\u0119cznie, wi\u0119c tutaj si\u0119 nie zmienia: {0}. Mo\u017cesz to zmieni\u0107 w Ustawieniach.'
+        mode_both = 'Tryb {0} dzia\u0142a z generowaniem klatek i bez limitu klatek. Jedno i drugie mo\u017cesz zmieni\u0107 w Ustawieniach.'
+        mode_fg   = 'Tryb {0} dzia\u0142a z generowaniem klatek. Mo\u017cesz to zmieni\u0107 w Ustawieniach.'
+        mode_free = 'Tryb {0} dzia\u0142a bez limitu klatek. Mo\u017cesz to zmieni\u0107 w Ustawieniach.'
+    }
+    'pt-BR' = @{
+        stays     = 'Isto foi escolhido por voc\u00ea, ent\u00e3o aqui fica como est\u00e1: {0}. Voc\u00ea pode mudar nas Configura\u00e7\u00f5es.'
+        mode_both = 'O modo {0} roda com gera\u00e7\u00e3o de quadros e sem limite de taxa de quadros. Voc\u00ea pode mudar as duas coisas nas Configura\u00e7\u00f5es.'
+        mode_fg   = 'O modo {0} roda com gera\u00e7\u00e3o de quadros. Voc\u00ea pode mudar isso nas Configura\u00e7\u00f5es.'
+        mode_free = 'O modo {0} roda sem limite de taxa de quadros. Voc\u00ea pode mudar isso nas Configura\u00e7\u00f5es.'
+    }
+    'ru' = @{
+        stays     = '\u042d\u0442\u043e \u0432\u044b \u0432\u044b\u0431\u0440\u0430\u043b\u0438 \u0441\u0430\u043c\u0438, \u043f\u043e\u044d\u0442\u043e\u043c\u0443 \u0437\u0434\u0435\u0441\u044c \u043e\u043d\u043e \u043d\u0435 \u043c\u0435\u043d\u044f\u0435\u0442\u0441\u044f: {0}. \u0418\u0437\u043c\u0435\u043d\u0438\u0442\u044c \u043c\u043e\u0436\u043d\u043e \u0432 \u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u0445.'
+        mode_both = '\u0420\u0435\u0436\u0438\u043c {0} \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 \u0441 \u0433\u0435\u043d\u0435\u0440\u0430\u0446\u0438\u0435\u0439 \u043a\u0430\u0434\u0440\u043e\u0432 \u0438 \u0431\u0435\u0437 \u043b\u0438\u043c\u0438\u0442\u0430 FPS. \u0418 \u0442\u043e \u0438 \u0434\u0440\u0443\u0433\u043e\u0435 \u043c\u043e\u0436\u043d\u043e \u0438\u0437\u043c\u0435\u043d\u0438\u0442\u044c \u0432 \u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u0445.'
+        mode_fg   = '\u0420\u0435\u0436\u0438\u043c {0} \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 \u0441 \u0433\u0435\u043d\u0435\u0440\u0430\u0446\u0438\u0435\u0439 \u043a\u0430\u0434\u0440\u043e\u0432. \u042d\u0442\u043e \u043c\u043e\u0436\u043d\u043e \u0438\u0437\u043c\u0435\u043d\u0438\u0442\u044c \u0432 \u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u0445.'
+        mode_free = '\u0420\u0435\u0436\u0438\u043c {0} \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 \u0431\u0435\u0437 \u043b\u0438\u043c\u0438\u0442\u0430 FPS. \u042d\u0442\u043e \u043c\u043e\u0436\u043d\u043e \u0438\u0437\u043c\u0435\u043d\u0438\u0442\u044c \u0432 \u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u0445.'
+    }
+    'tr' = @{
+        stays     = 'Bunlar\u0131 siz se\u00e7tiniz, bu y\u00fczden burada oldu\u011fu gibi kal\u0131r: {0}. Ayarlardan de\u011fi\u015ftirebilirsiniz.'
+        mode_both = 'Mod {0} kare \u00fcretimiyle ve FPS s\u0131n\u0131r\u0131 olmadan \u00e7al\u0131\u015f\u0131r. \u0130kisini de Ayarlardan de\u011fi\u015ftirebilirsiniz.'
+        mode_fg   = 'Mod {0} kare \u00fcretimiyle \u00e7al\u0131\u015f\u0131r. Bunu Ayarlardan de\u011fi\u015ftirebilirsiniz.'
+        mode_free = 'Mod {0} FPS s\u0131n\u0131r\u0131 olmadan \u00e7al\u0131\u015f\u0131r. Bunu Ayarlardan de\u011fi\u015ftirebilirsiniz.'
+    }
+    'cs' = @{
+        stays     = 'Tohle jste si zvolili sami, proto to tady z\u016fst\u00e1v\u00e1, jak to je: {0}. Zm\u011bnit to m\u016f\u017eete v Nastaven\u00ed.'
+        mode_both = 'Re\u017eim {0} b\u011b\u017e\u00ed s generov\u00e1n\u00edm sn\u00edmk\u016f a bez limitu sn\u00edmk\u016f. Oboj\u00ed m\u016f\u017eete zm\u011bnit v Nastaven\u00ed.'
+        mode_fg   = 'Re\u017eim {0} b\u011b\u017e\u00ed s generov\u00e1n\u00edm sn\u00edmk\u016f. M\u016f\u017eete to zm\u011bnit v Nastaven\u00ed.'
+        mode_free = 'Re\u017eim {0} b\u011b\u017e\u00ed bez limitu sn\u00edmk\u016f. M\u016f\u017eete to zm\u011bnit v Nastaven\u00ed.'
+    }
+    'zh-CN' = @{
+        stays     = '\u4ee5\u4e0b\u662f\u60a8\u81ea\u5df1\u9009\u62e9\u7684\uff0c\u56e0\u6b64\u8fd9\u91cc\u4fdd\u6301\u4e0d\u53d8\uff1a{0}\u3002\u60a8\u53ef\u4ee5\u5728\u8bbe\u7f6e\u4e2d\u66f4\u6539\u3002'
+        mode_both = '\u6a21\u5f0f {0} \u4f7f\u7528\u5e27\u751f\u6210\uff0c\u5e76\u4e14\u6ca1\u6709\u5e27\u7387\u4e0a\u9650\u3002\u4e24\u8005\u90fd\u53ef\u4ee5\u5728\u8bbe\u7f6e\u4e2d\u66f4\u6539\u3002'
+        mode_fg   = '\u6a21\u5f0f {0} \u4f7f\u7528\u5e27\u751f\u6210\u3002\u60a8\u53ef\u4ee5\u5728\u8bbe\u7f6e\u4e2d\u66f4\u6539\u3002'
+        mode_free = '\u6a21\u5f0f {0} \u6ca1\u6709\u5e27\u7387\u4e0a\u9650\u3002\u60a8\u53ef\u4ee5\u5728\u8bbe\u7f6e\u4e2d\u66f4\u6539\u3002'
+    }
+    'zh-TW' = @{
+        stays     = '\u4ee5\u4e0b\u662f\u60a8\u81ea\u5df1\u9078\u64c7\u7684\uff0c\u56e0\u6b64\u9019\u88e1\u4fdd\u6301\u4e0d\u8b8a\uff1a{0}\u3002\u60a8\u53ef\u4ee5\u5728\u8a2d\u5b9a\u4e2d\u66f4\u6539\u3002'
+        mode_both = '\u6a21\u5f0f {0} \u4f7f\u7528\u5f71\u683c\u751f\u6210\uff0c\u4e26\u4e14\u6c92\u6709\u5e40\u7387\u4e0a\u9650\u3002\u5169\u8005\u90fd\u53ef\u4ee5\u5728\u8a2d\u5b9a\u4e2d\u66f4\u6539\u3002'
+        mode_fg   = '\u6a21\u5f0f {0} \u4f7f\u7528\u5f71\u683c\u751f\u6210\u3002\u60a8\u53ef\u4ee5\u5728\u8a2d\u5b9a\u4e2d\u66f4\u6539\u3002'
+        mode_free = '\u6a21\u5f0f {0} \u6c92\u6709\u5e40\u7387\u4e0a\u9650\u3002\u60a8\u53ef\u4ee5\u5728\u8a2d\u5b9a\u4e2d\u66f4\u6539\u3002'
+    }
+}
 
 # ---- Whose a value is -------------------------------------------------------------------------------------------
 
@@ -230,9 +305,9 @@ function Get-WishNow($Pc, $St) {
     $weak = (& $on 'weak') -in '1', 'on', 'true', 'yes'
     return @{
         Mode = $mode; Scale = $scale; Weak = $weak; Card6 = $card6; Preset = (& $on 'preset') -in '1', 'on', 'true', 'yes'
-        Rt = if ($rt) { $rt -in '1', 'on', 'true', 'yes' } else { $Pc.RtByItself -and -not $Pc.NoRays -and $mode -ne '16' -and -not $card6 }
+        Rt = if ($rt) { $rt -in '1', 'on', 'true', 'yes', 'hardware' } else { $Pc.RtByItself -and -not $Pc.NoRays -and $mode -ne '16' -and -not $card6 }
         Fg = if ($mode -eq '16') { $weak -and $Pc.Fg -and $Pc.CardMB -ge 7000 -and $fg -notin '0', 'off' }
-            elseif ($fg) { $fg -notin '0', '1', 'off', 'false', 'no' } else { $Pc.Fg -and $mode -ne '2' -and -not $card6 }
+            elseif ($fg) { $fg -notin '0', 'off', 'false', 'no' } elseif (-not $Pc.Native -and $St.Map.Contains('VICTORY_MENU_FRAMEGEN')) { $false } else { $Pc.Fg -and $mode -ne '2' -and -not $card6 }
     }
 }
 
@@ -312,6 +387,43 @@ function Get-WishPlan([string]$Wish, $Pc, $St) {
         elseif ($Wish -eq 'picture' -and $set.Count) { @{ Key = 'w_picture'; With = @($gpu) } }
         else { @{ Key = 'w_balanced'; With = @($gpu, $Pc.RamGB) } }
     return @{ Wish = $Wish; Mode = $mode; Set = $set; Parts = $parts; Why = $why; Kept = @($kept) }
+}
+
+# The rows an answer would have otherwise, had the player not chosen them: of the mode, the render scale, frame generation, ray tracing and the limit.
+# (Held against how the game would start with the whole of that answer: a row that says the same already is not named.)
+function Get-WishStays([string]$Wish, $Pc, $St) {
+    $rows = 'mode', 'scale', 'fg', 'rt', 'cap'
+    $free = @{ Map = [ordered]@{}; Ini = $St.Ini.Clone(); Rows = @{}; Own = [ordered]@{}; ModeByHand = $false }
+    $names = @($rows | ForEach-Object { $WishRows[$_].Names }); $inis = @($rows | ForEach-Object { $WishRows[$_].Ini }) + 'upscaler'
+    foreach ($k in $St.Map.Keys) { if ($names -notcontains $k) { $free.Map[$k] = $St.Map[$k] } }
+    foreach ($k in $St.Own.Keys) { if ($free.Map.Contains($k)) { $free.Own[$k] = $St.Own[$k] } }
+    foreach ($k in $St.Rows.Keys) { if ($inis -notcontains $k) { $free.Rows[$k] = $St.Rows[$k] } }
+    foreach ($k in 'mode', 'mode_chosen', 'render_scale', 'render_scale_chosen') { $free.Ini.Remove($k) }
+    $plan = Get-WishPlan $Wish $Pc $free
+    foreach ($row in $plan.Set.Keys) { if ($row -ne 'mode') { $free.Map[$WishRows[$row].Key] = "$($plan.Set[$row])" } }
+    $free.Ini['mode'] = $plan.Mode; $free.Ini['mode_chosen'] = '1'
+    $to = Get-WishNow $Pc $free; $is = Get-WishNow $Pc $St
+    return @(foreach ($row in $rows) {
+            $s = Get-WishRowState $row $St
+            if ($s.Who -ne 'hand') { continue }
+            $other = switch ($row) {
+                'mode' { "$($is.Mode)" -ne "$($to.Mode)" } 'scale' { $Pc.Scales -and [Math]::Abs([double]$is.Scale - [double]$to.Scale) -gt 0.01 } 'fg' { [bool]$is.Fg -ne [bool]$to.Fg } 'rt' { [bool]$is.Rt -ne [bool]$to.Rt }
+                'cap' { $plan.Set.Contains('cap') -and "$($s.Value)" -ne "$($plan.Set['cap'])" }
+            }
+            if ($other) { $row }
+        })
+}
+function Get-WishStaysLine([string[]]$Rows, [string]$Language = '') {
+    if (-not $Rows) { return '' }
+    $names = @($Rows | ForEach-Object { Get-LauncherText $WishRows[$_].Label $WishRows[$_].English @() $Language })
+    return (Get-TableText $WishMoreSaid 'stays' @($names -join ', ') $Language)
+}
+# What a click on another mode turns on without having been asked: generated frames, and no limit of the frame rate. $Was, $Is: Get-ModeExpectedValues.
+function Get-ModeTurnsOnLine([string]$Mode, $Was, $Is, [string]$Language = '') {
+    $free = "$($Is.FrameRate)" -eq 'uncapped'
+    $fg = $Is.FgOn -eq $true -and ($free -or $Was.FgOn -ne $true)
+    $key = if ($fg -and $free) { 'mode_both' } elseif ($fg) { 'mode_fg' } elseif ($free) { 'mode_free' } else { return '' }
+    return (Get-TableText $WishMoreSaid $key @($Mode) $Language)
 }
 
 # The two lines on it.
@@ -582,8 +694,11 @@ function Save-WishChanges([string]$Path, [string]$Dir, $Changes, [string]$Wish =
             }
             if ($Wish -eq 'pro' -and "$($Changes['mode'])" -eq '1') { $ini['native_chose_fg'] = '1' }
         }
-        foreach ($k in 'undo', 'undo_own', 'undo_wish', 'undo_about', 'undo_hash', 'undo_nat_chosen') { $ini.Remove($k) }
-        if ($list.Count -or $Wish) {
+        # (A click that wrote no line leaves the way back of the change before it alone: GitHub issue 40.)
+        $keepsUndo = -not $list.Count -and "$($ini['undo'])"
+        if (-not $keepsUndo) { foreach ($k in 'undo', 'undo_own', 'undo_wish', 'undo_about', 'undo_hash', 'undo_nat_chosen') { $ini.Remove($k) } }
+        if ($keepsUndo) { $ini['undo_about'] = $About }
+        if (-not $keepsUndo -and ($list.Count -or $Wish)) {
             $ini['undo'] = $list -join '|'; $ini['undo_own'] = $was.Own; $ini['undo_wish'] = $was.Wish; $ini['undo_about'] = $About
             $ini['undo_nat_chosen'] = "$($was.NatRr)|$($was.NatFg)"
             # Of the file as it is now, and whether there was one before; '' where it was not touched.

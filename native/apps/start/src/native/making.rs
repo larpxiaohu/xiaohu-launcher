@@ -43,6 +43,8 @@ pub(super) struct Step {
     version: u32,
     /// The same for an NVIDIA card's: what changes for those alone costs nobody else a wait.
     nvidia: u32,
+    /// And the same for an RX 9000's.
+    rx_9000: u32,
     /// What the launcher calls it.
     label: &'static str,
     /// The bytes it takes on the disk at the most, `work` included.
@@ -69,14 +71,16 @@ pub(super) const STEPS: [Step; 1] = [
     // wide builds of pairs. They run for nobody who does not ask, and a file made before has none of them: there the two switches do nothing.
     // 9 on NVIDIA's: the ground's plants and two of the leaves' programs ask the renderer for a word, the two that choose the groups of triangles are there
     // in a form of ours, the three of the probes' light can leave out every other point; and with them come the jobs of the rays and the march through fog,
-    // which a file of 8 made before them has not. Every other is taken from the file before. The others' cards have nothing of it and stay at 13.)
-    Step { file: "render.pack", tag: b"XNATIVE2", version: 13, nvidia: 9, label: "native.step.programs", room: 2 << 30, make: Some(super::programs::make) },
+    // which a file of 8 made before them has not. Every other is taken from the file before. The others' cards have nothing of it and stay at 13. 15 on an RX 9000,
+    // 14 left out as 6 was: a computed row of a constant buffer stays within it, and a half is widened without a mask. The others' programs are what they were. 16: seven quick programs by hand.
+    // (A file says which kind of card it is for beside its number: one for an RX 7000 at 15 is never taken for an RX 9000's, nor the other way round.))
+    Step { file: "render.pack", tag: b"XNATIVE2", version: 13, nvidia: 9, rx_9000: 16, label: "native.step.programs", room: 2 << 30, make: Some(super::programs::make) },
 ];
 
 /// The raw forms of the programs behind the reflections, for players who want those (`rr_raw`): the program does without. The other pack stays as it
 /// is, so nobody waits for that again. (Of the same converter: with its numbers.)
 const RAW: [Step; 1] =
-    [Step { file: "render.raw.pack", tag: b"XNATIVE2", version: STEPS[0].version, nvidia: STEPS[0].nvidia, label: "native.step.programs", room: 64 << 20, make: Some(super::programs::make_raw) }];
+    [Step { file: "render.raw.pack", label: "native.step.programs", room: 64 << 20, make: Some(super::programs::make_raw), ..STEPS[0] }];
 
 /// Whether the raw forms are still to be made.
 pub(super) fn wants_raw(folder: &Path, build: &str) -> bool {
@@ -95,7 +99,7 @@ pub(super) fn raw(game: &Path, folder: &Path, build: &str) -> Result<()> {
 
 /// The programs mods bring, which the game's own files do not have ([`super::programs::gather`]): a small pack beside the big one, of the same converter.
 const MORE: [Step; 1] =
-    [Step { file: "render.more.pack", tag: b"XNATIVE2", version: STEPS[0].version, nvidia: STEPS[0].nvidia, label: "native.step.programs", room: 64 << 20, make: Some(super::programs::make_more) }];
+    [Step { file: "render.more.pack", label: "native.step.programs", room: 64 << 20, make: Some(super::programs::make_more), ..STEPS[0] }];
 
 /// Whether it is still to be made. `new`: there are programs since that are not in it. The one there is serves until then, if it is of this game, card and
 /// converter: whatever keeps the new one from being made takes nothing from it.
@@ -239,7 +243,14 @@ pub(super) fn of_this_archive(game: &Path, folder: &Path) {
 impl Step {
     /// This step's number for the kind of card `build` names.
     fn version(&self, build: &str) -> u32 {
-        if build.split_once(' ').is_some_and(|b| b.1.starts_with("nvidia-")) { self.nvidia } else { self.version }
+        let card = build.split_once(' ').map_or("", |b| b.1);
+        if card.starts_with("nvidia-") {
+            self.nvidia
+        } else if card.parse::<xiaohu_native_pack::Card>().is_ok_and(|card| card.rdna4) {
+            self.rx_9000
+        } else {
+            self.version
+        }
     }
 
     fn note(&self, folder: &Path) -> PathBuf {
@@ -408,7 +419,7 @@ mod tests {
     }
 
     fn step(make: fn(&Task) -> Result<()>) -> Step {
-        Step { file: "render.pack", tag: b"XNATIVE2", version: 1, nvidia: 1, label: "native.step.programs", room: 1 << 10, make: Some(make) }
+        Step { file: "render.pack", tag: b"XNATIVE2", version: 1, nvidia: 1, rx_9000: 1, label: "native.step.programs", room: 1 << 10, make: Some(make) }
     }
 
     #[test]
@@ -483,7 +494,7 @@ mod tests {
         assert!(wants_more(&folder, GAME, true) && file.is_file() && !MORE[0].note(&folder).exists());
         assert!(wants_more(&folder, GAME, false) && file.is_file(), "the same game's stays");
         assert!(wants_more(&folder, OTHER, false) && !file.exists());
-        assert_eq!((MORE[0].version, MORE[0].nvidia), (STEPS[0].version, STEPS[0].nvidia));
+        assert_eq!([&MORE[0], &RAW[0]].map(|s| (s.version, s.nvidia, s.rx_9000)), [(STEPS[0].version, STEPS[0].nvidia, STEPS[0].rx_9000); 2]);
     }
 
     /// Programs were left out for a crash, which may have been chance: a few later starts try again, not every one for ever.
@@ -652,6 +663,34 @@ mod tests {
         std::fs::remove_file(new[0].damaged(&folder)).unwrap();
         std::fs::remove_file(new[0].note(&folder)).unwrap();
         assert!(new[0].before(&folder, &nvidia).is_none());
+    }
+
+    /// An RX 9000 has a number of its own: every other card's file stays, and a file never counts for a card of another kind, whatever its number is.
+    #[test]
+    fn a_change_for_an_rx_9000_costs_the_others_nothing() {
+        let at = Scratch::new("rx-9000");
+        let (game, folder) = (at.0.join("game.exe"), at.0.join("native"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&game, b"12345678").unwrap();
+        let build = |card: &str| format!("{GAME} {card}");
+        let (old, new) = ([step(stand_in)], [Step { rx_9000: 3, ..step(stand_in) }]);
+        let others = ["nvidia-32", "amd-64-rdna2", "amd-64-later", "amd-64-later-without-rays", "amd-64-later-other4", "other-32"];
+        let nines = ["amd-64-rdna4", "amd-64-rdna4-without-rays", "amd-64-rdna4-other1"];
+        for card in others {
+            all(&game, &folder, &build(card), &old).unwrap();
+            assert!(missing(&folder, &build(card), &new).is_empty(), "{card}");
+            // Another card is put in: made again, with either number.
+            assert!(nines.iter().all(|nine| missing(&folder, &build(nine), &old).len() == 1 && missing(&folder, &build(nine), &new).len() == 1), "{card}");
+        }
+        for card in nines {
+            all(&game, &folder, &build(card), &old).unwrap();
+            assert_eq!(missing(&folder, &build(card), &new).len(), 1, "{card}");
+            assert!(new[0].before(&folder, &build(card)).is_none(), "{card}: two numbers on, so nothing is taken from the old one");
+            all(&game, &folder, &build(card), &new).unwrap();
+            assert!(missing(&folder, &build(card), &new).is_empty(), "{card}");
+            let all_at_three = [Step { version: 3, nvidia: 3, ..step(stand_in) }];
+            assert!(others.iter().all(|other| missing(&folder, &build(other), &new).len() == 1 && missing(&folder, &build(other), &all_at_three).len() == 1), "{card}");
+        }
     }
 
     #[test]

@@ -78,6 +78,8 @@ pub struct World {
     /// The image's second and third rows of an identity, as it stores them.
     pub row1: [f32; 2],
     pub row2: [i32; 2],
+    /// Distance squared (metres^2) from which RT entities step to a simpler LOD (`f32::INFINITY`: off).
+    pub simpler_from_sq: f32,
 }
 
 #[cfg(test)]
@@ -123,6 +125,7 @@ impl World {
             mark_scale: 2.0,
             scene_geometry: 0xC_3000,
             row2: [0, 0x3F80_0000],
+            simpler_from_sq: f32::INFINITY,
         }
     }
 }

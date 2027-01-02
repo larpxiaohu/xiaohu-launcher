@@ -962,7 +962,7 @@ try {
     # ---- 13. All 11 locales check ----
     $marks = { param([string]$Text) @([regex]::Matches($Text, '\{\d\}') | ForEach-Object { $_.Value } | Sort-Object) -join '' }
     $locFiles = @([IO.Directory]::GetFiles("$tree\locales", '*.json'))
-    Test-That ($locFiles.Count -eq 11) 'all 11 locale files present'
+    Test-That ($locFiles.Count -eq 12) 'all 12 locale files present'
     foreach ($lf in $locFiles) {
         $tag = [IO.Path]::GetFileNameWithoutExtension($lf)
         $m = ([IO.File]::ReadAllText($lf, [Text.Encoding]::UTF8) | ConvertFrom-Json).messages

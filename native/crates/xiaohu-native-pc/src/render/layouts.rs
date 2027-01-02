@@ -24,7 +24,7 @@ use super::decode::Part;
 use super::fast::Map;
 use super::textures::{DEPTH, TARGET, Tex, UNORDERED};
 use super::waits::{Wait, Waits};
-use crate::engine::parts::{COMPUTE_WAITS, FEWER_CHANGES, TWIN_ANEW, TWIN_PLANES, WRITTEN_LATE, WRITTEN_NAMED};
+use crate::engine::parts::{COMPUTE_WAITS, DEPTH_COPY_DIRECT, FEWER_CHANGES, LAMP_MAPS_WHOLE, TWIN_ANEW, TWIN_PLANES, WRITTEN_LATE, WRITTEN_NAMED};
 
 /// A layout a texture of ours can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,6 +114,40 @@ fn written_late() -> bool {
         return true;
     }
     WRITTEN_LATE.on() || WRITTEN_NAMED.on()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`twins_late`] on this thread.
+    static TEST_TWINS_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`depth_copy_direct`] on this thread.
+    static TEST_DEPTH_COPY_DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `XIAOHU_NATIVE_PC_DEPTH_COPY_DIRECT=1` (off by default): keeps single-plane depth textures at home when
+/// transitioned to `WRITTEN` (both at list entry and mid-list in [`Tracker::state`]) so whole-texture
+/// `CS_DepthCopy` dispatches can copy directly via `CopyResource` without twin hand-overs.
+pub(super) fn depth_copy_direct() -> bool {
+    #[cfg(test)]
+    if TEST_DEPTH_COPY_DIRECT.get() {
+        return true;
+    }
+    DEPTH_COPY_DIRECT.on()
+}
+
+/// Whether a depth texture goes to its twin only for the command that may write it, each for its own ([`LAMP_MAPS_WHOLE`]), and not all in front of a list's first
+/// one. The engine says at the beginning of a segment that programs write a lamp's maps; only where the writer is known is it known that it writes all of one
+/// ([`Tracker::made_whole`]).
+fn twins_late() -> bool {
+    #[cfg(test)]
+    if TEST_TWINS_LATE.get() {
+        return true;
+    }
+    LAMP_MAPS_WHOLE.on() || depth_copy_direct()
 }
 
 #[cfg(test)]
@@ -455,6 +489,17 @@ impl Pending {
     }
 }
 
+impl Pending {
+    /// The one change of this texture that waits goes: nobody needs it. (What comes behind it moves up, and with it where the batches begin.)
+    fn take_out(&mut self, id: u32) {
+        let Some(i) = self.changes.iter().position(|c| c.id == id) else { return };
+        self.changes.remove(i);
+        for begins in self.before.iter_mut().chain([&mut self.batch]) {
+            *begins -= usize::from(i < *begins);
+        }
+    }
+}
+
 /// One texture barrier.
 fn barrier(resource: usize, near: Near, from: Layout, to: Layout, range: Option<Range>) -> D3D12_TEXTURE_BARRIER {
     let ((before, wrote), (after, does)) = (from.uses(), to.uses());
@@ -661,6 +706,10 @@ pub(crate) struct Tracker {
     told: bool,
     /// The list is for the graphics queue and began with what shaders write at home ([`WRITTEN_LATE`], [`Self::writes_late`]).
     late: bool,
+    /// The same of depth textures without a stencil alone ([`twins_late`]): all else went where the engine wants it as the list began.
+    twins: bool,
+    /// Defer whole single-plane depth `Home -> Written` transitions in [`Self::state`] as well as [`Self::enter`] ([`depth_copy_direct`]).
+    defer_twins: bool,
     /// The list keeps count of what depth textures and their twins have in common; and it takes the engine at its word for both planes ([`twin_planes`]).
     planes: bool,
     both_anew: bool,
@@ -694,6 +743,8 @@ impl Default for Tracker {
             owed: false,
             told: false,
             late: false,
+            twins: false,
+            defer_twins: false,
             planes: false,
             both_anew: false,
             out: false,
@@ -763,7 +814,20 @@ impl Tracker {
         let [mips, slices, _] = shape(tex);
         let state = self.entry(tex);
         range.each(mips, slices).for_each(|i| state.want[i] = to);
-        let left_written = if now {
+        let defer = now
+            && self.defer_twins
+            && !self.compute
+            && to == Layout::Written
+            && matches!(tex.twins(), [Some(_), None])
+            && range == Range::whole(tex)
+            && self.states.get(&tex.id).is_some_and(|s| s.now.iter().all(|&l| l == Layout::Home));
+        let left_written = if defer {
+            if !self.late {
+                (self.late, self.twins) = (true, true);
+            }
+            self.owed = true;
+            false
+        } else if now {
             let state = self.states.get_mut(&tex.id).expect("just there");
             let mut each = range.each(mips, slices);
             let all_written = to == Layout::Home && each.next().is_some_and(|first| state.now[first] == Layout::Written && each.all(|i| state.now[i] == Layout::Written));
@@ -810,6 +874,37 @@ impl Tracker {
         };
         for c in self.pending.changes[self.pending.batch..].iter_mut().filter(|c| is(c)) {
             c.anew |= within(c.range.unwrap_or_else(|| Range::whole(tex)));
+        }
+    }
+
+    /// The next command writes `points` (across, down, slices) of these textures, by their numbers, from the first on. Where that is all of a depth texture,
+    /// nothing has to come along to its twin. The engine does not say so, as with [`Self::anew`]; whoever calls this knows the program. Not for one with more
+    /// levels, nor with a stencil, whose two planes have a twin each.
+    pub(crate) fn made_whole(&mut self, these: &[u32], points: [u32; 3]) {
+        for c in self.pending.changes.iter_mut().filter(|c| these.contains(&c.id) && c.to == Layout::Written && c.hands_over() && c.twins[1] == 0 && c.of[0] == 1) {
+            c.anew |= self.states.get(&c.id).is_some_and(|s| {
+                let size = [s.tex.title.width as u32, s.tex.title.height, c.of[1]];
+                size.iter().zip(points).all(|(size, written)| written >= *size)
+            });
+        }
+    }
+
+    /// The command that was to write these textures, by their numbers, is left out: what still waits to be a program's to write stays at home, and of a depth
+    /// texture nothing is copied to its twin or back. Only where the change waits still and is the one there is; else all stays as it was said.
+    pub(crate) fn stays_home(&mut self, these: &[u32]) {
+        for id in these {
+            let Some(state) = self.states.get_mut(id).filter(|s| s.now.len() == 1 && s.want[0] == Layout::Written) else { continue };
+            let waits: Vec<_> = self.pending.changes.iter().filter(|c| c.id == *id).map(|c| (c.from, c.to)).collect();
+            // (With `WRITTEN_LATE` it may be at home still, and nothing waits.)
+            let there = match waits[..] {
+                [] => state.now[0] != Layout::Home,
+                [(Layout::Home, Layout::Written)] => false,
+                _ => true,
+            };
+            if !there {
+                self.pending.take_out(*id);
+                (state.now[0], state.want[0]) = (Layout::Home, Layout::Home);
+            }
         }
     }
 
@@ -916,6 +1011,49 @@ impl Tracker {
         }
     }
 
+    /// Whether this list defers single-plane depth `Home -> Written` transitions for direct `CopyResource` ([`depth_copy_direct`]).
+    pub(crate) fn defers_twins(&self) -> bool {
+        self.defer_twins
+    }
+
+    /// Prepares a direct `CopyResource(dst, src)` at `Layout::Home` in place of `CS_DepthCopy`, keeping deferred
+    /// single-plane depth textures at home so neither source nor destination performs twin hand-over copies.
+    /// Returns `false` (leaving tracker state unchanged) if either texture is already in `Layout::Written` or has
+    /// a pending twin hand-over, or if `dst` is bound as a target.
+    pub(crate) fn prepare_direct_depth_copy(&mut self, src: &Arc<Tex>, dst: &Arc<Tex>) -> bool {
+        if self.compute || self.bound.iter().any(|b| b.tex.id == dst.id) {
+            return false;
+        }
+        for tex in [src, dst] {
+            if self.states.get(&tex.id).is_some_and(|s| s.now.iter().any(|&l| l == Layout::Written))
+                || self.pending.changes.iter().any(|c| c.id == tex.id && c.hands_over())
+            {
+                return false;
+            }
+        }
+        src.touch();
+        dst.touch();
+        for tex in [src, dst] {
+            if let Some(state) = self.states.get_mut(&tex.id)
+                && state.now.iter().any(|&l| l != Layout::Home)
+            {
+                Self::turn(&mut self.pending, &mut self.waits, state, Range::whole(tex), |_| Layout::Home);
+                if self.bound.iter().any(|b| b.tex.id == tex.id) {
+                    self.settled = false;
+                }
+            }
+        }
+        if let Some(state) = self.states.get_mut(&dst.id) {
+            state.twin.alike = 0;
+        }
+        if self.owes_late() {
+            self.writes(Some(&[]));
+        }
+        self.writes_no_plane();
+        self.memory();
+        true
+    }
+
     /// A list begins: whether it counts planes ([`Twin`]). What was known is forgotten where it does not, for then nobody writes down what becomes of it.
     fn begins_planes(&mut self, [planes, both_anew]: [bool; 2]) {
         if self.planes && !planes {
@@ -999,7 +1137,7 @@ impl Tracker {
     /// A list for a compute queue begins. What the engine said of textures in this segment holds for it too, but what shaders write stays at home until a
     /// command of this list may write it: the list before may have ended at a word, and who waited for that on another queue reads the texture there.
     pub(crate) fn enter_of_compute(&mut self) {
-        (self.compute, self.late) = (true, false);
+        (self.compute, self.late, self.twins, self.defer_twins) = (true, false, false, false);
         self.begins_planes([false; 2]);
         self.leaving = false;
         self.waits.all();
@@ -1016,6 +1154,11 @@ impl Tracker {
     /// The same in a list for the graphics queue ([`WRITTEN_LATE`]): there draws and clears are asked too.
     pub(crate) fn owes_late(&self) -> bool {
         self.late && self.owed
+    }
+
+    /// Whether what stayed is depth textures alone ([`twins_late`]): then each command is asked which textures it writes, as with `WRITTEN_NAMED`.
+    pub(crate) fn owes_twins(&self) -> bool {
+        self.twins && self.owed
     }
 
     /// The list is one of our own, which has what it uses at home ([`super::recorder::Recorder::aside`]) and touches nothing else: what shaders are to write
@@ -1051,7 +1194,7 @@ impl Tracker {
     /// A list begins: what the engine said of textures in this segment holds for it too. `waited`: whatever runs in front of it in the same call ends
     /// with a wait for everything ([`Self::leave`]), so this one needs none.
     pub(crate) fn enter(&mut self, waited: bool) {
-        (self.compute, self.owed, self.told) = (false, false, false);
+        (self.compute, self.owed, self.told, self.defer_twins) = (false, false, false, depth_copy_direct());
         // (Asked once for each list, as the next.)
         self.begins_planes(twin_planes());
         self.leaving = false;
@@ -1061,13 +1204,18 @@ impl Tracker {
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         // (Asked once for each list: a list is written in one form from its beginning to its end, so the part can take turns.)
-        self.late = written_late();
+        (self.late, self.twins) = (written_late(), false);
         if self.late {
             self.owed = self.states.values().any(|s| s.want.iter().any(|w| *w != Layout::Home));
             return;
         }
+        let twins_stay = twins_late();
         for state in self.states.values_mut() {
             if state.want.iter().any(|w| *w != Layout::Home) {
+                if twins_stay && matches!(state.tex.twins(), [Some(_), None]) && state.want.iter().all(|w| *w == Layout::Written) {
+                    (self.late, self.twins, self.owed) = (true, true, true);
+                    continue;
+                }
                 self.counts.entered += 1;
                 let (whole, want) = (Range::whole(&state.tex), state.want.clone());
                 Self::turn(&mut self.pending, &mut self.waits, state, whole, |i| want[i]);
@@ -1094,7 +1242,13 @@ impl Tracker {
             return;
         }
         self.owed = false;
+        let alone = these.filter(|_| self.twins);
         for state in self.states.values_mut().filter(|s| Self::is_owed(s)) {
+            // (Of depth textures each goes for its own writer: with the others' texels nothing would be won.)
+            if alone.is_some_and(|these| !these.contains(&state.tex.id)) {
+                self.owed = true;
+                continue;
+            }
             self.counts.entered += 1;
             let (whole, now, want) = (Range::whole(&state.tex), state.now.clone(), state.want.clone());
             Self::turn(&mut self.pending, &mut self.waits, state, whole, |i| if now[i] == Layout::Home { want[i] } else { now[i] });
@@ -1896,6 +2050,127 @@ mod tests {
         assert!(t.pending.changes.iter().all(|c| !c.anew), "a texture without twins has nothing to copy");
     }
 
+    #[test]
+    fn a_depth_that_is_written_whole_or_not_at_all_is_not_copied_there() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let (tex, other) = (texture(&textures, 1, 1, 39, DEPTH | UNORDERED), texture(&textures, 1, 1, 39, DEPTH | UNORDERED));
+        let waiting = |t: &Tracker| t.pending.changes.iter().map(|c| (c.id == tex.id, c.copies())).collect::<Vec<_>>();
+        let begun = || {
+            let mut t = Tracker::default();
+            t.enter(true);
+            t.state(&tex, Range::whole(&tex), true, true);
+            t.state(&other, Range::whole(&other), true, true);
+            t
+        };
+        let mut t = begun();
+        assert_eq!(waiting(&t), [(true, true), (false, true)]);
+        // Written whole: nothing goes there, and what was written comes back as ever.
+        t.made_whole(&[tex.id], [64, 64, 1]);
+        assert_eq!(waiting(&t), [(true, false), (false, true)]);
+        t.pending.clear();
+        t.state(&tex, Range::whole(&tex), false, true);
+        t.made_whole(&[tex.id], [64, 64, 1]);
+        assert_eq!(waiting(&t), [(true, true)]);
+        // Only a part of it is written: all of it goes there. (A cube with five of its six sides, and with all.)
+        t = begun();
+        t.made_whole(&[tex.id], [64, 32, 1]);
+        assert_eq!(waiting(&t), [(true, true), (false, true)]);
+        let cube = texture(&textures, 1, 6, 53, DEPTH | UNORDERED);
+        for (sides, goes) in [(5, true), (6, false)] {
+            let mut t = Tracker::default();
+            t.enter(true);
+            t.state(&cube, Range::whole(&cube), true, true);
+            t.made_whole(&[cube.id], [64, 64, sides]);
+            assert_eq!(t.pending.changes.iter().map(Change::copies).collect::<Vec<_>>(), [goes], "{sides}");
+        }
+        // Left out: it never leaves, and the other goes its way.
+        t = begun();
+        t.stays_home(&[tex.id]);
+        assert_eq!((waiting(&t), t.layout(&tex, 0), t.layout(&other, 0)), (vec![(false, true)], Layout::Home, Layout::Written));
+        t.state(&tex, Range::whole(&tex), false, true);
+        assert_eq!(waiting(&t).len(), 1);
+        t.pending.clear();
+        t.leave();
+        assert_eq!(waiting(&t), [(false, true)], "nothing of it comes back");
+        // It went there for a command before: it stays there.
+        t = begun();
+        t.pending.clear();
+        t.stays_home(&[tex.id]);
+        assert_eq!(t.layout(&tex, 0), Layout::Written);
+    }
+
+    /// The engine wants two maps written by programs for a whole segment; one command writes each, behind others that write neither.
+    #[test]
+    fn a_depth_goes_to_its_twin_for_who_writes_it_and_without_its_texels_if_that_writes_all() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let [one, two] = [(); 2].map(|()| texture(&textures, 1, 6, 53, DEPTH | UNORDERED));
+        let plain = texture(&textures, 1, 1, 28, UNORDERED);
+        let waiting = |t: &Tracker| {
+            let mut all = t.pending.changes.iter().map(|c| (c.id, c.to, c.copies())).collect::<Vec<_>>();
+            all.sort_by_key(|c| c.0);
+            all
+        };
+        let begun = |t: &mut Tracker| {
+            (t.pending.clear(), t.waits.clear());
+            t.enter(true);
+        };
+        let written = Layout::Written;
+        for late in [false, true] {
+            TEST_TWINS_LATE.set(late);
+            let mut t = Tracker::default();
+            // Said outside a list, as a texture's first use is.
+            [&one, &two, &plain].into_iter().for_each(|tex| _ = t.state(tex, Range::whole(tex), true, false));
+            begun(&mut t);
+            assert_eq!((t.owes_late(), t.owes_twins()), (late, late));
+            if !late {
+                assert_eq!(waiting(&t), [(one.id, written, true), (two.id, written, true), (plain.id, written, false)], "all in front of the first command");
+                continue;
+            }
+            assert_eq!(waiting(&t), [(plain.id, written, false)]);
+            t.pending.clear();
+            // Two that write buffers and the other texture.
+            t.writes(Some(&[]));
+            t.writes(Some(&[plain.id]));
+            assert!(waiting(&t).is_empty() && t.owes_twins());
+            // Each for its own writer, and with nothing of what it held.
+            for (tex, more) in [(&one, true), (&two, false)] {
+                t.writes(Some(&[tex.id]));
+                t.made_whole(&[tex.id], [64, 64, 6]);
+                assert_eq!((waiting(&t), t.owes_twins()), (vec![(tex.id, written, false)], more));
+                t.pending.clear();
+            }
+            t.leave();
+            assert!([&one, &two].iter().all(|tex| waiting(&t).contains(&(tex.id, Layout::Home, true))), "and come back whole");
+            // The next list writes none of them: they never leave. Nor is one brought back that did not go.
+            begun(&mut t);
+            t.pending.clear();
+            t.writes(Some(&[one.id]));
+            t.pending.clear();
+            t.leave();
+            assert!(!waiting(&t).iter().any(|c| c.0 == two.id));
+            // For a command nobody can say anything of all go, with what they hold.
+            begun(&mut t);
+            t.pending.clear();
+            t.writes(None);
+            assert_eq!((waiting(&t), t.owes_twins()), (vec![(one.id, written, true), (two.id, written, true)], false));
+        }
+        TEST_TWINS_LATE.set(false);
+    }
+
+    #[test]
+    fn a_change_that_goes_leaves_the_batches_as_they_were() {
+        let change = |id| Change { id, resource: 0x10 * id as usize, near: Near::No, twins: [0; 2], of: [1, 1], from: Layout::Home, to: Layout::Written, range: None, anew: false, go: PLANES };
+        let mut waits = Pending { changes: vec![change(1), change(2), change(3), change(4)], batch: 2, before: vec![0] };
+        waits.take_out(4);
+        assert_eq!((waits.changes.len(), waits.batch, &waits.before[..]), (3, 2, &[0][..]));
+        waits.take_out(1);
+        assert_eq!((waits.changes.iter().map(|c| c.id).collect::<Vec<_>>(), waits.batch, &waits.before[..]), (vec![2, 3], 1, &[0][..]));
+        waits.take_out(9);
+        assert_eq!(waits.changes.len(), 2);
+    }
+
     /// What the engine does with its material masks: one program writes both planes, they are read, another writes the stencil alone, and then there is drawing.
     #[test]
     fn of_depth_and_its_twins_only_what_differs_is_copied() {
@@ -2566,5 +2841,44 @@ mod tests {
         assert_eq!(n, vec_out.len());
         assert_eq!(stack_out[0].SyncBefore, vec_out[0].SyncBefore);
         assert_eq!(stack_out[0].AccessAfter, vec_out[0].AccessAfter);
+    }
+
+    #[test]
+    fn direct_depth_copy_defers_mid_list_state_and_skips_twin_copies() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let [src1, dst1] = [(); 2].map(|()| texture(&textures, 1, 3, 53, DEPTH | UNORDERED));
+        let [src2, dst2] = [(); 2].map(|()| texture(&textures, 1, 6, 53, DEPTH | UNORDERED));
+        TEST_DEPTH_COPY_DIRECT.set(true);
+        let mut t = Tracker::default();
+        t.enter(true);
+        assert!(t.defers_twins());
+        // `Said::First` / `Said::Texture` arrive inside `barriers()` after `enter()` (`now = true`).
+        assert!(!t.state(&dst1, Range::whole(&dst1), true, true));
+        assert!(!t.state(&dst2, Range::whole(&dst2), true, true));
+        assert!(t.pending.changes.is_empty() && t.owes_twins(), "mid-list single-plane depth stays at home");
+        // Preceding culling dispatches write buffers alone.
+        t.writes(Some(&[]));
+        assert!(t.pending.changes.is_empty() && t.owes_twins());
+        // Direct `CopyResource` for both maps leaves both at home with zero twin hand-overs.
+        assert!(t.prepare_direct_depth_copy(&src1, &dst1));
+        assert!(t.pending.changes.is_empty() && t.told && t.owes_twins());
+        t.told = false;
+        assert!(t.prepare_direct_depth_copy(&src2, &dst2));
+        assert!(t.pending.changes.is_empty() && t.told && t.owes_twins());
+        // End of list: neither map ever left home, so zero copies back.
+        t.leave();
+        assert!(t.pending.changes.is_empty() && t.counts.stayed == 2);
+        // Fallback: once a texture is actually in `Written` (or bound as Depth), direct copy declines.
+        t.enter(true);
+        t.writes(Some(&[dst1.id]));
+        t.pending.clear();
+        assert!(!t.prepare_direct_depth_copy(&src1, &dst1), "already Written declines direct copy");
+        t.leave();
+        t.pending.clear();
+        t.enter(true);
+        t.bind(&[Bound { tex: dst2.clone(), range: Range::whole(&dst2), layout: Layout::Depth }]);
+        assert!(!t.prepare_direct_depth_copy(&src2, &dst2), "bound Depth target declines direct copy");
+        TEST_DEPTH_COPY_DIRECT.set(false);
     }
 }

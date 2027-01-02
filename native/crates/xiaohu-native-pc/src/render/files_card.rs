@@ -8,7 +8,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    self, AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
+};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -487,6 +490,8 @@ pub(super) struct Tex {
     failed: AtomicBool,
     /// The copy queue has been told what to fill it with.
     filled: AtomicBool,
+    /// The copy queue has finished filling it, so another handle can show it directly without a copy job.
+    landed: AtomicBool,
     /// Nobody shows it: it is only kept for the next who wants it.
     kept: AtomicBool,
     /// The title writes it itself, and may do so again.
@@ -532,6 +537,7 @@ impl Tex {
             lies: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             filled: AtomicBool::new(false),
+            landed: AtomicBool::new(false),
             kept: AtomicBool::new(false),
             again: AtomicBool::new(false),
             by: Mutex::default(),
@@ -549,11 +555,11 @@ impl Tex {
     }
 
     pub(super) fn failed(&self) -> bool {
-        self.failed.load(Relaxed)
+        self.failed.load(Acquire)
     }
 
     pub(super) fn mark_failed(&self) {
-        self.failed.store(true, Relaxed);
+        self.failed.store(true, Release);
     }
 
     pub(super) fn is_filled(&self) -> bool {
@@ -562,6 +568,14 @@ impl Tex {
 
     pub(super) fn mark_filled(&self) {
         self.filled.store(true, Relaxed);
+    }
+
+    pub(super) fn is_landed(&self) -> bool {
+        self.landed.load(Acquire)
+    }
+
+    pub(super) fn mark_landed(&self) {
+        self.landed.store(true, Release);
     }
 
     /// What the census counts of it, for one that `how` has ([`super::files_census`]): the longer side and the bytes of the first level it holds.
@@ -584,19 +598,23 @@ impl Tex {
     }
 
     /// Nobody shows it from now on, or somebody does. (Its heap counts by that: [`Card::ranks`]; one at `MINIMUM` comes back to `NORMAL` at once.)
-    pub(super) fn is_kept(&self, is: bool) {
+    /// Returns `true` when the worker needs waking to promote its heap from `MINIMUM` ([`Card::promotes`]).
+    pub(super) fn is_kept(&self, is: bool) -> bool {
         let was = self.kept.swap(is, Relaxed);
         if was && !is && self.card.ranked_any.load(Relaxed) {
             if super::files::books_apart() {
                 // (Whoever says so has the books. The worker is woken for its job in a moment.)
-                lock(&self.card.seen_again).push(self.me.clone());
-                return;
+                let mut seen = lock(&self.card.seen_again);
+                seen.push(self.me.clone());
+                self.card.seen_again_pending.store(true, Release);
+                return true;
             }
             let place = if let Stand::There(m) = &*lock(&self.made) { Some(m.place) } else { None };
             if let Some(place) = place {
                 self.card.promote_if_minimum(place);
             }
         }
+        false
     }
 
     /// Where it lies now; it is made if it was not. `None`: the card would not, or an upload into it failed.
@@ -971,6 +989,8 @@ pub(super) struct Card {
     spares: Mutex<Vec<Spare>>,
     /// Textures that were only kept and are wanted again: their heaps count as others do from now on ([`Self::promotes`]).
     seen_again: Mutex<Vec<Weak<Tex>>>,
+    /// Whether `seen_again` is non-empty, checked lock-free by `found_direct` so a second handle cannot miss waking `pc-files`.
+    seen_again_pending: AtomicBool,
     /// Ordinary memory on its way back to Windows, and how much each is.
     going: Mutex<VecDeque<(u64, Goes)>>,
     /// Textures that are to lie elsewhere.
@@ -1040,6 +1060,7 @@ impl Card {
                 graves: Mutex::default(),
                 spares: Mutex::default(),
                 seen_again: Mutex::default(),
+                seen_again_pending: AtomicBool::new(false),
                 going: Mutex::default(),
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
@@ -1419,7 +1440,14 @@ impl Card {
 
     /// The heaps of what is wanted again come back to `NORMAL`. (By the worker: it waits for the heaps and for Windows, and nobody waits for it meanwhile.)
     fn promotes(&self) {
-        let some = std::mem::take(&mut *lock(&self.seen_again));
+        if !self.seen_again_pending.load(Acquire) {
+            return;
+        }
+        let some = {
+            let mut seen = lock(&self.seen_again);
+            self.seen_again_pending.store(false, Release);
+            std::mem::take(&mut *seen)
+        };
         for t in some.into_iter().filter_map(|t| t.upgrade()) {
             if t.kept.load(Relaxed) {
                 continue;
@@ -2066,6 +2094,9 @@ impl Card {
     pub(super) fn wake(&self) {
         // SAFETY: our event.
         let _ = unsafe { SetEvent(self.woken[0].0) };
+        if crate::engine::order::stream_yield_active() && self.jobs_urgent_or_full() {
+            crate::engine::order::wake_stream_yield();
+        }
     }
 
     /// Somebody stands still for a texture of one of the handles that `wanted` says: it goes before the rest, with what it builds on (whatever comes
@@ -2102,11 +2133,33 @@ impl Card {
         struct Waits<'a>(&'a AtomicU32);
         impl Drop for Waits<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Relaxed);
+                self.0.fetch_sub(1, SeqCst);
             }
         }
-        self.waited.fetch_add(1, Relaxed);
+        self.waited.fetch_add(1, SeqCst);
         Waits(&self.waited)
+    }
+
+    /// Whether any thread is waiting in [`Files::wait`] right now.
+    pub(super) fn has_waiters(&self) -> bool {
+        atomic::fence(SeqCst);
+        self.waited.load(Relaxed) > 0
+    }
+
+    /// Whether urgent jobs are waiting or regular texture jobs have reached a full in-play batch.
+    pub(super) fn jobs_urgent_or_full(&self) -> bool {
+        let jobs = lock(&self.jobs);
+        !jobs.first.is_empty() || jobs.rest.len() >= many()
+    }
+
+    /// Whether any kept texture is waiting in `seen_again` for heap promotion from `MINIMUM` to `NORMAL`.
+    pub(super) fn has_promotes(&self) -> bool {
+        self.seen_again_pending.load(Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn lists_copied(&self) -> u64 {
+        self.counts.lists.load(Relaxed)
     }
 
     /// Jobs for one list. (Those somebody stands still for have one of their own: it is short.)
@@ -2501,6 +2554,12 @@ impl Worker {
             }
         }
         tidy
+    }
+
+    /// Whether the oldest in-flight copy batch has already completed on the GPU and is ready to be retired.
+    pub(super) fn has_completed(&self, card: &Card) -> bool {
+        // SAFETY: a plain fence query.
+        self.flights.front().is_some_and(|f| unsafe { card.fence.GetCompletedValue() } >= f.value)
     }
 
     /// Whether the card has nothing to do for us.

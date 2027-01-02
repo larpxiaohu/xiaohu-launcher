@@ -89,6 +89,9 @@ pub(crate) struct Lowered {
     /// buffer of [`Self::rooted`]: whether the host's zero goes into its row.
     #[cfg(test)]
     pub(super) rooted_rows: Vec<bool>,
+    /// For tests: the same reads, whether the row is held to the 4096 there are ([`Lower::row_within`]).
+    #[cfg(test)]
+    pub(super) held_rows: Vec<bool>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -4610,6 +4613,11 @@ impl<'a> Lower<'a> {
             // (Without a zero none has it: no row is a handle.)
             rooted.flat_map(|h| self.s.m.rows_with(h, self.user_zero.unwrap_or(h))).collect()
         };
+        #[cfg(test)]
+        let held_rows = {
+            let rooted = self.s.root_cbvs.iter().filter(|r| r.0 >= super::shader::ROOTED_CBV).map(|r| r.1);
+            rooted.flat_map(|h| self.s.m.rows_under_mask(h, 0xfff)).collect()
+        };
         let dxil = {
             let _zone = xiaohu_native_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4621,6 +4629,8 @@ impl<'a> Lower<'a> {
             user_rows,
             #[cfg(test)]
             rooted_rows,
+            #[cfg(test)]
+            held_rows,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -10199,6 +10209,7 @@ impl<'a> Lower<'a> {
             None => a,
         };
         let ri = self.s.m.bin(c, Bin::LShr, at, four);
+        let ri = self.row_within(ri);
         let r = self.s.op(
             c,
             "cbufferLoadLegacy.i32",

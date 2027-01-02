@@ -116,7 +116,8 @@ fn also() -> Also {
     static ALSO: OnceLock<Also> = OnceLock::new();
     *ALSO.get_or_init(|| {
         let said = std::env::var(MORE_PCS).unwrap_or_default();
-        let (also, unknown) = Also::of(&said);
+        let (mut also, unknown) = Also::of(&said);
+        also.rayless |= RAYLESS_HAVE_IT;
         if !unknown.is_empty() {
             tracing::warn!("recording threads: {MORE_PCS} knows mods, rtx30, rtx50 and rayless, not {}", unknown.join(", "));
         }
@@ -134,6 +135,32 @@ const FEW_TOO: &str = "XIAOHU_NATIVE_SECOND_QUEUE_FEW";
 /// minute of one drive) had 60.0 and 60.2 real frames a second, four without it 55.6 to 58.1, and the pictures came no less evenly; a third with it, whose lists had
 /// names besides, had 55.8. What settles it are turns in one drive (`XIAOHU_NATIVE_PC_PARTS=second_queue,nothing:60` with generated pictures).
 const GENERATED_TOO: &str = "XIAOHU_NATIVE_SECOND_QUEUE_GENERATED";
+
+/// **Measured, and they stay `false`** (released 4.3.1, RTX 4070, 1 Jan 2027, whole runs). The launcher has who is new play without rays and with a picture made
+/// between every two, and this queue wins nothing there: 55.5 and 55.7 real frames a second with it, 56.1 and 55.9 without; and with no pictures made 0.04 ms.
+/// (By reading nothing was against it, NEXT-NEWPLAYER-QUEUE.md.)
+const RAYLESS_HAVE_IT: bool = false;
+const GENERATED_HAVE_IT: bool = false;
+
+/// `XIAOHU_NATIVE_SECOND_QUEUE_RANK=usual`: the queues for the title's compute have the rank of the one for its draws, and no more the higher one of the window's own queue
+/// (`render/screen.rs`, `Front`), for the case that generated pictures come less evenly beside them. By itself they go first, and only so were they measured.
+const RANK: &str = "XIAOHU_NATIVE_SECOND_QUEUE_RANK";
+
+/// Whether they go in front of the draws where both have work.
+pub(crate) fn goes_first() -> bool {
+    static FIRST: OnceLock<bool> = OnceLock::new();
+    *FIRST.get_or_init(|| {
+        let first = ranks_first(std::env::var(RANK).ok().as_deref());
+        if !first {
+            tracing::info!("recording threads: the queues for the title's compute have the usual rank ({RANK}=usual)");
+        }
+        first
+    })
+}
+
+fn ranks_first(said: Option<&str>) -> bool {
+    !said.is_some_and(|word| word.trim().eq_ignore_ascii_case("usual"))
+}
 
 /// The PCs on which it is on by itself once [`BY_ITSELF`] says so: the class it was measured on, and no other.
 fn is_for(pc: Pc) -> bool {
@@ -192,7 +219,7 @@ fn this_pc() -> Pc {
         let (rtx_40, rtx_30) = (crate::render::is_rtx_40(&name), crate::render::is_rtx_30(&name));
         let rtx_50 = !rtx_40 && crate::render::is_rtx_40_or_50(&name);
         let few_too = xiaohu_native_core::switch::on(FEW_TOO);
-        let generated_too = xiaohu_native_core::switch::on(GENERATED_TOO);
+        let generated_too = if GENERATED_HAVE_IT { xiaohu_native_core::switch::default_on(GENERATED_TOO) } else { xiaohu_native_core::switch::on(GENERATED_TOO) };
         let pc = Pc { card: crate::render::first_card(), rtx_40, few: super::parts::few(), rays, generates, mods: MODS.load(Ordering::Relaxed), few_too, generated_too, rtx_30, rtx_50, also: also() };
         let here = if is_for(pc) { "on this PC" } else { "but not on this PC" };
         tracing::info!("recording threads: where nobody chose, the title's compute goes beside its draws, {here} ({pc:?}; {BY_ITSELF}=0: nowhere)");
@@ -930,11 +957,17 @@ extern "system" fn taken_over() {
     unsafe {
         let (allowed, go) = ((live.base + ALLOWED) as *mut u32, (live.base + GO) as *mut u32);
         let now = allowed.read();
-        go.write(if ((live.base + THERE) as *const u8).read() != 0 { now } else { 0 });
+        // (The faces' network goes only if its signals are there now, and the byte phase 58 goes by says the same, before any job of the frame begins.)
+        let faces = super::faces::ready(live.base);
+        let goes = super::faces::with(if ((live.base + THERE) as *const u8).read() != 0 { now } else { 0 }, faces && now & super::faces::KIND != 0);
+        go.write(goes);
+        super::faces::goes(live.base, goes & super::faces::KIND != 0);
+        // (Whether it goes next is said at the end: it is never held back and given again.)
+        let now = super::faces::with(now, false);
         let looks = still_looks(&LOOKS, crate::render::frames::world_drawn());
         let next = allowed_next(now, &HELD_BACK, SECOND_QUEUE.works() && !STOPPED.load(Ordering::Relaxed) && !looks);
         // (What stays back is held back too: it may go again when its turn is over.)
-        allowed.write(match without() {
+        let next = match without() {
             Some(w) if next != 0 => {
                 let (stands, runs) = more_now();
                 let world = crate::render::frames::world_drawn();
@@ -958,7 +991,8 @@ extern "system" fn taken_over() {
                 goes
             }
             _ => next,
-        });
+        };
+        allowed.write(super::faces::with(next, faces));
     }
 }
 
@@ -1078,6 +1112,11 @@ fn more_may_not(queues: bool, nvidia: bool, any_card: bool) -> Option<&'static s
 
 /// Those of them that somebody asks for are put in place, or say why not. Once, when the recording threads are set up.
 pub(super) fn puts_more(queues: bool) {
+    if super::faces::asked() {
+        let nvidia = crate::render::first_card().is_some_and(|(maker, _)| maker == NVIDIA);
+        let not = more_may_not(queues, nvidia, xiaohu_native_core::switch::on(MORE_ANY_CARD));
+        super::faces::begins(LIVE.get().map(|live| live.base), not, SECOND_QUEUE.turns());
+    }
     let wanted: Vec<_> = MORE.iter().filter(|(part, _)| part.wanted()).collect();
     if wanted.is_empty() {
         return;
@@ -1241,7 +1280,7 @@ fn watch() {
                 .filter(|&i| unsafe { (canary_at(live, i) as *const u64).read_unaligned() } != CANARY)
                 .map(|i| format!("title+{:#x}", arrays(live.slots).nth(i).map_or(0, |t| t.rva)))
                 .collect();
-            let line = format!(
+            let mut line = format!(
                 "async compute: indices {indices} in use (at most {}), compute ids {ids} in use (at most {}), canaries {}, records {} made ({} KiB), {} past {} subresources{}",
                 INDICES_PEAK.load(Ordering::Relaxed),
                 COMPUTE_PEAK.load(Ordering::Relaxed),
@@ -1252,6 +1291,7 @@ fn watch() {
                 most_subresources(),
                 more_said(std::array::from_fn(|i| MORE_FRAMES[i].load(Ordering::Relaxed)), std::array::from_fn(|i| MORE[i].0.is_in_place()), WATER_FRAMES.load(Ordering::Relaxed))
             );
+            line.push_str(&super::faces::said());
             if broken.is_empty() && RECORDS[2].load(Ordering::Relaxed) == 0 {
                 tracing::info!("{line}");
             } else {
@@ -1323,6 +1363,24 @@ mod tests {
             assert!(!is_for(Pc { generated_too: true, ..other }), "{other:?}");
         }
         assert!(!Pc::default().generated_too);
+    }
+
+    /// Whom the launcher sets up anew plays without rays and with generated pictures: it takes both words, and the rest of the rule holds.
+    #[test]
+    fn a_new_player_has_it_by_both_words_and_by_no_single_one() {
+        let new = Pc { card: Some((NVIDIA, 11_994)), rtx_40: true, rays: false, generates: true, ..Pc::default() };
+        let rayless = Also { rayless: true, ..Also::default() };
+        assert!(!is_for(new) && !is_for(Pc { also: rayless, ..new }) && !is_for(Pc { generated_too: true, ..new }));
+        let both = Pc { also: rayless, generated_too: true, ..new };
+        assert!(is_for(both));
+        for no in [Pc { few: true, ..both }, Pc { mods: true, ..both }, Pc { rtx_40: false, ..both }, Pc { card: Some((NVIDIA, 8_188)), ..both }, Pc { card: Some((0x1002, 16_384)), ..both }] {
+            assert!(!is_for(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn they_go_first_unless_the_usual_rank_is_said() {
+        assert_eq!([None, Some(""), Some("1"), Some("high"), Some(" Usual ")].map(ranks_first), [true, true, true, true, false]);
     }
 
     /// Each word lets in the PCs it names and no others, and all the rest of the rule holds for them.

@@ -19,6 +19,10 @@
 //   dxc -T ps_6_6 -E texel -D UI_CRISP=1 -Fo screen_texel_crisp.dxil screen.hlsl
 //   dxc -T ps_6_6 -E texel -D MOVED=1 -D UI_CRISP=1 -Fo screen_moved_texel_crisp.dxil screen.hlsl
 //   dxc -T ps_6_6 -E texel -D SHARP=1 -D UI_CRISP=1 -Fo screen_sharp_texel_crisp.dxil screen.hlsl
+// and with DEBAND (`debands` in src/render/screen.rs, XIAOHU_NATIVE_DEBAND=1): static +/-1-step triangular dither on 8- and 10-bit output,
+// keeping pure black and pure white untouched (ordinary and sharpened forms only; other combinations fall back to the forms above):
+//   dxc -T ps_6_6 -E texel -D DEBAND=1 -Fo screen_texel_deband.dxil screen.hlsl
+//   dxc -T ps_6_6 -E texel -D SHARP=1 -D DEBAND=1 -Fo screen_sharp_texel_deband.dxil screen.hlsl
 //
 // The interface has a size of its own, and its colours are multiplied by how much they cover. On a screen in HDR the engine makes its picture for
 // that (PQ, BT.2020), but not its interface: that is brought there, its white as bright as `white` says (nits).
@@ -62,6 +66,9 @@ cbuffer C : register(b0) {
 SamplerState stretch : register(s0);
 
 static const uint COVERED = 1, UNDER_IS_PLAIN = 2, OVER_IS_PLAIN = 4;
+#ifdef DEBAND
+static const uint TEN_BITS = 8;
+#endif
 
 float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float2(i & 1, i >> 1) * 4.0 - 1.0, 0.0, 1.0);
@@ -285,6 +292,40 @@ float3 graded(float3 c, bool bright) {
 }
 #endif
 
+#ifdef DEBAND
+// A hash of a whole number: a different one for each of them, spread out.
+uint scrambled(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+// Triangular noise in (-1, 1) at a place of the screen: the difference of two hashes of it, so it is the same in every frame (it does not
+// flicker) and its mean is 0.
+float triangular(float2 at) {
+    uint x = uint(at.x), y = uint(at.y);
+    uint a = scrambled(x + scrambled(y));
+    uint b = scrambled(y + scrambled(x + 0x9e3779b9u));
+    return (float(a >> 8) - float(b >> 8)) * (1.0 / 16777216.0);
+}
+
+// Plus or minus one step of the output's colours (8 or 10 bits), leaving pure black and pure white untouched.
+float3 debanded(float3 c, float3 raw, float2 at, uint flags) {
+    float step = (flags & TEN_BITS) != 0 ? (1.0 / 1023.0) : (1.0 / 255.0);
+    float eps = step * 0.01;
+    bool plain_under = (flags & UNDER_IS_PLAIN) != 0;
+    float d = step * triangular(at);
+    float3 inside = float3(
+        c.r > eps && c.r < 1.0 - eps && (!plain_under || raw.r < 1.0 - 1e-4),
+        c.g > eps && c.g < 1.0 - eps && (!plain_under || raw.g < 1.0 - 1e-4),
+        c.b > eps && c.b < 1.0 - eps && (!plain_under || raw.b < 1.0 - 1e-4));
+    return saturate(c + inside * d);
+}
+#endif
+
 float4 texel(float4 pixel : SV_Position) : SV_Target {
     float2 at = pixel.xy - origin;
     if (any(at < 0.0) || any(at >= size))
@@ -295,6 +336,9 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
     float4 c = float4(sharpened(picture, int2(at)), 1.0);
 #else
     float4 c = float4(by == 1.0 ? picture.Load(int3(at, 0)).rgb : mean(picture, at, white > 0.0 && !(what & UNDER_IS_PLAIN)), 1.0);
+#endif
+#ifdef DEBAND
+    float3 raw = c.rgb;
 #endif
     if (what & UNDER_IS_PLAIN)
         c = brought(c, white);
@@ -313,6 +357,9 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
     }
 #ifdef GRADE
     c.rgb = graded(c.rgb, white > 0.0);
+#endif
+#ifdef DEBAND
+    c.rgb = debanded(c.rgb, raw, at, what);
 #endif
     if (what & COVERED) {
         Texture2D<float4> laid = ResourceDescriptorHeap[over];

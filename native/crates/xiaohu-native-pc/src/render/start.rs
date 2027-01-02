@@ -181,6 +181,14 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         pack = pack.with_raw(&places.programs.with_file_name("render.raw.pack"));
     }
     let pack = Arc::new(pack.with_more(&places.more()));
+    if xiaohu_native_core::switch::on("XIAOHU_NATIVE_PACK_READ_AHEAD") {
+        if pack_read_ahead_fits(true, crate::system::ram::is_careful(), crate::system::ram::now()) {
+            tracing::info!("PC renderer: reading native.pack ahead in the background (XIAOHU_NATIVE_PACK_READ_AHEAD=1)");
+            pack.read_ahead();
+        } else {
+            tracing::info!("PC renderer: native.pack read-ahead skipped (little free memory; XIAOHU_NATIVE_PACK_READ_AHEAD=1)");
+        }
+    }
     super::rr::raw_is_there(pack.any_raw());
     let most = std::env::var("XIAOHU_NATIVE_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let threads = pipeline_threads(std::env::var("XIAOHU_NATIVE_PC_PIPELINE_THREADS").ok().as_deref(), xiaohu_native_core::processors::usable());
@@ -376,6 +384,14 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 room: &|| super::kin::has_headroom(crate::system::ram::now()),
                 ask: &|of, quad| pipelines.prepare_beside(of, quad),
                 works: &|| crate::engine::parts::PIPELINES_BY_PLACE.works(),
+                limit: &|| {
+                    let beside = super::pipelines::beside_first();
+                    super::by_place::ask_limit(
+                        beside,
+                        if beside { pipelines.ahead_workers_in_play() } else { 0 },
+                        beside && pipelines.stood_within(super::by_place::COOLDOWN),
+                    )
+                },
             };
             super::by_place::work(&folder, before, TURN, hands);
         };
@@ -414,12 +430,21 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             }
             // (By now the engine has made most of its pipelines, and all when it draws the world: then the rest is known by name.)
             let mut mirrors = r.programs.mirrors(&before, crate::system::ram::now());
+            let mut early = EarlyMirrors::new(mirrors);
             let since = Instant::now();
             while !frames::world_drawn() && since.elapsed() < Duration::from_secs(1800) {
                 std::thread::sleep(Duration::from_millis(250));
+                mirrors += early.step(super::pipelines::calm_pipelines(), r.programs.waiting(), || r.programs.mirrors(&before, crate::system::ram::now()));
             }
             mirrors += r.programs.mirrors(&before, crate::system::ram::now());
-            tracing::info!("PC renderer: {mirrors} pipelines more are made ahead for the first mirror (XIAOHU_NATIVE_PC_RENDER_MIRRORS_AHEAD=0: none)");
+            if super::pipelines::calm_pipelines() {
+                tracing::info!(
+                    "PC renderer: {mirrors} pipelines more are made ahead for the first mirror ({} before the world drew; XIAOHU_NATIVE_PC_RENDER_MIRRORS_AHEAD=0: none)",
+                    early.found
+                );
+            } else {
+                tracing::info!("PC renderer: {mirrors} pipelines more are made ahead for the first mirror (XIAOHU_NATIVE_PC_RENDER_MIRRORS_AHEAD=0: none)");
+            }
             if let Some(shadows) = r.programs.ray_shadows() {
                 tracing::info!("PC renderer: {shadows} pipelines more are made ahead for the sun's traced shadows (XIAOHU_NATIVE_PC_RENDER_RAY_SHADOWS_AHEAD=1)");
             }
@@ -460,6 +485,38 @@ fn alive(beats: &AtomicU64, waiting: u64, since: Option<Instant>) -> Option<Inst
     since.or_else(|| Some(Instant::now()))
 }
 
+/// With `calm_pipelines`: poll `mirrors()` at most once every 2 s (8 x 250 ms) during loading while nothing else is waiting,
+/// until `world_drawn()` ends the loading loop (catching mirror shaders registered in later loading waves).
+const EARLY_MIRROR_TICKS: u32 = 8;
+
+struct EarlyMirrors {
+    ticks: u32,
+    found: usize,
+}
+
+impl EarlyMirrors {
+    fn new(found: usize) -> Self {
+        Self { ticks: 0, found }
+    }
+
+    fn step(&mut self, calm: bool, waiting: u64, mut load: impl FnMut() -> usize) -> usize {
+        self.ticks = self.ticks.wrapping_add(1);
+        if !calm || waiting > 0 || !self.ticks.is_multiple_of(EARLY_MIRROR_TICKS) {
+            return 0;
+        }
+        let added = load();
+        self.found += added;
+        added
+    }
+}
+
+/// Minimum free physical memory required before prefetching `native.pack` in play (`XIAOHU_NATIVE_PACK_READ_AHEAD=1`).
+const PACK_PREFETCH_FREE: u64 = 4 << 30;
+
+fn pack_read_ahead_fits(wanted: bool, careful: bool, ram: Option<crate::system::ram::Ram>) -> bool {
+    wanted && !careful && ram.is_some_and(|r| r.free >= PACK_PREFETCH_FREE)
+}
+
 /// Which textures have the direct queue's own layouts: none unless asked (`XIAOHU_NATIVE_PC_RENDER_NEAR=1`) and on one queue; what shaders write only when that
 /// is asked for besides (`XIAOHU_NATIVE_PC_RENDER_NEAR_WRITTEN=1`).
 fn rest_near(one_queue: bool, asked: bool, written: bool) -> Near {
@@ -496,6 +553,44 @@ mod tests {
         assert_eq!((since.is_some(), beats.load(Ordering::Relaxed)), (true, 8));
         assert_eq!((alive(&beats, 1, since), beats.load(Ordering::Relaxed)), (since, 9));
         assert_eq!((alive(&beats, 0, since), beats.load(Ordering::Relaxed)), (None, 9));
+    }
+
+    #[test]
+    fn pack_read_ahead_only_runs_when_asked_and_ram_permits() {
+        let plenty = Some(crate::system::ram::Ram { all: 32 << 30, free: 12 << 30, promise: 12 << 30, promises: 32 << 30 });
+        let tight = Some(crate::system::ram::Ram { all: 32 << 30, free: (4 << 30) - 1, promise: 12 << 30, promises: 32 << 30 });
+        assert!(!pack_read_ahead_fits(false, false, plenty));
+        assert!(!pack_read_ahead_fits(true, true, plenty));
+        assert!(!pack_read_ahead_fits(true, false, tight));
+        assert!(!pack_read_ahead_fits(true, false, None));
+        assert!(pack_read_ahead_fits(true, false, plenty));
+    }
+
+    #[test]
+    fn early_mirrors_polls_when_calm_and_idle_across_loading_waves() {
+        let mut calls = 0;
+        let mut off = EarlyMirrors::new(0);
+        for _ in 0..24 {
+            assert_eq!(off.step(false, 0, || { calls += 1; 5 }), 0);
+        }
+        assert_eq!((calls, off.found), (0, 0));
+
+        let mut on = EarlyMirrors::new(0);
+        // Busy startup (waiting > 0) skips polling even on the 8th tick.
+        for _ in 0..EARLY_MIRROR_TICKS {
+            assert_eq!(on.step(true, 1, || { calls += 1; 5 }), 0);
+        }
+        assert_eq!(calls, 0);
+        // Idle 16th tick loads wave 1 (120 mirrors); 24th tick sees 0 during a pause; 32nd tick still catches wave 2 (45 mirrors).
+        let mut seq = [120usize, 0, 45].into_iter();
+        let mut got = 0;
+        for _ in 0..(EARLY_MIRROR_TICKS * 3) {
+            got += on.step(true, 0, || {
+                calls += 1;
+                seq.next().unwrap_or(0)
+            });
+        }
+        assert_eq!((got, on.found, calls), (165, 165, 3));
     }
 }
 

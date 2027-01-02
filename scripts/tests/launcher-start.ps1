@@ -99,6 +99,11 @@ try {
         $ended = $p.WaitForExit(60000); if (-not $ended) { $p.Kill() }
         $seen = Join-Path $dir 'scripts\shown.txt'; $seen = if (Test-Path -LiteralPath $seen) { [IO.File]::ReadAllText($seen) } else { 'nothing' }
         Check ($ended -and $p.ExitCode -ne 0 -and $seen -ceq 'True False free') "the small window stays while the launcher works and holds no file, and one that breaks off then ends, with an error (ended $ended, shown $seen$(if ($ended) { ", code $($p.ExitCode)" }))"
+        # A launcher that is closed and hangs at its end: ended by the clock it is given, with 0.
+        [IO.File]::WriteAllText($gui, "param([int]`$CloseAfter = 0)`nfor (`$i = 0; `$i -lt 400 -and -not `$XiaohuStartWindow.Shown; `$i++) { [Threading.Thread]::Sleep(50) }`n`$clock = New-Object Threading.Timer(`$XiaohuStartWindow.End, `$null, 1500, [Threading.Timeout]::Infinite)`n[Threading.Thread]::Sleep(60000)`nexit 5`n# function Close-StartWindow {")
+        $p = [Diagnostics.Process]::Start($psi); $err = $p.StandardError.ReadToEndAsync(); $out = $p.StandardOutput.ReadToEndAsync()
+        $ended = $p.WaitForExit(45000); if (-not $ended) { $p.Kill() }
+        Check ($ended -and $p.ExitCode -eq 0) "a launcher that is closed and does not go is ended, without an error (ended $ended$(if ($ended) { ", code $($p.ExitCode)" }))"
     } finally { [Environment]::SetEnvironmentVariable('XIAOHU_LAUNCHER_NEW', $wasNew) }
 } finally {
     foreach ($n in @($keep.Keys)) { [Environment]::SetEnvironmentVariable($n, $keep[$n]) }
@@ -145,6 +150,16 @@ try {
     $until = (Get-Date).AddSeconds(10); while (-not (Test-Path -LiteralPath (Join-Path $dir 'opened.txt')) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 100 }
     Check ($line -and -not $why -and (Test-Path -LiteralPath (Join-Path $dir 'opened.txt'))) "after the other face was chosen the launcher opens again, whatever the folder is called ($why)"
 } finally { Start-Sleep -Milliseconds 300; Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+# In front after the start: not where the player has gone to another program meanwhile. Windows is played by a class of the test; then the real calls once.
+Add-Type -TypeDefinition 'using System; public static class StartTestApi { public static IntPtr Front, Black, Root; public static int Of; public static IntPtr GetForegroundWindow() { return Front; } public static int GetWindowThreadProcessId(IntPtr h, ref int p) { p = Of; return 1; } public static IntPtr GetConsoleWindow() { return Black; } public static IntPtr GetAncestor(IntPtr h, int k) { return Root; } }'
+$guiAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $scripts 'launcher-gui.ps1'), [ref]$null, [ref]$null)
+. ([scriptblock]::Create($guiAst.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Test-StartFront' }, $true).Extent.Text))
+$ask = { param([int]$Front, [int]$Of, [bool]$Active = $false, $Api = [StartTestApi]) [StartTestApi]::Front = [IntPtr]$Front; [StartTestApi]::Of = $Of; [StartTestApi]::Black = [IntPtr]50; [StartTestApi]::Root = [IntPtr]51; Test-StartFront @{ Active = $Active; Api = $Api; First = [IntPtr]40 } }
+$said = @((& $ask 99 1 $true), (& $ask 40 1), (& $ask 50 1), (& $ask 51 1), (& $ask 99 $PID), (& $ask 0 0), (& $ask 99 1), (& $ask 99 1 $false $null)) -join ' '
+Check ($said -ceq 'True True True True True True False False') "after the start the launcher comes to the front: before its black window and the one it was started from, not before a program the player has gone to ($said)"
+$block = [regex]::Match($text, '(?s)\$made = \[Reflection\.Emit.+?\$api = \$made\.CreateType\(\)').Value
+$said = try { . ([scriptblock]::Create($block)); $at = $api::GetForegroundWindow(); $of = 0; [void]$api::GetWindowThreadProcessId($at, [ref]$of); [void]$api::GetAncestor($api::GetConsoleWindow(), 3); "$($at -is [IntPtr]) $($at -eq [IntPtr]::Zero -or $of -gt 0)" } catch { $_.Exception.Message }
+Check ($said -ceq 'True True') "Windows is asked which window is in front without a compiler ($said)"
 if ($script:Bad) { Write-Host "launcher-start: $($script:Bad) FAILED"; exit 1 }
 Write-Host 'launcher-start: ok'
 exit 0

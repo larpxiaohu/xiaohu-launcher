@@ -20,6 +20,7 @@
 //! What the job copies is large, and threads go on with the lasting data in it. A cache has the newest bytes whoever writes them back; of two
 //! copies the last one stays, and that may have begun first. So the job looks after each [`BLOCK`] whether somebody was done with a piece of
 //! it meanwhile, and copies that block again.
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hasher};
@@ -29,7 +30,7 @@ use std::time::Instant;
 
 use windows_sys::Win32::System::Memory::{GetWriteWatch, ResetWriteWatch};
 
-use crate::engine::parts::LASTING_WATCH;
+use crate::engine::parts::{LASTING_WATCH, cached_slots_on};
 
 /// `WRITE_WATCH_FLAG_RESET` from `winbase.h`.
 const WRITE_WATCH_FLAG_RESET: u32 = 0x01;
@@ -48,14 +49,64 @@ const LARGE: usize = 64 << 10;
 const ONE: u64 = 1 << 40;
 /// Shards for [`Cached::sent`] so worker threads do not bounce one cache line thousands of times per frame.
 const SENT_SHARDS: usize = 32;
+/// Per-thread isolated writer slots for [`Cached::writers`] (`XIAOHU_NATIVE_PC_CACHED_SLOTS=1`).
+const WRITER_SLOTS: usize = 64;
+/// Packed [`WriterSlot::state`] layout: low 16 bits = 64 KiB block tag (`SLOT_ALL_BLOCKS` for multi-block or `>= 0xFFFF`),
+/// bit 16 = active writer flag, high 47 bits = monotonic per-slot write version.
+const SLOT_TAG_MASK: u64 = 0xFFFF;
+const SLOT_ALL_BLOCKS: u64 = 0xFFFF;
+const SLOT_ACTIVE: u64 = 1u64 << 16;
+const SLOT_VER_SHIFT: u32 = 17;
+const SLOT_VER_MASK: u64 = (1u64 << 47) - 1;
 
 /// Bits of [`Cached::pieces`]: low 24 bits count active `written_back` writers, upper 40 bits count monotonic versions.
 const ACTIVE_MASK: u64 = (1u64 << 24) - 1;
 const VER_ONE: u64 = 1u64 << 24;
 const UNSYNCED: u64 = u64::MAX;
 
+static NEXT_CACHED_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static WRITER_SLOT: Cell<(u64, usize)> = const { Cell::new((0, usize::MAX)) };
+}
+
 #[repr(align(64))]
 struct PaddedU64(AtomicU64);
+
+/// One thread's private cache line for [`Cached::written_back`] when `XIAOHU_NATIVE_PC_CACHED_SLOTS=1`.
+#[repr(align(64))]
+struct WriterSlot {
+    state: AtomicU64,
+    stretches: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl WriterSlot {
+    fn new() -> Self {
+        Self { state: AtomicU64::new(0), stretches: AtomicU64::new(0), bytes: AtomicU64::new(0) }
+    }
+}
+
+/// Whether an isolated writer slot whose state moved from `before` to `after` may have overlapped 64 KiB block `b`.
+#[inline]
+fn slot_may_overlap_block(before: u64, after: u64, b: usize) -> bool {
+    if before == after && (before & SLOT_ACTIVE) == 0 {
+        return false;
+    }
+    let b_ver = before >> SLOT_VER_SHIFT;
+    let a_ver = after >> SLOT_VER_SHIFT;
+    let dv = a_ver.wrapping_sub(b_ver) & SLOT_VER_MASK;
+    let b_active = (before & SLOT_ACTIVE) != 0;
+    let hits = |state: u64| {
+        let tag = (state & SLOT_TAG_MASK) as usize;
+        tag == SLOT_ALL_BLOCKS as usize || tag == b
+    };
+    match dv {
+        0 => b_active && hits(before),
+        1 => (b_active && hits(before)) || hits(after),
+        _ => true,
+    }
+}
 
 /// Shadow copy of `turns.rs` lasting data so unchanged 64-byte lines do not hit PCIe write-combined memory every frame.
 struct LastingShadow {
@@ -145,6 +196,12 @@ pub(crate) struct Cached {
     sent: Box<[PaddedU64; SENT_SHARDS]>,
     large: AtomicU64,
     ns: AtomicU64,
+    /// Unique id for binding thread-local [`WRITER_SLOT`] indices to this instance.
+    id: u64,
+    /// Per-thread isolated writer slots (`XIAOHU_NATIVE_PC_CACHED_SLOTS=1`), eliminating shared `pieces[b]` cache-line contention.
+    writers: Box<[WriterSlot]>,
+    writer_count: AtomicUsize,
+    writers_reported: Mutex<(u64, u64)>,
     /// Of each block: active `written_back` writers (low 24 bits) + version (high 40 bits), cache-line padded to avoid false sharing across workers;
     /// and how many blocks were copied again since the last line.
     pieces: Box<[PaddedU64]>,
@@ -213,6 +270,7 @@ impl Cached {
         debug_assert_eq!(own % LINE, card % LINE);
         let none = || AtomicU64::new(0);
         let sent = Box::new(std::array::from_fn(|_| PaddedU64(AtomicU64::new(0))));
+        let writers = (0..WRITER_SLOTS).map(|_| WriterSlot::new()).collect();
         let pieces = (0..len.div_ceil(BLOCK)).map(|_| PaddedU64(AtomicU64::new(0))).collect();
         let watch_ok = write_watch
             && own.is_multiple_of(PAGE)
@@ -228,6 +286,10 @@ impl Cached {
             sent,
             large: none(),
             ns: none(),
+            id: NEXT_CACHED_ID.fetch_add(1, Relaxed),
+            writers,
+            writer_count: AtomicUsize::new(0),
+            writers_reported: Mutex::new((0, 0)),
             pieces,
             again: none(),
             lasting: Mutex::new(None),
@@ -295,6 +357,28 @@ impl Cached {
         self.lasting_watch.is_some()
     }
 
+    #[inline]
+    fn writer_slot(&self) -> Option<usize> {
+        let (cached_id, idx) = WRITER_SLOT.get();
+        if cached_id == self.id {
+            return (idx < WRITER_SLOTS).then_some(idx);
+        }
+        self.claim_writer_slot()
+    }
+
+    #[cold]
+    fn claim_writer_slot(&self) -> Option<usize> {
+        if self.writer_count.load(Relaxed) >= WRITER_SLOTS {
+            WRITER_SLOT.set((self.id, WRITER_SLOTS));
+            return None;
+        }
+        // `SeqCst` so `copy_block_checked` observes the new slot after `_mm_mfence()` or finishes before it starts.
+        let idx = self.writer_count.fetch_add(1, SeqCst);
+        let slot = idx.min(WRITER_SLOTS);
+        WRITER_SLOT.set((self.id, slot));
+        (idx < WRITER_SLOTS).then_some(idx)
+    }
+
     /// The engine is done with a stretch of memory: the card is to see it. `false`: nothing of it is in here.
     ///
     /// # Safety
@@ -302,7 +386,33 @@ impl Cached {
     pub(crate) unsafe fn written_back(&self, at: usize, bytes: usize) -> bool {
         let Some((off, n)) = self.inside(at, bytes) else { return false };
         let began = (n >= LARGE).then(Instant::now);
-        let range = off / BLOCK..=(off + n - 1) / BLOCK;
+        let first_b = off / BLOCK;
+        let last_b = (off + n - 1) / BLOCK;
+        if cached_slots_on() && lasting_diff_mode() == 0 {
+            if let Some(idx) = self.writer_slot() {
+                let tag = if first_b == last_b && first_b < SLOT_ALL_BLOCKS as usize {
+                    first_b as u64
+                } else {
+                    SLOT_ALL_BLOCKS
+                };
+                let slot = &self.writers[idx];
+                let prev = slot.state.load(Relaxed);
+                let next_ver = ((prev >> SLOT_VER_SHIFT).wrapping_add(1) & SLOT_VER_MASK) << SLOT_VER_SHIFT;
+                // First: private-L1 `LOCK XCHG` publishes active writer + bumped version before copying.
+                slot.state.swap(next_ver | SLOT_ACTIVE | tag, SeqCst);
+                // SAFETY: inside; trailing `SeqCst` swap below executes `LOCK XCHG`, draining WC/NT stores on x86-64.
+                unsafe { self.copy_slot_nofence(off, n) };
+                slot.state.swap(next_ver | tag, SeqCst);
+                slot.stretches.store(slot.stretches.load(Relaxed).wrapping_add(1), Relaxed);
+                slot.bytes.store(slot.bytes.load(Relaxed).wrapping_add(n as u64), Relaxed);
+                if let Some(began) = began {
+                    self.large.fetch_add(n as u64, Relaxed);
+                    self.ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+                }
+                return true;
+            }
+        }
+        let range = first_b..=last_b;
         // (First: who is copying the block sees an active writer and bumped version, or is over before this begins.)
         self.pieces[range.clone()].iter().for_each(|p| _ = p.0.fetch_add(VER_ONE | 1, SeqCst));
         // SAFETY: inside; the rest is the caller's.
@@ -477,18 +587,7 @@ impl Cached {
                 let block_end = self.own + (b + 1) * BLOCK;
                 let to = limit.min(block_end);
                 let chunk_len = to - from;
-                let block = &self.pieces[b].0;
-                for _ in 0..1000 {
-                    let before = block.load(Acquire);
-                    copy(chunk_off, chunk_len);
-                    // What was copied is there before `pieces[b]` is re-checked: a load does not wait for WC stores ahead of it.
-                    // SAFETY: every x86-64 processor has `_mm_mfence`.
-                    unsafe { std::arch::x86_64::_mm_mfence() };
-                    if block.load(Acquire) == before {
-                        break;
-                    }
-                    self.again.fetch_add(1, Relaxed);
-                }
+                self.copy_block_checked(b, || copy(chunk_off, chunk_len));
                 copied += chunk_len;
                 from = to;
             }
@@ -560,25 +659,43 @@ impl Cached {
         self.said(written_total, Some(began));
     }
 
+    /// Runs `copy` for a slice inside 64 KiB block `b`, retrying if any concurrent `written_back`
+    /// (via `pieces[b]` or an isolated writer slot) may have overlapped block `b`.
+    fn copy_block_checked(&self, b: usize, copy: impl Fn()) {
+        let block = &self.pieces[b].0;
+        let mut before_slots = [0u64; WRITER_SLOTS];
+        // (An end, should somebody never stop: then he is the last one to copy.)
+        for _ in 0..1000 {
+            let before = block.load(Acquire);
+            let n_before = self.writer_count.load(Acquire).min(WRITER_SLOTS);
+            for (dst, slot) in before_slots[..n_before].iter_mut().zip(&self.writers[..n_before]) {
+                *dst = slot.state.load(Acquire);
+            }
+            copy();
+            // What was copied is there before it is looked: a load does not wait for the stores in front of it.
+            // SAFETY: every x86-64 processor has it.
+            unsafe { std::arch::x86_64::_mm_mfence() };
+            let slots_ok = self.writer_count.load(Acquire).min(WRITER_SLOTS) == n_before
+                && before_slots[..n_before]
+                    .iter()
+                    .zip(&self.writers[..n_before])
+                    .all(|(&bs, slot)| !slot_may_overlap_block(bs, slot.state.load(Acquire), b));
+            if block.load(Acquire) == before && slots_ok {
+                break;
+            }
+            self.again.fetch_add(1, Relaxed);
+        }
+    }
+
     /// `copy` copies some bytes at a place in here.
     fn whole(&self, at: usize, bytes: usize, copy: impl Fn(usize, usize)) {
         let Some((off, n)) = self.inside(at, bytes) else { return };
         let began = Instant::now();
         let mut from = off;
         while from < off + n {
-            let (block, to) = (&self.pieces[from / BLOCK].0, ((from / BLOCK + 1) * BLOCK).min(off + n));
-            // (An end, should somebody never stop: then he is the last one to copy.)
-            for _ in 0..1000 {
-                let before = block.load(Acquire);
-                copy(from, to - from);
-                // What was copied is there before it is looked: a load does not wait for the stores in front of it.
-                // SAFETY: every x86-64 processor has it.
-                unsafe { std::arch::x86_64::_mm_mfence() };
-                if block.load(Acquire) == before {
-                    break;
-                }
-                self.again.fetch_add(1, Relaxed);
-            }
+            let b = from / BLOCK;
+            let to = ((b + 1) * BLOCK).min(off + n);
+            self.copy_block_checked(b, || copy(from, to - from));
             from = to;
         }
         self.said(n, Some(began));
@@ -608,6 +725,18 @@ impl Cached {
         let from = (self.own + off) as *const u8;
         // SAFETY: the caller's; a part that is told of is mapped for good.
         self.pieces_of(off, n, |at, card, n| unsafe { send_wc_nofence((self.own + at) as *const u8, card as *mut u8, n) });
+        if let Some(w) = &self.watch {
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
+        }
+    }
+
+    /// # Safety
+    /// `n` bytes at `off` are in here; caller issues a `SeqCst` atomic RMW (`LOCK XCHG`) afterwards.
+    unsafe fn copy_slot_nofence(&self, off: usize, n: usize) {
+        let from = (self.own + off) as *const u8;
+        // SAFETY: the caller's; a part that is told of is mapped for good.
+        self.pieces_of(off, n, |at, card, n| unsafe { send_wc_slot_nofence((self.own + at) as *const u8, card as *mut u8, n) });
         if let Some(w) = &self.watch {
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
@@ -715,6 +844,23 @@ impl Cached {
             count += v / ONE;
             bytes += v % ONE;
         }
+        let active_writers = self.writer_count.load(Acquire).min(WRITER_SLOTS);
+        let mut slot_count = 0u64;
+        if active_writers > 0 {
+            let mut total_s = 0u64;
+            let mut total_b = 0u64;
+            for slot in &self.writers[..active_writers] {
+                total_s = total_s.wrapping_add(slot.stretches.load(Relaxed));
+                total_b = total_b.wrapping_add(slot.bytes.load(Relaxed));
+            }
+            let mut prev = self.writers_reported.lock().unwrap_or_else(|e| e.into_inner());
+            let ds = total_s.wrapping_sub(prev.0);
+            let db = total_b.wrapping_sub(prev.1);
+            *prev = (total_s, total_b);
+            slot_count = ds;
+            count += ds;
+            bytes += db;
+        }
         let [large, ns, again, l_checked, l_dirty, l_full, w_checked, w_dirty, w_pages, w_full, w_passes, w_ns] = [
             &self.large,
             &self.ns,
@@ -757,6 +903,10 @@ impl Cached {
             let there = parts.iter().filter(|p| p.load(Relaxed) != 0).count();
             let _ = write!(s, "; {there} of the copy's {} parts of 1 MiB have memory, {} were never needed (XIAOHU_NATIVE_SPARSE_FRAMES_COPY=1)", parts.len(), parts.len() - there);
         }
+        if slot_count > 0 {
+            use std::fmt::Write;
+            let _ = write!(s, "; {slot_count} via isolated slots (XIAOHU_NATIVE_PC_CACHED_SLOTS=1)");
+        }
         s
     }
 }
@@ -778,6 +928,32 @@ unsafe fn send_wc_nofence(from: *const u8, to: *mut u8, bytes: usize) {
         if lines != 0 {
             lines_of(from.add(head), to.add(head), lines);
         }
+        if tail != 0 {
+            std::ptr::copy_nonoverlapping(from.add(head + lines), to.add(head + lines), tail);
+        }
+    }
+}
+
+/// As [`send_wc_nofence`], merging sub-line stretches (`lines == 0`) into a single copy.
+///
+/// # Safety
+/// Both are `bytes` long and do not overlap.
+unsafe fn send_wc_slot_nofence(from: *const u8, to: *mut u8, bytes: usize) {
+    let head = ((to as usize).wrapping_neg() % LINE).min(bytes);
+    let lines = (bytes - head) / LINE * LINE;
+    // SAFETY: the caller's; the parts lie one behind the other.
+    unsafe {
+        if lines == 0 {
+            if bytes != 0 {
+                std::ptr::copy_nonoverlapping(from, to, bytes);
+            }
+            return;
+        }
+        if head != 0 {
+            std::ptr::copy_nonoverlapping(from, to, head);
+        }
+        lines_of(from.add(head), to.add(head), lines);
+        let tail = bytes - head - lines;
         if tail != 0 {
             std::ptr::copy_nonoverlapping(from.add(head + lines), to.add(head + lines), tail);
         }
@@ -1454,5 +1630,209 @@ mod tests {
             assert!(a == b, "round {round}: old bytes over new ones");
         }
         unsafe { free_write_watch(own) };
+    }
+
+    struct SlotsGuard(Option<bool>);
+
+    impl SlotsGuard {
+        fn set(on: bool) -> Self {
+            Self(crate::engine::parts::TEST_CACHED_SLOTS.replace(Some(on)))
+        }
+    }
+
+    impl Drop for SlotsGuard {
+        fn drop(&mut self) {
+            crate::engine::parts::TEST_CACHED_SLOTS.set(self.0);
+        }
+    }
+
+    #[test]
+    fn slot_overlap_check_distinguishes_blocks_and_versions() {
+        let pack = |ver: u64, active: bool, tag: u64| {
+            ((ver & SLOT_VER_MASK) << SLOT_VER_SHIFT) | if active { SLOT_ACTIVE } else { 0 } | (tag & SLOT_TAG_MASK)
+        };
+        // Idle and unchanged: clean even if the previous tag matched block `b` or `ALL_BLOCKS`.
+        assert!(!slot_may_overlap_block(pack(5, false, 3), pack(5, false, 3), 3));
+        assert!(!slot_may_overlap_block(pack(5, false, SLOT_ALL_BLOCKS), pack(5, false, SLOT_ALL_BLOCKS), 3));
+        // Active at `before` with `dv == 0`: overlaps iff its tag hits `b`.
+        assert!(slot_may_overlap_block(pack(5, true, 3), pack(5, true, 3), 3));
+        assert!(slot_may_overlap_block(pack(5, true, 3), pack(5, false, 3), 3));
+        assert!(slot_may_overlap_block(pack(5, true, SLOT_ALL_BLOCKS), pack(5, false, SLOT_ALL_BLOCKS), 3));
+        assert!(!slot_may_overlap_block(pack(5, true, 4), pack(5, true, 4), 3));
+        assert!(!slot_may_overlap_block(pack(5, true, 4), pack(5, false, 4), 3));
+        // `dv == 1` starting from idle: overlaps iff the new call's tag hits `b`.
+        assert!(slot_may_overlap_block(pack(5, false, 4), pack(6, false, 3), 3));
+        assert!(slot_may_overlap_block(pack(5, false, 4), pack(6, true, SLOT_ALL_BLOCKS), 3));
+        assert!(!slot_may_overlap_block(pack(5, false, 3), pack(6, false, 4), 3));
+        // `dv == 1` starting from active: overlaps if either the finishing or the new call hits `b`.
+        assert!(slot_may_overlap_block(pack(5, true, 3), pack(6, false, 4), 3));
+        assert!(slot_may_overlap_block(pack(5, true, 4), pack(6, true, 3), 3));
+        assert!(!slot_may_overlap_block(pack(5, true, 4), pack(6, false, 5), 3));
+        // `dv >= 2`: intermediate call tag was overwritten -> conservative retry.
+        assert!(slot_may_overlap_block(pack(5, false, 4), pack(7, false, 4), 3));
+        // 47-bit version wraparound (`SLOT_VER_MASK -> 0` is `dv == 1`).
+        assert!(!slot_may_overlap_block(pack(SLOT_VER_MASK, false, 3), pack(0, false, 4), 3));
+        assert!(slot_may_overlap_block(pack(SLOT_VER_MASK, false, 4), pack(0, false, 3), 3));
+    }
+
+    #[test]
+    fn send_wc_slot_nofence_matches_send_wc_for_small_and_unaligned_slices() {
+        let mut src = Box::new(Memory([0; 1 << 14]));
+        let mut dst = Box::new(Memory([0xaa; 1 << 14]));
+        for (i, b) in src.0.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(53) ^ (i >> 2)) as u8;
+        }
+        // Every destination alignment mod 64 for 92-byte draw records (covers both `lines == 0` and `lines == 64`).
+        for doff in 0..LINE {
+            dst.0.fill(0xaa);
+            // SAFETY: disjoint heap buffers within `1 << 14`.
+            unsafe {
+                send_wc_slot_nofence(src.0.as_ptr().add(3), dst.0.as_mut_ptr().add(doff), 92);
+                wc_fence();
+            }
+            assert!(dst.0[..doff].iter().all(|&b| b == 0xaa), "clobbered before doff={doff}");
+            assert_eq!(&dst.0[doff..doff + 92], &src.0[3..95], "mismatch doff={doff}");
+            assert!(dst.0[doff + 92..].iter().all(|&b| b == 0xaa), "clobbered after doff={doff}");
+        }
+        for &(so, doff, len) in &[(0, 0, 0), (1, 13, 17), (5, 32, 64), (7, 1, 255), (3, 17, 1024)] {
+            dst.0.fill(0xaa);
+            // SAFETY: disjoint heap buffers within `1 << 14`.
+            unsafe {
+                send_wc_slot_nofence(src.0.as_ptr().add(so), dst.0.as_mut_ptr().add(doff), len);
+                wc_fence();
+            }
+            assert!(dst.0[..doff].iter().all(|&b| b == 0xaa), "clobbered before ({so},{doff},{len})");
+            assert_eq!(&dst.0[doff..doff + len], &src.0[so..so + len], "mismatch ({so},{doff},{len})");
+            assert!(dst.0[doff + len..].iter().all(|&b| b == 0xaa), "clobbered after ({so},{doff},{len})");
+        }
+    }
+
+    #[test]
+    fn isolated_slots_keep_newest_bytes_under_concurrent_whole_and_watch() {
+        let _guard = SlotsGuard::set(true);
+        // Part A: deterministic re-entrant block-tag retry check.
+        const LEN_A: usize = 3 * BLOCK + 4096;
+        let room = |len: usize| vec![0u64; len / 8 + 8];
+        let (own_a, card_a) = (room(LEN_A), room(LEN_A));
+        let line_of = |v: &[u64]| (v.as_ptr() as usize).next_multiple_of(LINE);
+        let (from_a, to_a) = (line_of(&own_a), line_of(&card_a));
+        // SAFETY: aligned disjoint test buffers.
+        let c_a = unsafe { Cached::new(from_a, to_a, LEN_A) };
+        let word = |at: usize, off: usize, value: u32| unsafe { ((at + off) as *mut u32).write_volatile(value) };
+        let words = |at: usize, len: usize| (0..len / 4).map(move |i| unsafe { ((at + 4 * i) as *const u32).read_volatile() });
+        let blocks = Mutex::new(Vec::new());
+        c_a.whole(from_a, LEN_A, |off, n| unsafe {
+            let read = std::slice::from_raw_parts((from_a + off) as *const u8, n).to_vec();
+            let mut blocks = blocks.lock().unwrap();
+            blocks.push(off / BLOCK);
+            match blocks[..] {
+                [0] | [0, 0] => (word(from_a, 8, 5 + blocks.len() as u32), c_a.written_back(from_a + 8, 4)),
+                [0, 0, 0] => (word(from_a, BLOCK + 8, 8), c_a.written_back(from_a + BLOCK + 8, 4)),
+                [0, 0, 0, 1] => (word(from_a, 12, 9), c_a.written_back(from_a + 12, 4)),
+                _ => ((), true),
+            };
+            std::ptr::copy_nonoverlapping(read.as_ptr(), (to_a + off) as *mut u8, n);
+        });
+        assert_eq!(*blocks.lock().unwrap(), [0, 0, 0, 1, 2, 3]);
+        assert!(words(from_a, LEN_A).eq(words(to_a, LEN_A)), "old bytes over new ones");
+        let line_a = c_a.line();
+        assert!(
+            line_a.starts_with("5 stretches")
+                && line_a.contains(", 2 blocks of them again")
+                && line_a.contains("; 4 via isolated slots (XIAOHU_NATIVE_PC_CACHED_SLOTS=1)"),
+            "{line_a}"
+        );
+        let line_a2 = c_a.line();
+        assert!(line_a2.starts_with("0 stretches") && !line_a2.contains("isolated slots"), "{line_a2}");
+
+        // Part B: 4-thread stress racing `written_back_whole` and `written_back_lasting_watch`
+        // (12 rounds = 48 threads within `WRITER_SLOTS`, then 5 rounds crossing the 64-slot fallback boundary).
+        const LEN_B: usize = 2 * BLOCK;
+        const THREADS: usize = 4;
+        let own_b = alloc_write_watch(LEN_B);
+        let card_b_buf = room(LEN_B);
+        let card_b = line_of(&card_b_buf);
+        // SAFETY: `own_b` is `MEM_WRITE_WATCH`, `card_b` is aligned and outlives `c_b`.
+        let c_b = unsafe { Cached::new_with_watch(own_b, card_b, LEN_B, true) };
+        let run_rounds = |rounds: std::ops::Range<u32>| {
+            for round in rounds {
+                let working = AtomicUsize::new(THREADS);
+                std::thread::scope(|s| {
+                    for thread in 0..THREADS {
+                        let (c, working) = (&c_b, &working);
+                        s.spawn(move || {
+                            let _g = SlotsGuard::set(true);
+                            for n in 0..2000u32 {
+                                let w = (n.wrapping_mul(2654435761) >> 8) as usize % (LEN_B / 4 / THREADS) * THREADS + thread;
+                                // SAFETY: disjoint words per thread inside `[own_b, own_b + LEN_B)`.
+                                unsafe {
+                                    ((own_b + 4 * w) as *mut u32).write_volatile((n + round) % 3);
+                                    c.written_back(own_b + 4 * w, 4);
+                                }
+                            }
+                            working.fetch_sub(1, SeqCst);
+                        });
+                    }
+                    while working.load(SeqCst) != 0 {
+                        // SAFETY: as above.
+                        unsafe {
+                            if round % 2 == 0 {
+                                c_b.written_back_whole(own_b, LEN_B);
+                            } else {
+                                c_b.written_back_lasting_watch(own_b, LEN_B);
+                            }
+                        }
+                    }
+                });
+                // SAFETY: nobody writes any more; every write above was announced with `written_back`.
+                let [a, b] = [own_b, card_b].map(|at| unsafe { std::slice::from_raw_parts(at as *const u8, LEN_B) });
+                assert!(a == b, "round {round}: old bytes over new ones");
+            }
+        };
+        run_rounds(0..12);
+        assert_eq!(c_b.writer_count.load(Acquire), 12 * THREADS);
+        let line_b = c_b.line();
+        assert!(line_b.contains("; 96000 via isolated slots (XIAOHU_NATIVE_PC_CACHED_SLOTS=1)"), "{line_b}");
+        run_rounds(12..17);
+        assert!(c_b.writer_count.load(Acquire) >= WRITER_SLOTS);
+        unsafe { free_write_watch(own_b) };
+    }
+
+    #[test]
+    fn isolated_slots_fall_back_cleanly_past_capacity_and_on_toggle() {
+        let (own, mut card) = (Box::new(Memory([0x5a; 1 << 14])), Box::new(Memory([0; 1 << 14])));
+        let from = own.0.as_ptr() as usize;
+        // SAFETY: aligned disjoint test buffers.
+        let c_full = unsafe { Cached::new(from, card.0.as_mut_ptr() as usize, 1 << 14) };
+        c_full.writer_count.store(WRITER_SLOTS, SeqCst);
+        {
+            let _g = SlotsGuard::set(true);
+            // SAFETY: inside `own`.
+            assert!(unsafe { c_full.written_back(from + 64, 92) });
+        }
+        assert_eq!(&card.0[64..156], &own.0[64..156]);
+        assert_ne!(c_full.pieces[0].0.load(Relaxed), 0, "overflow must fall back to pieces[b]");
+        let line_full = c_full.line();
+        assert!(line_full.starts_with("1 stretches ") && !line_full.contains("isolated slots"), "{line_full}");
+
+        // Live toggle ON -> OFF counts both stretches without losing bytes.
+        card.0.fill(0);
+        // SAFETY: aligned disjoint test buffers.
+        let c_tog = unsafe { Cached::new(from, card.0.as_mut_ptr() as usize, 1 << 14) };
+        {
+            let _g = SlotsGuard::set(true);
+            assert!(unsafe { c_tog.written_back(from + 64, 92) });
+        }
+        {
+            let _g = SlotsGuard::set(false);
+            assert!(unsafe { c_tog.written_back(from + 256, 92) });
+        }
+        assert_eq!(&card.0[64..156], &own.0[64..156]);
+        assert_eq!(&card.0[256..348], &own.0[256..348]);
+        let line_tog = c_tog.line();
+        assert!(
+            line_tog.starts_with("2 stretches ") && line_tog.contains("; 1 via isolated slots (XIAOHU_NATIVE_PC_CACHED_SLOTS=1)"),
+            "{line_tog}"
+        );
     }
 }

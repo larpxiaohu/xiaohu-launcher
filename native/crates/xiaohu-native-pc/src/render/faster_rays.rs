@@ -31,6 +31,8 @@ pub(crate) const RAYLESS: &str = "XIAOHU_NATIVE_FASTER_RAYLESS";
 const TRACE_NOTHING: [&str; 2] = [SUN, "XIAOHU_NATIVE_LIGHT_FORMS"];
 /// Whether that is asked for and has the card, and no rays.
 static RAYLESS_ON: OnceLock<bool> = OnceLock::new();
+/// Whether this is one of NVIDIA's cards, whether it is an RTX, and whether rays find anything. (Not known before [`drawn_with`].)
+static CARD: OnceLock<[bool; 3]> = OnceLock::new();
 
 /// Whether it is asked for and has a card and rays. (Not known before [`drawn_with`]; none of the five is asked for earlier.)
 static ON: OnceLock<bool> = OnceLock::new();
@@ -53,13 +55,20 @@ fn refuses(maker: u32, rays: bool) -> Option<&'static str> {
 }
 
 /// The maker of the renderer's card is known, and whether rays will find anything. Before anybody asks for one of the five.
-pub(super) fn drawn_with(maker: u32, rays: bool) {
+pub(super) fn drawn_with(maker: u32, name: &str, rays: bool) {
     let asked = switch::on(SWITCH);
     let rays = rays && !WITHOUT_RAYS.load(Relaxed);
-    let without = switch::on(RAYLESS) && goes_without(maker, rays);
+    let nvidia = maker == NVIDIA;
+    let _ = CARD.set([nvidia, nvidia && is_rtx(name), rays]);
+    let bare = goes_without(maker, rays);
+    let without = bare && rayless_wanted(std::env::var(RAYLESS).ok().as_deref(), || crate::engine::parts::saving_asked(RAYLESS));
     let _ = RAYLESS_ON.set(without);
     if without {
-        tracing::info!("PC renderer: no rays, and {} are asked for all the same ({RAYLESS}=1)", TRACE_NOTHING.join(" and "));
+        tracing::info!(
+            "PC renderer: no rays, and {} are asked for all the same ({RAYLESS}=0: not; {}=0: none)",
+            TRACE_NOTHING.join(" and "),
+            crate::engine::parts::SAVINGS_SWITCH
+        );
     }
     let why = refuses(maker, rays);
     let _ = ON.set(asked && why.is_none());
@@ -68,9 +77,28 @@ pub(super) fn drawn_with(maker: u32, rays: bool) {
     }
 }
 
+/// Whether [`RAYLESS`] is wanted: its own switch goes first, else `by_itself` (`engine/parts.rs`'s `SAVINGS`).
+fn rayless_wanted(said: Option<&str>, by_itself: impl FnOnce() -> bool) -> bool {
+    match said.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(word) => matches!(word.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"),
+        None => by_itself(),
+    }
+}
+
 /// Whether [`RAYLESS`] is for this PC.
 fn goes_without(maker: u32, rays: bool) -> bool {
     maker == NVIDIA && !rays
+}
+
+/// An RTX 20, 30, 40 or 50 by its name: the cards on which the rests are on by themselves with rays too, and whose pack has the programs they stand in for.
+fn is_rtx(name: &str) -> bool {
+    super::older_rtx(name).is_some() || super::is_rtx_40_or_50(name)
+}
+
+/// Whether the game runs on an NVIDIA card, whether that is an RTX, and whether rays find anything: what `engine/parts.rs` (`SAVINGS`, `RAYLESS_LEAN`) goes by.
+/// `None` until [`drawn_with`] has run.
+pub(crate) fn card_and_rays() -> Option<[bool; 3]> {
+    CARD.get().copied()
 }
 
 fn is_on() -> bool {
@@ -127,9 +155,31 @@ mod tests {
     }
 
     #[test]
+    fn what_rests_without_rays_by_itself_is_for_an_rtx() {
+        for name in ["NVIDIA GeForce RTX 2060", "NVIDIA GeForce RTX 3060 Ti", "NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 5070"] {
+            assert!(is_rtx(name), "{name}");
+        }
+        for name in ["NVIDIA GeForce GTX 1660 Ti", "NVIDIA GeForce GTX 1080 Ti", "AMD Radeon RX 7800 XT", "Intel(R) Arc(TM) B580 Graphics", ""] {
+            assert!(!is_rtx(name), "{name}");
+        }
+    }
+
+    #[test]
     fn off_by_itself() {
         if std::env::var_os(SWITCH).is_none() {
             assert!(!is_on() && PARTS.iter().all(|part| !asks(part)));
+        }
+    }
+
+    #[test]
+    fn rayless_saving_respects_own_switch() {
+        assert_eq!([true, false].map(|by| rayless_wanted(None, || by)), [true, false]);
+        assert_eq!([true, false].map(|by| rayless_wanted(Some(" "), || by)), [true, false]);
+        for off in ["0", "off", "false", "no"] {
+            assert!(!rayless_wanted(Some(off), || unreachable!()), "{off}");
+        }
+        for on in ["1", " On ", "true", "yes"] {
+            assert!(rayless_wanted(Some(on), || unreachable!()), "{on}");
         }
     }
 }

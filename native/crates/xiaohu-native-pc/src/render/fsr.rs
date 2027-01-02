@@ -245,7 +245,7 @@ const _: () = {
 pub(super) const OUT: usize = 6;
 
 /// The library's functions. A context is for one thread at a time.
-struct Library {
+pub(super) struct Library {
     create: unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32,
     destroy: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32,
     query: unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32,
@@ -272,7 +272,7 @@ pub(crate) fn active_fg_version() -> Option<String> {
 }
 
 /// Loads the library of `folder`: what it can be called by, and its file.
-fn load(folder: &Path) -> Result<(Library, PathBuf), String> {
+pub(super) fn load(folder: &Path) -> Result<(Library, PathBuf), String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     let path = std::path::absolute(folder.join(LIBRARY)).map_err(|e| e.to_string())?;
     let name: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain([0]).collect();

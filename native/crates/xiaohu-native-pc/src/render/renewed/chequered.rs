@@ -167,6 +167,40 @@ fn apart(a: u32, b: u32) -> f32 {
     }
 }
 
+/// How the title's own two programs compare where neither has a colour to give: both are asked the same pictures, and where a sample falls on the line between
+/// two places of a map, their two compilations can take different sides. So much is rounding, and ours may be as far from them as they are from each other.
+#[derive(Default)]
+struct Own {
+    /// What the title's plain program said of each picture, and ours.
+    plain: Vec<[Vec<u32>; 2]>,
+    /// Lights of the title's two that are further apart than [`FAR`], and those a picture of eight bits would show.
+    far: usize,
+    differ: usize,
+    /// Of our pixels that are far off: all, those where the title's two are far apart as well, and those where the title's other program says what ours does.
+    ours: usize,
+    beside_theirs: usize,
+    as_the_other: usize,
+}
+
+impl Own {
+    /// Picture `n`, once the tinted programs have said theirs.
+    fn compare(&mut self, n: usize, theirs: &[u32], ours: &[u32]) {
+        let [plain, ours_plain] = &self.plain[n];
+        for i in 0..theirs.len() {
+            let own = apart(plain[i], theirs[i]);
+            self.far += usize::from(own > FAR);
+            self.differ += usize::from(own >= 0.5 / 255.0);
+            for (title, other, our) in [(plain[i], theirs[i], ours_plain[i]), (theirs[i], plain[i], ours[i])] {
+                if apart(title, our) > FAR {
+                    self.ours += 1;
+                    self.beside_theirs += usize::from(own > FAR);
+                    self.as_the_other += usize::from(apart(other, our) < 0.5 / 255.0);
+                }
+            }
+        }
+    }
+}
+
 /// Made-up pictures with everything the programs look at in them, through the title's own two and through ours. All of it runs before it fails, so the log
 /// has every fault.
 ///
@@ -179,7 +213,9 @@ fn they_say_what_the_titles_own_programs_say() {
     let Some(gpu) = Gpu::get() else { return };
     let pack = Pack::open(&real()).unwrap();
     let mut faults = Vec::new();
+    let mut own = Own::default();
     for (hash, (what, ours, at)) in [PLAIN, TINTED].into_iter().zip(BOTH) {
+        let mut picture = 0;
         let theirs = pack.program(hash, Stage::Compute).unwrap().code;
         assert!(*theirs != *ours, "{what}: this is ours already");
         assert_eq!(super::declared(&theirs), super::declared(ours), "{what}: this pack's binds something else, and stays");
@@ -207,6 +243,12 @@ fn they_say_what_the_titles_own_programs_say() {
                 let frame = s.root[FRAME.0][FRAME.1];
 
                 let [a, b] = [&*theirs, ours].map(|code| s.run_with(&gpu, code, at));
+                if hash == PLAIN {
+                    own.plain.push([a.light.clone(), b.light.clone()]);
+                } else {
+                    own.compare(picture, &a.light, &b.light);
+                }
+                picture += 1;
                 // For each pixel, how far its light is off, and its colour where that is most.
                 let off: Vec<[f32; 2]> = (0..count)
                     .map(|i| [apart(a.light[i], b.light[i]), (i * 4..i * 4 + 4).map(|n| apart(a.colour[n], b.colour[n])).fold(0.0, f32::max)])
@@ -253,5 +295,9 @@ fn they_say_what_the_titles_own_programs_say() {
             faults.push(format!("{what}: too little of something was in the pictures: {seen:?}"));
         }
     }
+    println!(
+        "the title's own two from each other: {} lights by more than {FAR}, {} that eight bits show; ours from the title's, both programs together: {} by more than {FAR}, of these {} where the title's two are far apart too, {} where its other program says what ours says",
+        own.far, own.differ, own.ours, own.beside_theirs, own.as_the_other
+    );
     assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
 }

@@ -255,7 +255,7 @@ pub(super) fn for_memory(lever: &Lever) -> bool {
 }
 
 /// A lever the card has nothing to do with: the people and the cars in the street.
-fn for_the_processor_alone(lever: &Lever) -> bool {
+pub(super) fn for_the_processor_alone(lever: &Lever) -> bool {
     lever.keys.iter().any(|key| matches!(*key, "crowd_density" | "traffic_density"))
 }
 

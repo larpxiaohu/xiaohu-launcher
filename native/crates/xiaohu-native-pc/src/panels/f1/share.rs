@@ -155,6 +155,10 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     }
     for (i, start) in STARTS.iter().enumerate() {
         if start.store == Store::Menu && !not_kept(start.key) {
+            // ("Extra fps" only when it was chosen: written down and read again, what is on by itself would be a choice, with parts nobody asked for.)
+            if start.key == super::base::extra_fps::ROW && menu::value(s, start.key).is_none() {
+                continue;
+            }
             out.push(entry(MENU_SECTION, start.key, start.values[extra::current(s, i)].0));
         }
     }
@@ -625,7 +629,7 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
         }
         Err(e) => {
             tracing::info!("settings       import: {} not imported ({e})", path.display());
-            crate::panels::f1::base::core::i18n::format("share.import_failed", &[&e])
+            crate::panels::f1::base::core::i18n::format("share.import_failed", &[&crate::panels::f1::base::core::i18n::said(&e)])
         }
     }
 }
@@ -842,10 +846,12 @@ fn pick_file(owner: isize, start: Option<&Path>, wants: Wants) -> Result<Option<
             dialog.SetOptions(options | extra)?;
             match wants {
                 Wants::Settings => {
-                    dialog.SetTitle(w!("Import F10 settings (.ini)"))?;
+                    let words = ["Import F10 settings (.ini)", "Settings (*.ini)", "All files"];
+                    let [title, settings, all] = words.map(|text| -> Vec<u16> { crate::panels::f1::base::core::i18n::said_whole(text).encode_utf16().chain([0]).collect() });
+                    dialog.SetTitle(PCWSTR(title.as_ptr()))?;
                     let types = [
-                        COMDLG_FILTERSPEC { pszName: w!("Settings (*.ini)"), pszSpec: w!("*.ini") },
-                        COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
+                        COMDLG_FILTERSPEC { pszName: PCWSTR(settings.as_ptr()), pszSpec: w!("*.ini") },
+                        COMDLG_FILTERSPEC { pszName: PCWSTR(all.as_ptr()), pszSpec: w!("*.*") },
                     ];
                     dialog.SetFileTypes(&types)?;
                 }

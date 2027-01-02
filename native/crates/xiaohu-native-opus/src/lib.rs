@@ -3,6 +3,8 @@
 //! a packet decoded into interleaved 32-bit floats, its state reset.
 
 use std::ffi::{c_int, c_uchar, c_void};
+#[cfg(target_arch = "x86_64")]
+use std::sync::OnceLock;
 
 #[allow(non_camel_case_types)]
 type opus_int32 = i32;
@@ -20,6 +22,54 @@ unsafe extern "C" {
     fn opus_decoder_ctl(st: *mut c_void, request: c_int, ...) -> c_int;
     fn opus_decoder_destroy(st: *mut c_void);
     fn opus_decoder_get_size(channels: c_int) -> c_int;
+}
+
+// Ours (`src/choose.c` with plain flags, `src/inverse.c` with AVX2+FMA).
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    fn xiaohu_mdct_prepare() -> *const c_void;
+    fn xiaohu_mdct_use(table: *const c_void);
+    #[cfg(test)]
+    fn xiaohu_mdct_try(ours: c_int, bands: *mut f32, out: *mut f32, shift: c_int, stride: c_int);
+}
+
+/// The library's table pointer if the processor has AVX2+FMA and the library's tables match `src/inverse.c`; null otherwise.
+#[cfg(target_arch = "x86_64")]
+fn by_eights_table() -> *const c_void {
+    static TABLE: OnceLock<usize> = OnceLock::new();
+    // SAFETY: once, only on an AVX2+FMA processor, and nobody uses what it fills before it returns non-null.
+    *TABLE.get_or_init(|| {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            unsafe { xiaohu_mdct_prepare() as usize }
+        } else {
+            0
+        }
+    }) as *const c_void
+}
+
+/// Whether every decoder does its inverse transform eight numbers at a time from now on (AVX2 and FMA), and not one by one as the library does. The samples are
+/// the same but for the last bits of a float. The answer: whether it does.
+///
+/// # Safety
+/// Nothing decodes while this runs.
+pub unsafe fn transform_by_eights(on: bool) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !on {
+            // SAFETY: by contract; enters only `src/choose.c` (plain flags), never `src/inverse.c`.
+            unsafe { xiaohu_mdct_use(std::ptr::null()) };
+            return false;
+        }
+        let table = by_eights_table();
+        // SAFETY: by contract.
+        unsafe { xiaohu_mdct_use(table) };
+        !table.is_null()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = on;
+        false
+    }
 }
 
 /// `OPUS_RESET_STATE`.
@@ -247,6 +297,37 @@ mod tests {
             pcm.fill(1.0);
             assert_eq!(d.decode(&silence, 960, &mut pcm), Ok(frames));
             assert!(pcm[..2 * frames].iter().all(|&s| s == 0.0));
+        }
+    }
+
+    /// All lengths the decoder uses: whole pieces of 20, 10, 5 and 2.5 ms, and short ones two, four and eight at a time.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_transform_by_eights_gives_the_librarys_samples() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            return;
+        }
+        assert!(!by_eights_table().is_null(), "the library's tables are others than src/inverse.c expects");
+        let mut dice = 7u32;
+        let mut number = || {
+            dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (dice >> 8) as f32 / (1 << 23) as f32 - 1.0
+        };
+        for (shift, stride) in [(0, 1), (1, 1), (2, 1), (3, 1), (3, 2), (3, 4), (3, 8)] {
+            let samples = 960usize >> shift;
+            let bands: Vec<f32> = (0..samples * stride as usize).map(|_| number()).collect();
+            // (What the piece before left at the beginning goes into the seam. The last ten must stay as they are.)
+            let before: Vec<f32> = (0..samples + 60 + 10).map(|_| number()).collect();
+            let [library, ours] = [0, 1].map(|ours| {
+                let (mut bands, mut out) = (bands.clone(), before.clone());
+                // SAFETY: as long as the transform needs them, and it is prepared.
+                unsafe { xiaohu_mdct_try(ours, bands.as_mut_ptr(), out.as_mut_ptr(), shift, stride) };
+                out
+            });
+            let largest = library.iter().fold(0.0f32, |most, n| most.max(n.abs()));
+            let apart = library.iter().zip(&ours).fold(0.0f32, |most, (a, b)| most.max((a - b).abs()));
+            assert!(largest > 1.0 && apart < largest * 5e-6, "shift {shift}, {stride} at a time: {apart} of {largest}");
+            assert_eq!(ours[samples + 60..], before[samples + 60..], "shift {shift}: it wrote past its end");
         }
     }
 }

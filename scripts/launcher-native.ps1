@@ -604,7 +604,7 @@ function Get-LinkTarget([string]$Path) {
     try { $a = [IO.File]::GetAttributes($p) }
     catch {
         $e = $_.Exception.GetBaseException()
-        if ($e -is [IO.FileNotFoundException] -or $e -is [IO.DirectoryNotFoundException]) { return '' }
+        if ($e -is [IO.FileNotFoundException] -or $e -is [IO.DirectoryNotFoundException] -or (([int]$e.HResult -band 0xFFFF) -in 15, 21, 53, 67, 267, 1231)) { return '' }
         throw $e
     }
     if (-not ($a -band [IO.FileAttributes]::ReparsePoint)) { return '' }
@@ -640,7 +640,19 @@ function Resolve-RealPath([string]$Path, [hashtable]$Seen = @{}) {
 
 # Where Native keeps what is its own, and where Classic has its saves. Trouble: why Native must not start with these folders.
 # XIAOHU_NATIVE_DATA_DIR and XIAOHU_NATIVE_CACHE_DIR (victory-settings.txt, else the window) name others.
+# (Within one press in the launcher's window, Use-OneAnswer, it is looked for once for the same lines: each look asks the disk some twenty times. Each
+# who asks gets a copy of his own.)
 function Get-NativePlace($Menu, [string]$Repo) {
+    $one = $script:OneAnswer
+    if ($one -and -not $one.Asking -and ($null -eq $Menu -or $Menu -is [System.Collections.IDictionary])) {
+        if ($one.Clock.ElapsedMilliseconds -gt 1500) { $one.Places.Clear(); $one.Clock.Restart() }   # (a question that stands there meanwhile)
+        $key = "$Repo$(if ($Menu) { foreach ($k in $Menu.Keys) { "`n$k=$($Menu[$k])" } })"
+        if (-not $one.Places.ContainsKey($key)) {
+            $one.Asking = $true
+            try { $one.Places[$key] = Get-NativePlace $Menu $Repo } finally { $one.Asking = $false }
+        }
+        return $one.Places[$key].Clone()
+    }
     $o = @{ Home = ''; Data = ''; Cache = ''; Title = ''; Logs = ''; ClassicData = ''; ClassicCache = ''; ClassicIni = ''; ClassicLines = ''; Playthroughs = $false; Trouble = '' }
     $appHome = Resolve-AppHome $Menu $Repo
     $o.Home = "$($appHome.Path)"
@@ -751,6 +763,297 @@ function Test-FileInside([string]$Dir) {
     if ([IO.Directory]::GetFiles((ConvertTo-LongPath $Dir 300)).Length) { return $true }
     foreach ($d in Get-SubFolders $Dir) { if (Test-FileInside $d) { return $true } }
     return $false
+}
+
+# Something lies where Native needs a folder, and is none: a file, or a link that leads to no folder (its drive is not connected, or the folder is gone).
+# Native's program stops at either with "a file that already exists" (os error 183) and at every new start again, so the launcher looks first.
+# In every language here and not in locales\, as victory.exe is built from those.
+$NativeBlockSaid = @{
+    'en' = @{
+        link         = '{0} is a link to {1}, and there is no folder there now. Native needs a folder here.'
+        link_shut    = '{0} is a link to {1}, and that place cannot be opened now. Native needs a folder here.'
+        file         = '{0} is a file ({1} bytes). Native needs a folder here.'
+        do_link      = 'If that drive is not connected, connect it and press "{0}". If the folder is gone for good, rename the link: Native then makes a new folder here.'
+        do_file      = 'Rename the file and press "{0}": Native then makes the folder itself.'
+        do_link_self = 'If that drive is not connected, connect it and press "{0}". Otherwise put the link right yourself: other files of yours may belong to it, so the launcher does not touch it.'
+        do_file_self = 'Rename the file yourself and press "{0}". The launcher does not touch it, as it lies outside Native''s own folders.'
+        btn          = 'Rename it to {0}'
+        ask_link     = 'Rename the link {0} to {1}?\n\nNothing is deleted, and the link keeps its target. Native then makes a new folder here. What lies behind the link (saves, settings or shaders) is not in it. To use it again later, move the new folder away and give the link its old name.'
+        ask_file     = 'Rename the file {0} to {1}?\n\nNothing is deleted. Native then makes its folder here.'
+        done         = 'Renamed to {0}. You can start the game now.'
+        changed      = 'It has changed in the meantime, so nothing was renamed. Please start the game again.'
+        failed       = 'It could not be renamed: {0}'
+        do_whole     = 'Your saves, settings and shaders of Classic and Native are behind this link. They come back with the drive: connect it and press "{0}". If the drive is gone for good, rename the link: an empty folder is then made here, and you start without them.'
+        ask_whole    = 'Rename the link {0} to {1}?\n\nYour saves, settings and shaders of Classic and Native are behind it, in {2}. If you can connect that drive again, choose No and do that first.\n\nNothing is deleted, and the link keeps its target. An empty folder is made here, and you start without those saves. To get them back later, connect the drive, move the new folder away and give the link its old name.'
+    }
+    'de' = @{
+        link         = '{0} ist eine Verkn\u00fcpfung zu {1}, und dort ist jetzt kein Ordner. Native braucht hier einen Ordner.'
+        link_shut    = '{0} ist eine Verkn\u00fcpfung zu {1}, und dieser Ort l\u00e4sst sich jetzt nicht \u00f6ffnen. Native braucht hier einen Ordner.'
+        file         = '{0} ist eine Datei ({1} Bytes). Native braucht hier einen Ordner.'
+        do_link      = 'Ist das Laufwerk nicht angeschlossen, schlie\u00df es an und dr\u00fccke \u201e{0}\u201c. Gibt es den Ordner nicht mehr, benenne die Verkn\u00fcpfung um: Native legt dann hier einen neuen Ordner an.'
+        do_file      = 'Benenne die Datei um und dr\u00fccke \u201e{0}\u201c: Native legt den Ordner dann selbst an.'
+        do_link_self = 'Ist das Laufwerk nicht angeschlossen, schlie\u00df es an und dr\u00fccke \u201e{0}\u201c. Sonst bring die Verkn\u00fcpfung selbst in Ordnung: Es k\u00f6nnen noch andere Dateien von dir daran h\u00e4ngen, darum \u00e4ndert der Launcher sie nicht.'
+        do_file_self = 'Benenne die Datei selbst um und dr\u00fccke \u201e{0}\u201c. Der Launcher \u00e4ndert sie nicht, weil sie au\u00dferhalb der Ordner von Native liegt.'
+        btn          = 'In {0} umbenennen'
+        ask_link     = 'Die Verkn\u00fcpfung {0} in {1} umbenennen?\n\nEs wird nichts gel\u00f6scht, und die Verkn\u00fcpfung beh\u00e4lt ihr Ziel. Native legt dann hier einen neuen Ordner an. Was hinter der Verkn\u00fcpfung liegt (Spielst\u00e4nde, Einstellungen oder Shader), ist darin nicht enthalten. Willst du es sp\u00e4ter wieder nutzen, verschiebe den neuen Ordner und gib der Verkn\u00fcpfung ihren alten Namen zur\u00fcck.'
+        ask_file     = 'Die Datei {0} in {1} umbenennen?\n\nEs wird nichts gel\u00f6scht. Native legt dann hier seinen Ordner an.'
+        done         = 'In {0} umbenannt. Du kannst das Spiel jetzt starten.'
+        changed      = 'Inzwischen hat sich dort etwas ge\u00e4ndert, darum wurde nichts umbenannt. Bitte starte das Spiel noch einmal.'
+        failed       = 'Das Umbenennen hat nicht geklappt: {0}'
+        do_whole     = 'Deine Spielst\u00e4nde, Einstellungen und Shader von Classic und Native liegen hinter dieser Verkn\u00fcpfung. Sie sind mit dem Laufwerk wieder da: Schlie\u00df es an und dr\u00fccke \u201e{0}\u201c. Gibt es das Laufwerk nicht mehr, benenne die Verkn\u00fcpfung um: Dann wird hier ein leerer Ordner angelegt, und du f\u00e4ngst ohne sie an.'
+        ask_whole    = 'Die Verkn\u00fcpfung {0} in {1} umbenennen?\n\nDeine Spielst\u00e4nde, Einstellungen und Shader von Classic und Native liegen dahinter, in {2}. Kannst du das Laufwerk wieder anschlie\u00dfen, w\u00e4hle Nein und tu das zuerst.\n\nEs wird nichts gel\u00f6scht, und die Verkn\u00fcpfung beh\u00e4lt ihr Ziel. Hier wird ein leerer Ordner angelegt, und du f\u00e4ngst ohne diese Spielst\u00e4nde an. Um sie sp\u00e4ter zur\u00fcckzuholen, schlie\u00df das Laufwerk an, verschiebe den neuen Ordner und gib der Verkn\u00fcpfung ihren alten Namen zur\u00fcck.'
+    }
+    'es' = @{
+        link         = '{0} es un enlace a {1}, y ahora no hay ninguna carpeta all\u00ed. Native necesita una carpeta aqu\u00ed.'
+        link_shut    = '{0} es un enlace a {1}, y ahora no se puede abrir esa ubicaci\u00f3n. Native necesita una carpeta aqu\u00ed.'
+        file         = '{0} es un archivo ({1} bytes). Native necesita una carpeta aqu\u00ed.'
+        do_link      = 'Si esa unidad no est\u00e1 conectada, con\u00e9ctala y pulsa \u00ab{0}\u00bb. Si la carpeta ya no existe, cambia el nombre del enlace: Native crear\u00e1 aqu\u00ed una carpeta nueva.'
+        do_file      = 'Cambia el nombre del archivo y pulsa \u00ab{0}\u00bb: Native crear\u00e1 la carpeta por s\u00ed mismo.'
+        do_link_self = 'Si esa unidad no est\u00e1 conectada, con\u00e9ctala y pulsa \u00ab{0}\u00bb. Si no, arregla t\u00fa el enlace: puede que otros archivos tuyos dependan de \u00e9l, por eso el launcher no lo toca.'
+        do_file_self = 'Cambia t\u00fa el nombre del archivo y pulsa \u00ab{0}\u00bb. El launcher no lo toca porque est\u00e1 fuera de las carpetas de Native.'
+        btn          = 'Cambiar el nombre a {0}'
+        ask_link     = '\u00bfCambiar el nombre del enlace {0} a {1}?\n\nNo se borra nada y el enlace conserva su destino. Native crear\u00e1 aqu\u00ed una carpeta nueva. Lo que hay detr\u00e1s del enlace (partidas, ajustes o shaders) no estar\u00e1 en ella. Para volver a usarlo m\u00e1s adelante, mueve la carpeta nueva a otro sitio y devuelve al enlace su nombre anterior.'
+        ask_file     = '\u00bfCambiar el nombre del archivo {0} a {1}?\n\nNo se borra nada. Native crear\u00e1 aqu\u00ed su carpeta.'
+        done         = 'El nombre ahora es {0}. Ya puedes iniciar el juego.'
+        changed      = 'Algo ha cambiado mientras tanto, as\u00ed que no se ha cambiado ning\u00fan nombre. Inicia el juego otra vez.'
+        failed       = 'No se pudo cambiar el nombre: {0}'
+        do_whole     = 'Tus partidas, ajustes y shaders de Classic y Native est\u00e1n detr\u00e1s de este enlace. Vuelven con la unidad: con\u00e9ctala y pulsa \u00ab{0}\u00bb. Si ya no tienes esa unidad, cambia el nombre del enlace: se crear\u00e1 aqu\u00ed una carpeta vac\u00eda y empezar\u00e1s sin ellos.'
+        ask_whole    = '\u00bfCambiar el nombre del enlace {0} a {1}?\n\nTus partidas, ajustes y shaders de Classic y Native est\u00e1n detr\u00e1s de \u00e9l, en {2}. Si puedes volver a conectar esa unidad, elige No y hazlo primero.\n\nNo se borra nada y el enlace conserva su destino. Se crear\u00e1 aqu\u00ed una carpeta vac\u00eda y empezar\u00e1s sin esas partidas. Para recuperarlas m\u00e1s adelante, conecta la unidad, mueve la carpeta nueva a otro sitio y devuelve al enlace su nombre anterior.'
+    }
+    'fr' = @{
+        link         = '{0} est un lien vers {1}, et il n''y a plus de dossier \u00e0 cet endroit. Native a besoin d''un dossier ici.'
+        link_shut    = '{0} est un lien vers {1}, et cet emplacement ne peut pas \u00eatre ouvert pour le moment. Native a besoin d''un dossier ici.'
+        file         = '{0} est un fichier ({1} octets). Native a besoin d''un dossier ici.'
+        do_link      = 'Si ce disque n''est pas branch\u00e9, branche-le et appuie sur \u00ab {0} \u00bb. Si le dossier n''existe plus, renomme le lien : Native cr\u00e9era alors un nouveau dossier ici.'
+        do_file      = 'Renomme le fichier et appuie sur \u00ab {0} \u00bb : Native cr\u00e9era alors le dossier lui-m\u00eame.'
+        do_link_self = 'Si ce disque n''est pas branch\u00e9, branche-le et appuie sur \u00ab {0} \u00bb. Sinon, r\u00e9pare le lien toi-m\u00eame : d''autres fichiers \u00e0 toi peuvent en d\u00e9pendre, le launcher n''y touche donc pas.'
+        do_file_self = 'Renomme le fichier toi-m\u00eame et appuie sur \u00ab {0} \u00bb. Le launcher n''y touche pas, car il se trouve en dehors des dossiers de Native.'
+        btn          = 'Renommer en {0}'
+        ask_link     = 'Renommer le lien {0} en {1} ?\n\nRien n''est supprim\u00e9, et le lien garde sa cible. Native cr\u00e9era alors un nouveau dossier ici. Ce qui se trouve derri\u00e8re le lien (sauvegardes, r\u00e9glages ou shaders) n''y sera pas. Pour t''en resservir plus tard, d\u00e9place le nouveau dossier et redonne au lien son ancien nom.'
+        ask_file     = 'Renommer le fichier {0} en {1} ?\n\nRien n''est supprim\u00e9. Native cr\u00e9era alors son dossier ici.'
+        done         = 'Renomm\u00e9 en {0}. Tu peux lancer le jeu maintenant.'
+        changed      = 'Quelque chose a chang\u00e9 entre-temps, rien n''a donc \u00e9t\u00e9 renomm\u00e9. Relance le jeu.'
+        failed       = 'Impossible de renommer : {0}'
+        do_whole     = 'Tes sauvegardes, r\u00e9glages et shaders de Classic et de Native se trouvent derri\u00e8re ce lien. Ils reviennent avec le disque : branche-le et appuie sur \u00ab {0} \u00bb. Si tu n''as plus ce disque, renomme le lien : un dossier vide sera cr\u00e9\u00e9 ici, et tu commenceras sans eux.'
+        ask_whole    = 'Renommer le lien {0} en {1} ?\n\nTes sauvegardes, r\u00e9glages et shaders de Classic et de Native se trouvent derri\u00e8re, dans {2}. Si tu peux rebrancher ce disque, choisis Non et fais-le d''abord.\n\nRien n''est supprim\u00e9, et le lien garde sa cible. Un dossier vide sera cr\u00e9\u00e9 ici, et tu commenceras sans ces sauvegardes. Pour les retrouver plus tard, branche le disque, d\u00e9place le nouveau dossier et redonne au lien son ancien nom.'
+    }
+    'it' = @{
+        link         = '{0} \u00e8 un collegamento a {1}, e ora l\u00ec non c''\u00e8 nessuna cartella. Native ha bisogno di una cartella qui.'
+        link_shut    = '{0} \u00e8 un collegamento a {1}, e ora quella posizione non si pu\u00f2 aprire. Native ha bisogno di una cartella qui.'
+        file         = '{0} \u00e8 un file ({1} byte). Native ha bisogno di una cartella qui.'
+        do_link      = 'Se quell''unit\u00e0 non \u00e8 collegata, collegala e premi "{0}". Se la cartella non esiste pi\u00f9, rinomina il collegamento: Native creer\u00e0 qui una nuova cartella.'
+        do_file      = 'Rinomina il file e premi "{0}": Native creer\u00e0 da solo la cartella.'
+        do_link_self = 'Se quell''unit\u00e0 non \u00e8 collegata, collegala e premi "{0}". Altrimenti sistema tu il collegamento: altri tuoi file potrebbero dipenderne, quindi il launcher non lo tocca.'
+        do_file_self = 'Rinomina tu il file e premi "{0}". Il launcher non lo tocca, perch\u00e9 si trova fuori dalle cartelle di Native.'
+        btn          = 'Rinomina in {0}'
+        ask_link     = 'Rinominare il collegamento {0} in {1}?\n\nNon viene eliminato nulla e il collegamento mantiene la sua destinazione. Native creer\u00e0 qui una nuova cartella. Ci\u00f2 che si trova dietro il collegamento (salvataggi, impostazioni o shader) non ci sar\u00e0. Per usarlo di nuovo in seguito, sposta la nuova cartella e ridai al collegamento il vecchio nome.'
+        ask_file     = 'Rinominare il file {0} in {1}?\n\nNon viene eliminato nulla. Native creer\u00e0 qui la sua cartella.'
+        done         = 'Rinominato in {0}. Ora puoi avviare il gioco.'
+        changed      = 'Nel frattempo qualcosa \u00e8 cambiato, quindi non \u00e8 stato rinominato nulla. Avvia di nuovo il gioco.'
+        failed       = 'Impossibile rinominare: {0}'
+        do_whole     = 'I tuoi salvataggi, le impostazioni e gli shader di Classic e Native si trovano dietro questo collegamento. Tornano insieme all''unit\u00e0: collegala e premi "{0}". Se non hai pi\u00f9 quell''unit\u00e0, rinomina il collegamento: qui verr\u00e0 creata una cartella vuota e inizierai senza di essi.'
+        ask_whole    = 'Rinominare il collegamento {0} in {1}?\n\nI tuoi salvataggi, le impostazioni e gli shader di Classic e Native si trovano l\u00ec dietro, in {2}. Se puoi ricollegare quell''unit\u00e0, scegli No e fallo prima.\n\nNon viene eliminato nulla e il collegamento mantiene la sua destinazione. Qui verr\u00e0 creata una cartella vuota e inizierai senza quei salvataggi. Per riaverli in seguito, collega l''unit\u00e0, sposta la nuova cartella e ridai al collegamento il vecchio nome.'
+    }
+    'pl' = @{
+        link         = '{0} to \u0142\u0105cze do {1}, a tam nie ma teraz \u017cadnego folderu. Native potrzebuje tu folderu.'
+        link_shut    = '{0} to \u0142\u0105cze do {1}, a tego miejsca nie mo\u017cna teraz otworzy\u0107. Native potrzebuje tu folderu.'
+        file         = '{0} to plik (bajty: {1}). Native potrzebuje tu folderu.'
+        do_link      = 'Je\u015bli ten dysk nie jest pod\u0142\u0105czony, pod\u0142\u0105cz go i naci\u015bnij \u201e{0}\u201d. Je\u015bli folderu ju\u017c nie ma, zmie\u0144 nazw\u0119 \u0142\u0105cza: Native utworzy tu wtedy nowy folder.'
+        do_file      = 'Zmie\u0144 nazw\u0119 pliku i naci\u015bnij \u201e{0}\u201d: Native sam utworzy wtedy folder.'
+        do_link_self = 'Je\u015bli ten dysk nie jest pod\u0142\u0105czony, pod\u0142\u0105cz go i naci\u015bnij \u201e{0}\u201d. W przeciwnym razie napraw \u0142\u0105cze samodzielnie: mog\u0105 od niego zale\u017ce\u0107 inne twoje pliki, dlatego launcher go nie rusza.'
+        do_file_self = 'Zmie\u0144 nazw\u0119 pliku samodzielnie i naci\u015bnij \u201e{0}\u201d. Launcher go nie rusza, bo le\u017cy poza folderami Native.'
+        btn          = 'Zmie\u0144 nazw\u0119 na {0}'
+        ask_link     = 'Zmieni\u0107 nazw\u0119 \u0142\u0105cza {0} na {1}?\n\nNic nie zostanie usuni\u0119te, a \u0142\u0105cze zachowa sw\u00f3j cel. Native utworzy tu wtedy nowy folder. Nie b\u0119dzie w nim tego, co znajduje si\u0119 za \u0142\u0105czem (zapis\u00f3w gry, ustawie\u0144 lub shader\u00f3w). Aby p\u00f3\u017aniej zn\u00f3w z tego korzysta\u0107, przenie\u015b nowy folder w inne miejsce i przywr\u00f3\u0107 \u0142\u0105czu dawn\u0105 nazw\u0119.'
+        ask_file     = 'Zmieni\u0107 nazw\u0119 pliku {0} na {1}?\n\nNic nie zostanie usuni\u0119te. Native utworzy tu wtedy sw\u00f3j folder.'
+        done         = 'Nowa nazwa to {0}. Mo\u017cesz teraz uruchomi\u0107 gr\u0119.'
+        changed      = 'W mi\u0119dzyczasie co\u015b si\u0119 zmieni\u0142o, wi\u0119c nie zmieniono \u017cadnej nazwy. Uruchom gr\u0119 ponownie.'
+        failed       = 'Nie uda\u0142o si\u0119 zmieni\u0107 nazwy: {0}'
+        do_whole     = 'Twoje zapisy gry, ustawienia i shadery z Classic i Native znajduj\u0105 si\u0119 za tym \u0142\u0105czem. Wr\u00f3c\u0105 razem z dyskiem: pod\u0142\u0105cz go i naci\u015bnij \u201e{0}\u201d. Je\u015bli nie masz ju\u017c tego dysku, zmie\u0144 nazw\u0119 \u0142\u0105cza: powstanie tu pusty folder i zaczniesz bez nich.'
+        ask_whole    = 'Zmieni\u0107 nazw\u0119 \u0142\u0105cza {0} na {1}?\n\nTwoje zapisy gry, ustawienia i shadery z Classic i Native znajduj\u0105 si\u0119 za nim, w {2}. Je\u015bli mo\u017cesz ponownie pod\u0142\u0105czy\u0107 ten dysk, wybierz Nie i zr\u00f3b to najpierw.\n\nNic nie zostanie usuni\u0119te, a \u0142\u0105cze zachowa sw\u00f3j cel. Powstanie tu pusty folder i zaczniesz bez tych zapis\u00f3w. Aby je p\u00f3\u017aniej odzyska\u0107, pod\u0142\u0105cz dysk, przenie\u015b nowy folder w inne miejsce i przywr\u00f3\u0107 \u0142\u0105czu dawn\u0105 nazw\u0119.'
+    }
+    'pt-BR' = @{
+        link         = '{0} \u00e9 um link para {1}, e agora n\u00e3o h\u00e1 nenhuma pasta l\u00e1. O Native precisa de uma pasta aqui.'
+        link_shut    = '{0} \u00e9 um link para {1}, e agora n\u00e3o \u00e9 poss\u00edvel abrir esse local. O Native precisa de uma pasta aqui.'
+        file         = '{0} \u00e9 um arquivo ({1} bytes). O Native precisa de uma pasta aqui.'
+        do_link      = 'Se essa unidade n\u00e3o estiver conectada, conecte-a e clique em "{0}". Se a pasta n\u00e3o existe mais, renomeie o link: o Native criar\u00e1 uma pasta nova aqui.'
+        do_file      = 'Renomeie o arquivo e clique em "{0}": o pr\u00f3prio Native criar\u00e1 a pasta.'
+        do_link_self = 'Se essa unidade n\u00e3o estiver conectada, conecte-a e clique em "{0}". Caso contr\u00e1rio, corrija voc\u00ea mesmo o link: outros arquivos seus podem depender dele, por isso o launcher n\u00e3o mexe nele.'
+        do_file_self = 'Renomeie voc\u00ea mesmo o arquivo e clique em "{0}". O launcher n\u00e3o mexe nele, pois ele fica fora das pastas do Native.'
+        btn          = 'Renomear para {0}'
+        ask_link     = 'Renomear o link {0} para {1}?\n\nNada \u00e9 apagado, e o link mant\u00e9m o destino. O Native criar\u00e1 uma pasta nova aqui. O que est\u00e1 por tr\u00e1s do link (saves, configura\u00e7\u00f5es ou shaders) n\u00e3o estar\u00e1 nela. Para usar o link de novo mais tarde, mova a pasta nova para outro lugar e devolva ao link o nome antigo.'
+        ask_file     = 'Renomear o arquivo {0} para {1}?\n\nNada \u00e9 apagado. O Native criar\u00e1 a pasta dele aqui.'
+        done         = 'Renomeado para {0}. Voc\u00ea j\u00e1 pode iniciar o jogo.'
+        changed      = 'Algo mudou nesse meio-tempo, ent\u00e3o nada foi renomeado. Inicie o jogo de novo.'
+        failed       = 'N\u00e3o foi poss\u00edvel renomear: {0}'
+        do_whole     = 'Seus saves, configura\u00e7\u00f5es e shaders do Classic e do Native est\u00e3o por tr\u00e1s deste link. Eles voltam com a unidade: conecte-a e clique em "{0}". Se voc\u00ea n\u00e3o tem mais essa unidade, renomeie o link: uma pasta vazia ser\u00e1 criada aqui, e voc\u00ea come\u00e7ar\u00e1 sem eles.'
+        ask_whole    = 'Renomear o link {0} para {1}?\n\nSeus saves, configura\u00e7\u00f5es e shaders do Classic e do Native est\u00e3o por tr\u00e1s dele, em {2}. Se voc\u00ea puder conectar essa unidade de novo, escolha N\u00e3o e fa\u00e7a isso primeiro.\n\nNada \u00e9 apagado, e o link mant\u00e9m o destino. Uma pasta vazia ser\u00e1 criada aqui, e voc\u00ea come\u00e7ar\u00e1 sem esses saves. Para recuper\u00e1-los mais tarde, conecte a unidade, mova a pasta nova para outro lugar e devolva ao link o nome antigo.'
+    }
+    'ru' = @{
+        link         = '{0} \u2014 \u044d\u0442\u043e \u0441\u0441\u044b\u043b\u043a\u0430 \u043d\u0430 {1}, \u043d\u043e \u043f\u0430\u043f\u043a\u0438 \u0442\u0430\u043c \u0441\u0435\u0439\u0447\u0430\u0441 \u043d\u0435\u0442. Native \u043d\u0443\u0436\u043d\u0430 \u0437\u0434\u0435\u0441\u044c \u043f\u0430\u043f\u043a\u0430.'
+        link_shut    = '{0} \u2014 \u044d\u0442\u043e \u0441\u0441\u044b\u043b\u043a\u0430 \u043d\u0430 {1}, \u043d\u043e \u043e\u0442\u043a\u0440\u044b\u0442\u044c \u044d\u0442\u043e \u043c\u0435\u0441\u0442\u043e \u0441\u0435\u0439\u0447\u0430\u0441 \u043d\u0435\u043b\u044c\u0437\u044f. Native \u043d\u0443\u0436\u043d\u0430 \u0437\u0434\u0435\u0441\u044c \u043f\u0430\u043f\u043a\u0430.'
+        file         = '{0} \u2014 \u044d\u0442\u043e \u0444\u0430\u0439\u043b (\u0440\u0430\u0437\u043c\u0435\u0440 \u0432 \u0431\u0430\u0439\u0442\u0430\u0445: {1}). Native \u043d\u0443\u0436\u043d\u0430 \u0437\u0434\u0435\u0441\u044c \u043f\u0430\u043f\u043a\u0430.'
+        do_link      = '\u0415\u0441\u043b\u0438 \u044d\u0442\u043e\u0442 \u0434\u0438\u0441\u043a \u043d\u0435 \u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0451\u043d, \u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u0435 \u0435\u0433\u043e \u0438 \u043d\u0430\u0436\u043c\u0438\u0442\u0435 \u00ab{0}\u00bb. \u0415\u0441\u043b\u0438 \u043f\u0430\u043f\u043a\u0438 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0435\u0442, \u043f\u0435\u0440\u0435\u0438\u043c\u0435\u043d\u0443\u0439\u0442\u0435 \u0441\u0441\u044b\u043b\u043a\u0443: \u0442\u043e\u0433\u0434\u0430 Native \u0441\u043e\u0437\u0434\u0430\u0441\u0442 \u0437\u0434\u0435\u0441\u044c \u043d\u043e\u0432\u0443\u044e \u043f\u0430\u043f\u043a\u0443.'
+        do_file      = '\u041f\u0435\u0440\u0435\u0438\u043c\u0435\u043d\u0443\u0439\u0442\u0435 \u0444\u0430\u0439\u043b \u0438 \u043d\u0430\u0436\u043c\u0438\u0442\u0435 \u00ab{0}\u00bb: \u0442\u043e\u0433\u0434\u0430 Native \u0441\u0430\u043c \u0441\u043e\u0437\u0434\u0430\u0441\u0442 \u043f\u0430\u043f\u043a\u0443.'
+        do_link_self = '\u0415\u0441\u043b\u0438 \u044d\u0442\u043e\u0442 \u0434\u0438\u0441\u043a \u043d\u0435 \u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0451\u043d, \u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u0435 \u0435\u0433\u043e \u0438 \u043d\u0430\u0436\u043c\u0438\u0442\u0435 \u00ab{0}\u00bb. \u0418\u043d\u0430\u0447\u0435 \u0438\u0441\u043f\u0440\u0430\u0432\u044c\u0442\u0435 \u0441\u0441\u044b\u043b\u043a\u0443 \u0441\u0430\u043c\u0438: \u043e\u0442 \u043d\u0435\u0451 \u043c\u043e\u0433\u0443\u0442 \u0437\u0430\u0432\u0438\u0441\u0435\u0442\u044c \u0438 \u0434\u0440\u0443\u0433\u0438\u0435 \u0432\u0430\u0448\u0438 \u0444\u0430\u0439\u043b\u044b, \u043f\u043e\u044d\u0442\u043e\u043c\u0443 \u043b\u0430\u0443\u043d\u0447\u0435\u0440 \u0435\u0451 \u043d\u0435 \u0442\u0440\u043e\u0433\u0430\u0435\u0442.'
+        do_file_self = '\u041f\u0435\u0440\u0435\u0438\u043c\u0435\u043d\u0443\u0439\u0442\u0435 \u0444\u0430\u0439\u043b \u0441\u0430\u043c\u0438 \u0438 \u043d\u0430\u0436\u043c\u0438\u0442\u0435 \u00ab{0}\u00bb. \u041b\u0430\u0443\u043d\u0447\u0435\u0440 \u0435\u0433\u043e \u043d\u0435 \u0442\u0440\u043e\u0433\u0430\u0435\u0442, \u043f\u043e\u0442\u043e\u043c\u0443 \u0447\u0442\u043e \u043e\u043d \u043b\u0435\u0436\u0438\u0442 \u0432\u043d\u0435 \u043f\u0430\u043f\u043e\u043a Native.'
+        btn          = '\u041f\u0435\u0440\u0435\u0438\u043c\u0435\u043d\u043e\u0432\u0430\u0442\u044c \u0432 {0}'
+        ask_link     = '\u041f\u0435\u0440\u0435\u0438\u043c\u0435\u043d\u043e\u0432\u0430\u0442\u044c \u0441\u0441\u044b\u043b\u043a\u0443 {0} \u0432 {1}?\n\n\u041d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u0443\u0434\u0430\u043b\u044f\u0435\u0442\u0441\u044f, \u0438 \u0441\u0441\u044b\u043b\u043a\u0430 \u043f\u043e-\u043f\u0440\u0435\u0436\u043d\u0435\u043c\u0443 \u0432\u0435\u0434\u0451\u0442 \u0442\u0443\u0434\u0430 \u0436\u0435. Native \u0441\u043e\u0437\u0434\u0430\u0441\u0442 \u0437\u0434\u0435\u0441\u044c \u043d\u043e\u0432\u0443\u044e \u043f\u0430\u043f\u043a\u0443. \u0422\u043e\u0433\u043e, \u0447\u0442\u043e \u043b\u0435\u0436\u0438\u0442 \u0437\u0430 \u0441\u0441\u044b\u043b\u043a\u043e\u0439 (\u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439, \u043d\u0430\u0441\u0442\u0440\u043e\u0435\u043a \u0438\u043b\u0438 \u0448\u0435\u0439\u0434\u0435\u0440\u043e\u0432), \u0432 \u043d\u0435\u0439 \u043d\u0435 \u0431\u0443\u0434\u0435\u0442. \u0427\u0442\u043e\u0431\u044b \u043f\u043e\u0442\u043e\u043c \u0441\u043d\u043e\u0432\u0430 \u044d\u0442\u0438\u043c \u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u044c\u0441\u044f, \u043f\u0435\u0440\u0435\u043c\u0435\u0441\u0442\u0438\u0442\u0435 \u043d\u043e\u0432\u0443\u044e \u043f\u0430\u043f\u043a\u0443 \u0432 \u0434\u0440\u0443\u0433\u043e\u0435 \u043c\u0435\u0441\u0442\u043e \u0438 \u0432\u0435\u0440\u043d\u0438\u0442\u0435 \u0441\u0441\u044b\u043b\u043a\u0435 \u043f\u0440\u0435\u0436\u043d\u0435\u0435 \u0438\u043c\u044f.'
+        ask_file     = '\u041f\u0435\u0440\u0435\u0438\u043c\u0435\u043d\u043e\u0432\u0430\u0442\u044c \u0444\u0430\u0439\u043b {0} \u0432 {1}?\n\n\u041d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u0443\u0434\u0430\u043b\u044f\u0435\u0442\u0441\u044f. Native \u0441\u043e\u0437\u0434\u0430\u0441\u0442 \u0437\u0434\u0435\u0441\u044c \u0441\u0432\u043e\u044e \u043f\u0430\u043f\u043a\u0443.'
+        done         = '\u041d\u043e\u0432\u043e\u0435 \u0438\u043c\u044f: {0}. \u0422\u0435\u043f\u0435\u0440\u044c \u043c\u043e\u0436\u043d\u043e \u0437\u0430\u043f\u0443\u0441\u043a\u0430\u0442\u044c \u0438\u0433\u0440\u0443.'
+        changed      = '\u0417\u0430 \u044d\u0442\u043e \u0432\u0440\u0435\u043c\u044f \u0447\u0442\u043e-\u0442\u043e \u0438\u0437\u043c\u0435\u043d\u0438\u043b\u043e\u0441\u044c, \u043f\u043e\u044d\u0442\u043e\u043c\u0443 \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043f\u0435\u0440\u0435\u0438\u043c\u0435\u043d\u043e\u0432\u0430\u043d\u043e. \u0417\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u0438\u0433\u0440\u0443 \u0435\u0449\u0451 \u0440\u0430\u0437.'
+        failed       = '\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u0435\u0440\u0435\u0438\u043c\u0435\u043d\u043e\u0432\u0430\u0442\u044c: {0}'
+        do_whole     = '\u0417\u0430 \u044d\u0442\u043e\u0439 \u0441\u0441\u044b\u043b\u043a\u043e\u0439 \u043b\u0435\u0436\u0430\u0442 \u0432\u0430\u0448\u0438 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f, \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u0438 \u0448\u0435\u0439\u0434\u0435\u0440\u044b Classic \u0438 Native. \u041e\u043d\u0438 \u0432\u0435\u0440\u043d\u0443\u0442\u0441\u044f \u0432\u043c\u0435\u0441\u0442\u0435 \u0441 \u0434\u0438\u0441\u043a\u043e\u043c: \u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u0435 \u0435\u0433\u043e \u0438 \u043d\u0430\u0436\u043c\u0438\u0442\u0435 \u00ab{0}\u00bb. \u0415\u0441\u043b\u0438 \u044d\u0442\u043e\u0433\u043e \u0434\u0438\u0441\u043a\u0430 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0435\u0442, \u043f\u0435\u0440\u0435\u0438\u043c\u0435\u043d\u0443\u0439\u0442\u0435 \u0441\u0441\u044b\u043b\u043a\u0443: \u0442\u043e\u0433\u0434\u0430 \u0437\u0434\u0435\u0441\u044c \u043f\u043e\u044f\u0432\u0438\u0442\u0441\u044f \u043f\u0443\u0441\u0442\u0430\u044f \u043f\u0430\u043f\u043a\u0430, \u0438 \u0432\u044b \u043d\u0430\u0447\u043d\u0451\u0442\u0435 \u0431\u0435\u0437 \u043d\u0438\u0445.'
+        ask_whole    = '\u041f\u0435\u0440\u0435\u0438\u043c\u0435\u043d\u043e\u0432\u0430\u0442\u044c \u0441\u0441\u044b\u043b\u043a\u0443 {0} \u0432 {1}?\n\n\u0417\u0430 \u043d\u0435\u0439, \u0432 {2}, \u043b\u0435\u0436\u0430\u0442 \u0432\u0430\u0448\u0438 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f, \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u0438 \u0448\u0435\u0439\u0434\u0435\u0440\u044b Classic \u0438 Native. \u0415\u0441\u043b\u0438 \u044d\u0442\u043e\u0442 \u0434\u0438\u0441\u043a \u043c\u043e\u0436\u043d\u043e \u0441\u043d\u043e\u0432\u0430 \u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u044c, \u0432\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u00ab\u041d\u0435\u0442\u00bb \u0438 \u0441\u043d\u0430\u0447\u0430\u043b\u0430 \u0441\u0434\u0435\u043b\u0430\u0439\u0442\u0435 \u044d\u0442\u043e.\n\n\u041d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u0443\u0434\u0430\u043b\u044f\u0435\u0442\u0441\u044f, \u0438 \u0441\u0441\u044b\u043b\u043a\u0430 \u043f\u043e-\u043f\u0440\u0435\u0436\u043d\u0435\u043c\u0443 \u0432\u0435\u0434\u0451\u0442 \u0442\u0443\u0434\u0430 \u0436\u0435. \u0417\u0434\u0435\u0441\u044c \u043f\u043e\u044f\u0432\u0438\u0442\u0441\u044f \u043f\u0443\u0441\u0442\u0430\u044f \u043f\u0430\u043f\u043a\u0430, \u0438 \u0432\u044b \u043d\u0430\u0447\u043d\u0451\u0442\u0435 \u0431\u0435\u0437 \u044d\u0442\u0438\u0445 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439. \u0427\u0442\u043e\u0431\u044b \u043f\u043e\u0442\u043e\u043c \u0438\u0445 \u0432\u0435\u0440\u043d\u0443\u0442\u044c, \u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u0435 \u0434\u0438\u0441\u043a, \u043f\u0435\u0440\u0435\u043c\u0435\u0441\u0442\u0438\u0442\u0435 \u043d\u043e\u0432\u0443\u044e \u043f\u0430\u043f\u043a\u0443 \u0432 \u0434\u0440\u0443\u0433\u043e\u0435 \u043c\u0435\u0441\u0442\u043e \u0438 \u0432\u0435\u0440\u043d\u0438\u0442\u0435 \u0441\u0441\u044b\u043b\u043a\u0435 \u043f\u0440\u0435\u0436\u043d\u0435\u0435 \u0438\u043c\u044f.'
+    }
+    'tr' = @{
+        link         = '{0}, {1} konumuna giden bir ba\u011flant\u0131 ve orada \u015fu anda klas\u00f6r yok. Native''in burada bir klas\u00f6re ihtiyac\u0131 var.'
+        link_shut    = '{0}, {1} konumuna giden bir ba\u011flant\u0131 ve o konum \u015fu anda a\u00e7\u0131lam\u0131yor. Native''in burada bir klas\u00f6re ihtiyac\u0131 var.'
+        file         = '{0} bir dosya ({1} bayt). Native''in burada bir klas\u00f6re ihtiyac\u0131 var.'
+        do_link      = 'O s\u00fcr\u00fcc\u00fc ba\u011fl\u0131 de\u011filse ba\u011flay\u0131n ve "{0}" d\u00fc\u011fmesine bas\u0131n. Klas\u00f6r art\u0131k yoksa ba\u011flant\u0131y\u0131 yeniden adland\u0131r\u0131n: Native burada yeni bir klas\u00f6r olu\u015fturur.'
+        do_file      = 'Dosyay\u0131 yeniden adland\u0131r\u0131n ve "{0}" d\u00fc\u011fmesine bas\u0131n: Native klas\u00f6r\u00fc kendisi olu\u015fturur.'
+        do_link_self = 'O s\u00fcr\u00fcc\u00fc ba\u011fl\u0131 de\u011filse ba\u011flay\u0131n ve "{0}" d\u00fc\u011fmesine bas\u0131n. De\u011filse ba\u011flant\u0131y\u0131 kendiniz d\u00fczeltin: ba\u015fka dosyalar\u0131n\u0131z da ona ba\u011fl\u0131 olabilir, bu y\u00fczden launcher ona dokunmaz.'
+        do_file_self = 'Dosyay\u0131 kendiniz yeniden adland\u0131r\u0131n ve "{0}" d\u00fc\u011fmesine bas\u0131n. Native''in klas\u00f6rlerinin d\u0131\u015f\u0131nda oldu\u011fu i\u00e7in launcher ona dokunmaz.'
+        btn          = 'Yeni ad\u0131 {0} olsun'
+        ask_link     = '{0} ba\u011flant\u0131s\u0131n\u0131n ad\u0131 {1} olarak de\u011fi\u015ftirilsin mi?\n\nHi\u00e7bir \u015fey silinmez ve ba\u011flant\u0131 hedefini korur. Native burada yeni bir klas\u00f6r olu\u015fturur. Ba\u011flant\u0131n\u0131n arkas\u0131ndakiler (kay\u0131tlar, ayarlar veya shader''lar) bu klas\u00f6rde olmaz. Daha sonra yeniden kullanmak i\u00e7in yeni klas\u00f6r\u00fc ba\u015fka yere ta\u015f\u0131y\u0131n ve ba\u011flant\u0131ya eski ad\u0131n\u0131 geri verin.'
+        ask_file     = '{0} dosyas\u0131n\u0131n ad\u0131 {1} olarak de\u011fi\u015ftirilsin mi?\n\nHi\u00e7bir \u015fey silinmez. Native klas\u00f6r\u00fcn\u00fc burada olu\u015fturur.'
+        done         = 'Yeni ad\u0131: {0}. Art\u0131k oyunu ba\u015flatabilirsiniz.'
+        changed      = 'Bu arada bir \u015fey de\u011fi\u015fti, bu y\u00fczden hi\u00e7bir ad de\u011fi\u015ftirilmedi. L\u00fctfen oyunu yeniden ba\u015flat\u0131n.'
+        failed       = 'Ad de\u011fi\u015ftirilemedi: {0}'
+        do_whole     = 'Classic ve Native kay\u0131tlar\u0131n\u0131z, ayarlar\u0131n\u0131z ve shader''lar\u0131n\u0131z bu ba\u011flant\u0131n\u0131n arkas\u0131nda. S\u00fcr\u00fcc\u00fcyle birlikte geri gelirler: s\u00fcr\u00fcc\u00fcy\u00fc ba\u011flay\u0131n ve "{0}" d\u00fc\u011fmesine bas\u0131n. S\u00fcr\u00fcc\u00fc art\u0131k yoksa ba\u011flant\u0131y\u0131 yeniden adland\u0131r\u0131n: burada bo\u015f bir klas\u00f6r olu\u015fturulur ve onlar olmadan ba\u015flars\u0131n\u0131z.'
+        ask_whole    = '{0} ba\u011flant\u0131s\u0131n\u0131n ad\u0131 {1} olarak de\u011fi\u015ftirilsin mi?\n\nClassic ve Native kay\u0131tlar\u0131n\u0131z, ayarlar\u0131n\u0131z ve shader''lar\u0131n\u0131z onun arkas\u0131nda, \u015furada: {2}. O s\u00fcr\u00fcc\u00fcy\u00fc yeniden ba\u011flayabiliyorsan\u0131z Hay\u0131r''\u0131 se\u00e7in ve \u00f6nce bunu yap\u0131n.\n\nHi\u00e7bir \u015fey silinmez ve ba\u011flant\u0131 hedefini korur. Burada bo\u015f bir klas\u00f6r olu\u015fturulur ve bu kay\u0131tlar olmadan ba\u015flars\u0131n\u0131z. Daha sonra geri almak i\u00e7in s\u00fcr\u00fcc\u00fcy\u00fc ba\u011flay\u0131n, yeni klas\u00f6r\u00fc ba\u015fka yere ta\u015f\u0131y\u0131n ve ba\u011flant\u0131ya eski ad\u0131n\u0131 geri verin.'
+    }
+    'cs' = @{
+        link         = '{0} je odkaz na {1} a \u017e\u00e1dn\u00e1 slo\u017eka tam te\u010f nen\u00ed. Native tu pot\u0159ebuje slo\u017eku.'
+        link_shut    = '{0} je odkaz na {1} a toto m\u00edsto te\u010f nejde otev\u0159\u00edt. Native tu pot\u0159ebuje slo\u017eku.'
+        file         = '{0} je soubor (velikost v bajtech: {1}). Native tu pot\u0159ebuje slo\u017eku.'
+        do_link      = 'Pokud ten disk nen\u00ed p\u0159ipojen\u00fd, p\u0159ipojte ho a stiskn\u011bte \u201e{0}\u201c. Pokud slo\u017eka u\u017e neexistuje, p\u0159ejmenujte odkaz: Native tu pak vytvo\u0159\u00ed novou slo\u017eku.'
+        do_file      = 'P\u0159ejmenujte soubor a stiskn\u011bte \u201e{0}\u201c: Native pak slo\u017eku vytvo\u0159\u00ed s\u00e1m.'
+        do_link_self = 'Pokud ten disk nen\u00ed p\u0159ipojen\u00fd, p\u0159ipojte ho a stiskn\u011bte \u201e{0}\u201c. Jinak opravte odkaz sami: mohou na n\u011bm z\u00e1viset i jin\u00e9 va\u0161e soubory, proto ho launcher nem\u011bn\u00ed.'
+        do_file_self = 'P\u0159ejmenujte soubor sami a stiskn\u011bte \u201e{0}\u201c. Launcher ho nem\u011bn\u00ed, proto\u017ee le\u017e\u00ed mimo slo\u017eky Native.'
+        btn          = 'P\u0159ejmenovat na {0}'
+        ask_link     = 'P\u0159ejmenovat odkaz {0} na {1}?\n\nNic se nesma\u017ee a odkaz si ponech\u00e1 sv\u016fj c\u00edl. Native tu pak vytvo\u0159\u00ed novou slo\u017eku. To, co le\u017e\u00ed za odkazem (ulo\u017een\u00e9 hry, nastaven\u00ed nebo shadery), v n\u00ed nebude. Chcete-li to pozd\u011bji znovu pou\u017e\u00edvat, p\u0159esu\u0148te novou slo\u017eku jinam a vra\u0165te odkazu p\u016fvodn\u00ed n\u00e1zev.'
+        ask_file     = 'P\u0159ejmenovat soubor {0} na {1}?\n\nNic se nesma\u017ee. Native tu pak vytvo\u0159\u00ed svou slo\u017eku.'
+        done         = 'P\u0159ejmenov\u00e1no na {0}. Te\u010f m\u016f\u017eete spustit hru.'
+        changed      = 'Mezit\u00edm se tam n\u011bco zm\u011bnilo, proto se nic nep\u0159ejmenovalo. Spus\u0165te hru znovu.'
+        failed       = 'P\u0159ejmenov\u00e1n\u00ed se nezda\u0159ilo: {0}'
+        do_whole     = 'Za t\u00edmto odkazem jsou va\u0161e ulo\u017een\u00e9 hry, nastaven\u00ed a shadery z Classic i Native. Vr\u00e1t\u00ed se s diskem: p\u0159ipojte ho a stiskn\u011bte \u201e{0}\u201c. Pokud ten disk u\u017e nem\u00e1te, p\u0159ejmenujte odkaz: vytvo\u0159\u00ed se tu pr\u00e1zdn\u00e1 slo\u017eka a za\u010dnete bez nich.'
+        ask_whole    = 'P\u0159ejmenovat odkaz {0} na {1}?\n\nZa n\u00edm, v {2}, jsou va\u0161e ulo\u017een\u00e9 hry, nastaven\u00ed a shadery z Classic i Native. Pokud m\u016f\u017eete ten disk znovu p\u0159ipojit, zvolte Ne a ud\u011blejte nejd\u0159\u00edv to.\n\nNic se nesma\u017ee a odkaz si ponech\u00e1 sv\u016fj c\u00edl. Vytvo\u0159\u00ed se tu pr\u00e1zdn\u00e1 slo\u017eka a za\u010dnete bez t\u011bchto ulo\u017een\u00fdch her. Chcete-li je pozd\u011bji z\u00edskat zp\u011bt, p\u0159ipojte disk, p\u0159esu\u0148te novou slo\u017eku jinam a vra\u0165te odkazu p\u016fvodn\u00ed n\u00e1zev.'
+    }
+    'zh-CN' = @{
+        link         = '{0} \u662f\u6307\u5411 {1} \u7684\u94fe\u63a5\uff0c\u4f46\u90a3\u91cc\u73b0\u5728\u6ca1\u6709\u6587\u4ef6\u5939\u3002Native \u5728\u8fd9\u91cc\u9700\u8981\u4e00\u4e2a\u6587\u4ef6\u5939\u3002'
+        link_shut    = '{0} \u662f\u6307\u5411 {1} \u7684\u94fe\u63a5\uff0c\u4f46\u73b0\u5728\u65e0\u6cd5\u6253\u5f00\u90a3\u4e2a\u4f4d\u7f6e\u3002Native \u5728\u8fd9\u91cc\u9700\u8981\u4e00\u4e2a\u6587\u4ef6\u5939\u3002'
+        file         = '{0} \u662f\u4e00\u4e2a\u6587\u4ef6\uff08{1} \u5b57\u8282\uff09\u3002Native \u5728\u8fd9\u91cc\u9700\u8981\u4e00\u4e2a\u6587\u4ef6\u5939\u3002'
+        do_link      = '\u5982\u679c\u90a3\u4e2a\u9a71\u52a8\u5668\u6ca1\u6709\u8fde\u63a5\uff0c\u8bf7\u8fde\u63a5\u540e\u6309\u201c{0}\u201d\u3002\u5982\u679c\u90a3\u4e2a\u6587\u4ef6\u5939\u5df2\u7ecf\u4e0d\u5b58\u5728\uff0c\u8bf7\u91cd\u547d\u540d\u8be5\u94fe\u63a5\uff1aNative \u4f1a\u5728\u8fd9\u91cc\u65b0\u5efa\u4e00\u4e2a\u6587\u4ef6\u5939\u3002'
+        do_file      = '\u8bf7\u91cd\u547d\u540d\u8be5\u6587\u4ef6\uff0c\u7136\u540e\u6309\u201c{0}\u201d\uff1aNative \u4f1a\u81ea\u5df1\u521b\u5efa\u6587\u4ef6\u5939\u3002'
+        do_link_self = '\u5982\u679c\u90a3\u4e2a\u9a71\u52a8\u5668\u6ca1\u6709\u8fde\u63a5\uff0c\u8bf7\u8fde\u63a5\u540e\u6309\u201c{0}\u201d\u3002\u5426\u5219\u8bf7\u81ea\u884c\u4fee\u590d\u8be5\u94fe\u63a5\uff1a\u60a8\u7684\u5176\u4ed6\u6587\u4ef6\u53ef\u80fd\u4e5f\u4f9d\u8d56\u5b83\uff0c\u56e0\u6b64\u542f\u52a8\u5668\u4e0d\u4f1a\u6539\u52a8\u5b83\u3002'
+        do_file_self = '\u8bf7\u81ea\u884c\u91cd\u547d\u540d\u8be5\u6587\u4ef6\uff0c\u7136\u540e\u6309\u201c{0}\u201d\u3002\u5b83\u4e0d\u5728 Native \u81ea\u5df1\u7684\u6587\u4ef6\u5939\u4e2d\uff0c\u56e0\u6b64\u542f\u52a8\u5668\u4e0d\u4f1a\u6539\u52a8\u5b83\u3002'
+        btn          = '\u91cd\u547d\u540d\u4e3a {0}'
+        ask_link     = '\u8981\u628a\u94fe\u63a5 {0} \u91cd\u547d\u540d\u4e3a {1} \u5417\uff1f\n\n\u4e0d\u4f1a\u5220\u9664\u4efb\u4f55\u5185\u5bb9\uff0c\u94fe\u63a5\u7684\u76ee\u6807\u4e5f\u4fdd\u6301\u4e0d\u53d8\u3002Native \u4f1a\u5728\u8fd9\u91cc\u65b0\u5efa\u4e00\u4e2a\u6587\u4ef6\u5939\uff0c\u5176\u4e2d\u4e0d\u5305\u542b\u94fe\u63a5\u6240\u6307\u4f4d\u7f6e\u7684\u5185\u5bb9\uff08\u5b58\u6863\u3001\u8bbe\u7f6e\u6216\u7740\u8272\u5668\uff09\u3002\u4ee5\u540e\u8981\u91cd\u65b0\u4f7f\u7528\u5b83\uff0c\u8bf7\u5148\u79fb\u8d70\u65b0\u6587\u4ef6\u5939\uff0c\u518d\u628a\u94fe\u63a5\u6539\u56de\u539f\u6765\u7684\u540d\u79f0\u3002'
+        ask_file     = '\u8981\u628a\u6587\u4ef6 {0} \u91cd\u547d\u540d\u4e3a {1} \u5417\uff1f\n\n\u4e0d\u4f1a\u5220\u9664\u4efb\u4f55\u5185\u5bb9\u3002Native \u4f1a\u5728\u8fd9\u91cc\u521b\u5efa\u81ea\u5df1\u7684\u6587\u4ef6\u5939\u3002'
+        done         = '\u5df2\u91cd\u547d\u540d\u4e3a {0}\u3002\u73b0\u5728\u53ef\u4ee5\u542f\u52a8\u6e38\u620f\u4e86\u3002'
+        changed      = '\u5728\u6b64\u671f\u95f4\u60c5\u51b5\u6709\u53d8\uff0c\u56e0\u6b64\u6ca1\u6709\u91cd\u547d\u540d\u4efb\u4f55\u5185\u5bb9\u3002\u8bf7\u91cd\u65b0\u542f\u52a8\u6e38\u620f\u3002'
+        failed       = '\u65e0\u6cd5\u91cd\u547d\u540d\uff1a{0}'
+        do_whole     = '\u60a8\u5728 Classic \u548c Native \u4e2d\u7684\u5b58\u6863\u3001\u8bbe\u7f6e\u548c\u7740\u8272\u5668\u90fd\u5728\u8fd9\u4e2a\u94fe\u63a5\u6240\u6307\u7684\u4f4d\u7f6e\u3002\u8fde\u63a5\u9a71\u52a8\u5668\u540e\u5b83\u4eec\u5c31\u4f1a\u56de\u6765\uff1a\u8bf7\u8fde\u63a5\u540e\u6309\u201c{0}\u201d\u3002\u5982\u679c\u90a3\u4e2a\u9a71\u52a8\u5668\u5df2\u7ecf\u6ca1\u6709\u4e86\uff0c\u8bf7\u91cd\u547d\u540d\u8be5\u94fe\u63a5\uff1a\u8fd9\u91cc\u4f1a\u65b0\u5efa\u4e00\u4e2a\u7a7a\u6587\u4ef6\u5939\uff0c\u60a8\u5c06\u5728\u6ca1\u6709\u8fd9\u4e9b\u5185\u5bb9\u7684\u60c5\u51b5\u4e0b\u5f00\u59cb\u3002'
+        ask_whole    = '\u8981\u628a\u94fe\u63a5 {0} \u91cd\u547d\u540d\u4e3a {1} \u5417\uff1f\n\n\u60a8\u5728 Classic \u548c Native \u4e2d\u7684\u5b58\u6863\u3001\u8bbe\u7f6e\u548c\u7740\u8272\u5668\u90fd\u5728\u5b83\u6240\u6307\u7684\u4f4d\u7f6e\uff1a{2}\u3002\u5982\u679c\u8fd8\u80fd\u8fde\u63a5\u90a3\u4e2a\u9a71\u52a8\u5668\uff0c\u8bf7\u9009\u62e9\u201c\u5426\u201d\uff0c\u5148\u8fde\u63a5\u5b83\u3002\n\n\u4e0d\u4f1a\u5220\u9664\u4efb\u4f55\u5185\u5bb9\uff0c\u94fe\u63a5\u7684\u76ee\u6807\u4e5f\u4fdd\u6301\u4e0d\u53d8\u3002\u8fd9\u91cc\u4f1a\u65b0\u5efa\u4e00\u4e2a\u7a7a\u6587\u4ef6\u5939\uff0c\u60a8\u5c06\u5728\u6ca1\u6709\u8fd9\u4e9b\u5b58\u6863\u7684\u60c5\u51b5\u4e0b\u5f00\u59cb\u3002\u4ee5\u540e\u8981\u53d6\u56de\u5b83\u4eec\uff0c\u8bf7\u8fde\u63a5\u9a71\u52a8\u5668\uff0c\u79fb\u8d70\u65b0\u6587\u4ef6\u5939\uff0c\u518d\u628a\u94fe\u63a5\u6539\u56de\u539f\u6765\u7684\u540d\u79f0\u3002'
+    }
+    'zh-TW' = @{
+        link         = '{0} \u662f\u6307\u5411 {1} \u7684\u9023\u7d50\uff0c\u4f46\u90a3\u88e1\u73fe\u5728\u6c92\u6709\u8cc7\u6599\u593e\u3002Native \u5728\u9019\u88e1\u9700\u8981\u4e00\u500b\u8cc7\u6599\u593e\u3002'
+        link_shut    = '{0} \u662f\u6307\u5411 {1} \u7684\u9023\u7d50\uff0c\u4f46\u73fe\u5728\u7121\u6cd5\u958b\u555f\u90a3\u500b\u4f4d\u7f6e\u3002Native \u5728\u9019\u88e1\u9700\u8981\u4e00\u500b\u8cc7\u6599\u593e\u3002'
+        file         = '{0} \u662f\u4e00\u500b\u6a94\u6848\uff08{1} \u4f4d\u5143\u7d44\uff09\u3002Native \u5728\u9019\u88e1\u9700\u8981\u4e00\u500b\u8cc7\u6599\u593e\u3002'
+        do_link      = '\u5982\u679c\u90a3\u500b\u78c1\u789f\u6a5f\u6c92\u6709\u9023\u63a5\uff0c\u8acb\u9023\u63a5\u5f8c\u6309\u300c{0}\u300d\u3002\u5982\u679c\u90a3\u500b\u8cc7\u6599\u593e\u5df2\u7d93\u4e0d\u5b58\u5728\uff0c\u8acb\u91cd\u65b0\u547d\u540d\u8a72\u9023\u7d50\uff1aNative \u6703\u5728\u9019\u88e1\u5efa\u7acb\u65b0\u7684\u8cc7\u6599\u593e\u3002'
+        do_file      = '\u8acb\u91cd\u65b0\u547d\u540d\u8a72\u6a94\u6848\uff0c\u7136\u5f8c\u6309\u300c{0}\u300d\uff1aNative \u6703\u81ea\u5df1\u5efa\u7acb\u8cc7\u6599\u593e\u3002'
+        do_link_self = '\u5982\u679c\u90a3\u500b\u78c1\u789f\u6a5f\u6c92\u6709\u9023\u63a5\uff0c\u8acb\u9023\u63a5\u5f8c\u6309\u300c{0}\u300d\u3002\u5426\u5247\u8acb\u81ea\u884c\u4fee\u5fa9\u8a72\u9023\u7d50\uff1a\u60a8\u7684\u5176\u4ed6\u6a94\u6848\u53ef\u80fd\u4e5f\u4f9d\u8cf4\u5b83\uff0c\u56e0\u6b64\u555f\u52d5\u5668\u4e0d\u6703\u66f4\u52d5\u5b83\u3002'
+        do_file_self = '\u8acb\u81ea\u884c\u91cd\u65b0\u547d\u540d\u8a72\u6a94\u6848\uff0c\u7136\u5f8c\u6309\u300c{0}\u300d\u3002\u5b83\u4e0d\u5728 Native \u81ea\u5df1\u7684\u8cc7\u6599\u593e\u4e2d\uff0c\u56e0\u6b64\u555f\u52d5\u5668\u4e0d\u6703\u66f4\u52d5\u5b83\u3002'
+        btn          = '\u91cd\u65b0\u547d\u540d\u70ba {0}'
+        ask_link     = '\u8981\u628a\u9023\u7d50 {0} \u91cd\u65b0\u547d\u540d\u70ba {1} \u55ce\uff1f\n\n\u4e0d\u6703\u522a\u9664\u4efb\u4f55\u5167\u5bb9\uff0c\u9023\u7d50\u7684\u76ee\u6a19\u4e5f\u4fdd\u6301\u4e0d\u8b8a\u3002Native \u6703\u5728\u9019\u88e1\u5efa\u7acb\u65b0\u7684\u8cc7\u6599\u593e\uff0c\u5176\u4e2d\u4e0d\u5305\u542b\u9023\u7d50\u6240\u6307\u4f4d\u7f6e\u7684\u5167\u5bb9\uff08\u5b58\u6a94\u3001\u8a2d\u5b9a\u6216\u8457\u8272\u5668\uff09\u3002\u4e4b\u5f8c\u8981\u91cd\u65b0\u4f7f\u7528\u5b83\uff0c\u8acb\u5148\u79fb\u8d70\u65b0\u8cc7\u6599\u593e\uff0c\u518d\u628a\u9023\u7d50\u6539\u56de\u539f\u4f86\u7684\u540d\u7a31\u3002'
+        ask_file     = '\u8981\u628a\u6a94\u6848 {0} \u91cd\u65b0\u547d\u540d\u70ba {1} \u55ce\uff1f\n\n\u4e0d\u6703\u522a\u9664\u4efb\u4f55\u5167\u5bb9\u3002Native \u6703\u5728\u9019\u88e1\u5efa\u7acb\u81ea\u5df1\u7684\u8cc7\u6599\u593e\u3002'
+        done         = '\u5df2\u91cd\u65b0\u547d\u540d\u70ba {0}\u3002\u73fe\u5728\u53ef\u4ee5\u555f\u52d5\u904a\u6232\u4e86\u3002'
+        changed      = '\u9019\u6bb5\u671f\u9593\u60c5\u6cc1\u6709\u8b8a\uff0c\u56e0\u6b64\u6c92\u6709\u91cd\u65b0\u547d\u540d\u4efb\u4f55\u5167\u5bb9\u3002\u8acb\u91cd\u65b0\u555f\u52d5\u904a\u6232\u3002'
+        failed       = '\u7121\u6cd5\u91cd\u65b0\u547d\u540d\uff1a{0}'
+        do_whole     = '\u60a8\u5728 Classic \u548c Native \u4e2d\u7684\u5b58\u6a94\u3001\u8a2d\u5b9a\u548c\u8457\u8272\u5668\u90fd\u5728\u9019\u500b\u9023\u7d50\u6240\u6307\u7684\u4f4d\u7f6e\u3002\u9023\u63a5\u78c1\u789f\u6a5f\u5f8c\u5b83\u5011\u5c31\u6703\u56de\u4f86\uff1a\u8acb\u9023\u63a5\u5f8c\u6309\u300c{0}\u300d\u3002\u5982\u679c\u90a3\u500b\u78c1\u789f\u6a5f\u5df2\u7d93\u6c92\u6709\u4e86\uff0c\u8acb\u91cd\u65b0\u547d\u540d\u8a72\u9023\u7d50\uff1a\u9019\u88e1\u6703\u5efa\u7acb\u4e00\u500b\u7a7a\u8cc7\u6599\u593e\uff0c\u60a8\u5c07\u5728\u6c92\u6709\u9019\u4e9b\u5167\u5bb9\u7684\u60c5\u6cc1\u4e0b\u958b\u59cb\u3002'
+        ask_whole    = '\u8981\u628a\u9023\u7d50 {0} \u91cd\u65b0\u547d\u540d\u70ba {1} \u55ce\uff1f\n\n\u60a8\u5728 Classic \u548c Native \u4e2d\u7684\u5b58\u6a94\u3001\u8a2d\u5b9a\u548c\u8457\u8272\u5668\u90fd\u5728\u5b83\u6240\u6307\u7684\u4f4d\u7f6e\uff1a{2}\u3002\u5982\u679c\u9084\u80fd\u9023\u63a5\u90a3\u500b\u78c1\u789f\u6a5f\uff0c\u8acb\u9078\u64c7\u300c\u5426\u300d\uff0c\u5148\u9023\u63a5\u5b83\u3002\n\n\u4e0d\u6703\u522a\u9664\u4efb\u4f55\u5167\u5bb9\uff0c\u9023\u7d50\u7684\u76ee\u6a19\u4e5f\u4fdd\u6301\u4e0d\u8b8a\u3002\u9019\u88e1\u6703\u5efa\u7acb\u4e00\u500b\u7a7a\u8cc7\u6599\u593e\uff0c\u60a8\u5c07\u5728\u6c92\u6709\u9019\u4e9b\u5b58\u6a94\u7684\u60c5\u6cc1\u4e0b\u958b\u59cb\u3002\u4e4b\u5f8c\u8981\u53d6\u56de\u5b83\u5011\uff0c\u8acb\u9023\u63a5\u78c1\u789f\u6a5f\uff0c\u79fb\u8d70\u65b0\u8cc7\u6599\u593e\uff0c\u518d\u628a\u9023\u7d50\u6539\u56de\u539f\u4f86\u7684\u540d\u7a31\u3002'
+    }
+}
+function Get-NativeBlockText([string]$Key, [object[]]$With = @(), [string]$Language = '') {
+    return (Get-TableText $NativeBlockSaid $Key $With $Language)
+}
+# Whether a link leads to a folder that is there: 'yes', 'gone', or 'unclear' (a locked drive, a share that wants a password). Windows answers "is there"
+# for the link alone, so what is behind it is asked for. (Gone: no such file or path, drive not ready, network path or name not found, or no folder.)
+function Get-LinkEnd([string]$Path) {
+    try { [void][IO.Directory]::GetDirectories((ConvertTo-LongPath $Path 300)); return 'yes' }
+    catch {
+        $e = $_.Exception.GetBaseException()
+        if ($e -is [UnauthorizedAccessException]) { return 'yes' }
+        if (([int]$e.HResult -band 0xFFFF) -in 2, 3, 15, 21, 53, 67, 267, 1231) { return 'gone' }
+        return 'unclear'
+    }
+}
+# What keeps $Path from being a folder, looked for from there upwards to the first thing that exists; $null for nothing. Only looks.
+function Get-FolderBlock([string]$Path) {
+    try {
+        for ($p = $Path; $p; $p = [IO.Path]::GetDirectoryName($p)) {
+            try { $kind = Get-PathKind $p } catch { if (([int]$_.Exception.GetBaseException().HResult -band 0xFFFF) -in 15, 21, 53, 67, 267, 1231) { continue }; throw }
+            if ($kind -eq 'none') { continue }
+            $to = (Get-LinkTarget $p) -replace '^\\\?\?\\', ''
+            if ($to) {
+                $end = Get-LinkEnd $p
+                if ($end -eq 'yes') { return $null }
+                if (-not [IO.Path]::IsPathRooted($to)) { $to = [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDirectoryName($p), $to)) }
+                return @{ Path = $p; Kind = 'link'; To = $to; Gone = ($end -eq 'gone'); Bytes = [int64]0; Whole = $false; MayRename = $false }
+            }
+            if ($kind -eq 'dir') { return $null }
+            return @{ Path = $p; Kind = 'file'; To = ''; Gone = $false; Bytes = [int64](New-Object IO.FileInfo((ConvertTo-LongPath $p 300))).Length; Whole = $false; MayRename = $false }
+        }
+    } catch { }
+    return $null
+}
+# The same for the folders Native makes: its saves, the game's folder in them, its logs, its shaders. MayRename: it is one of these itself, and nothing of
+# Classic's lies there or in it. Whole: it is %LOCALAPPDATA%\victory itself, a link whose target is gone. That one may be renamed too, as Classic has nothing
+# there now that it could lose. Whatever lies above it, or is no such link, is only said.
+function Get-NativeFolderBlock($Place) {
+    if (-not $Place -or -not $Place.Data -or -not $Place.Cache) { return $null }
+    $title = Join-Path $Place.Data $NativeTitle
+    $own = @($Place.Data, $title, (Join-Path $Place.Data 'logs'), $Place.Cache)
+    foreach ($p in $own) {
+        $b = Get-FolderBlock $p
+        if (-not $b) { continue }
+        $classic = @($Place.ClassicData, $Place.ClassicCache | Where-Object { $_ -and ((Test-PathWithin $_ $b.Path) -or (Test-PathWithin $b.Path $_)) }).Count -gt 0
+        # (A link in the game's own place is a trouble of its own in Get-NativePlace: a dead one may go all the same.)
+        $b.MayRename = [bool](@($own | Where-Object { $_ -ieq $b.Path }).Count -and -not $classic -and ($b.Kind -eq 'file' -or $b.Gone) -and (-not $Place.Trouble -or $b.Path -ieq $title))
+        $b.Whole = [bool]($b.Gone -and -not $Place.Trouble -and $env:LOCALAPPDATA -and $b.Path -ieq (Join-Path $env:LOCALAPPDATA 'victory') -and $b.Path -ieq $Place.Home)
+        if ($b.Whole) { $b.MayRename = $true }
+        return $b
+    }
+    return $null
+}
+function Get-NativeBlockWords($Block, [string]$Language = '') {
+    $what = if ($Block.Kind -eq 'link') { Get-NativeBlockText $(if ($Block.Gone) { 'link' } else { 'link_shut' }) @($Block.Path, $Block.To) $Language } else { Get-NativeBlockText 'file' @($Block.Path, $Block.Bytes) $Language }
+    $do = if ($Block.Whole) { 'do_whole' } elseif ($Block.MayRename) { "do_$($Block.Kind)" } else { "do_$($Block.Kind)_self" }
+    return "$what`n$(Get-NativeBlockText $do @((Get-NativeText 'again' @() $Language)) $Language)"
+}
+# The one question before it is renamed.
+function Get-NativeBlockAsk($Block, [string]$NewName, [string]$Language = '') {
+    return (Get-NativeBlockText "ask_$(if ($Block.Whole) { 'whole' } else { $Block.Kind })" @($Block.Path, $NewName, $Block.To) $Language)
+}
+# The name it gets: "-old" behind its own, with a number where that is taken.
+function Get-NativeBlockOldName([string]$Path) {
+    $up = [IO.Path]::GetDirectoryName($Path); $name = [IO.Path]::GetFileName($Path)
+    for ($n = 1; $n -lt 1000; $n++) { $new = "$name-old$(if ($n -gt 1) { "-$n" })"; if ((Get-PathKind (Join-Path $up $new)) -eq 'none') { return $new } }
+    throw "no free name beside $Path"
+}
+# Renames it, nothing else: a link keeps its target, and nothing is deleted. Looked at once more right before, as its drive may be back by now.
+function Rename-NativeFolderBlock($Place, $Block, [string]$NewName, [string]$Language = '') {
+    try {
+        $now = Get-NativeFolderBlock $Place
+        if (-not $now -or -not $now.MayRename -or $now.Path -ine $Block.Path -or $now.Kind -ne $Block.Kind -or $now.To -cne $Block.To -or $now.Bytes -ne $Block.Bytes) { return @{ Ok = $false; Why = (Get-NativeBlockText 'changed' @() $Language) } }
+        $to = Join-Path ([IO.Path]::GetDirectoryName($now.Path)) $NewName
+        if ((Get-PathKind $to) -ne 'none') { return @{ Ok = $false; Why = (Get-NativeBlockText 'changed' @() $Language) } }
+        $a = ConvertTo-LongPath $now.Path 300; $b = ConvertTo-LongPath $to 300
+        if ((Get-PathKind $now.Path) -eq 'dir') { [IO.Directory]::Move($a, $b) } else { [IO.File]::Move($a, $b) }
+        # (victory itself: a plain folder in its place, for Classic as well. Where that fails, the next start makes it.)
+        if ($now.Whole) { try { [void][IO.Directory]::CreateDirectory($a) } catch { } }
+        return @{ Ok = $true; Why = '' }
+    } catch { return @{ Ok = $false; Why = (Get-NativeBlockText 'failed' @($_.Exception.GetBaseException().Message) $Language) } }
 }
 # A file's bytes; one that a scanner or a sync program holds is waited for.
 function Read-HeldBytes([string]$Path) {
@@ -3168,6 +3471,13 @@ function Start-NativeTune([int]$Fps, [bool]$Hand = $false) {
 # No start of this launcher tunes any more.
 function Stop-NativeTune { [Environment]::SetEnvironmentVariable($NativeTuneVar, $null) }
 
+# Since when the game has its window without a break after a tune that is done ($null: not yet, or it has none just now).
+function Get-TunePlayedSince($Since, [bool]$Done, [bool]$Window, [datetime]$Now) {
+    if (-not $Done -or -not $Window) { return $null }
+    if ($Since) { return $Since }
+    return $Now
+}
+
 # ---- The first setup --------------------------------------------------------------------------------------------
 
 function Format-NativeGB([int64]$MB) { return ([Math]::Max(0, $MB) / 1024).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture) }
@@ -3460,6 +3770,13 @@ function Get-NativeCpuAnswer([string]$File, [int]$Seconds = 20) {
     finally { if ($p) { $p.Dispose() } }
 }
 
+# Whether NVIDIA's DLSS file is where Native's own program looks: the folder it is handed, and dlss beside it.
+function Test-NativeDlssFiles([string]$Repo, $Menu = $null) {
+    $native = Join-Path $Repo 'target\native'
+    $dirs = @($(if ($Menu) { $Menu['XIAOHU_NATIVE_DLSS_PATH'] }), (Get-DlssDir $Repo), "$native\dlss", "$native\native\dlss", $native, "$native\native")
+    return @($dirs | Where-Object { $_ -and [IO.File]::Exists("$_\nvngx_dlss.dll") }).Count -gt 0
+}
+
 function Read-NativePc([string]$Repo, $Place, [string]$GameDir, $Menu) {
     $r = @{ Missing = @(Get-NativeMissingFiles $Repo); Build = (Get-WindowsBuildNumber); Avx2 = ''; Cards = @(); Named = (Get-NamedLine 'ADAPTER' $Menu); AnyCard = (Test-NativeAnyCard $Menu)
         VcMissing = @(); Game = 'ok'; Files = @{ State = 'ok'; Name = '' }; Slow = @(); Refused = ''; SmartApp = $false; RamMB = [int64]0; CommitMB = [int64]0; CommitNowMB = [int64]0; PageDrives = @(); Hags = ''; OnBattery = $false; Dlss = $true; Fsr = $true; XessFg = $false; WantsXessFg = $false; Microcode = '' }
@@ -3487,9 +3804,7 @@ function Read-NativePc([string]$Repo, $Place, [string]$GameDir, $Menu) {
         $r.Hags = $l.Hags; $r.OnBattery = $l.OnBattery; $r.Microcode = "$($l.Microcode)"; $r.SmartApp = $l.SmartAppControl -eq $true
     } catch { }
     foreach ($d in $GameDir, $Place.Cache) { try { if ((Get-CacheDriveSsdStatus $d).Reason -match '^(?:USB drive|hard disk|removable)') { $r.Slow += Get-DriveRootFromPath $d } } catch { } }
-    # (Where its own program looks: the folder it is handed, and dlss beside it.)
-    $dirs = @($Menu['XIAOHU_NATIVE_DLSS_PATH'], (Get-DlssDir $Repo), "$native\dlss", "$native\native\dlss", $native, "$native\native")
-    $r.Dlss = @($dirs | Where-Object { $_ -and [IO.File]::Exists("$_\nvngx_dlss.dll") }).Count -gt 0
+    $r.Dlss = Test-NativeDlssFiles $Repo $Menu
     $r.XessFg = [bool](Get-NativeXessDir $Repo $Menu)
     # Only warn about missing XeSS files when the player explicitly chose XeSS as frame generator.
     $r.WantsXessFg = Test-NativeWantsXessFg $Menu $Place

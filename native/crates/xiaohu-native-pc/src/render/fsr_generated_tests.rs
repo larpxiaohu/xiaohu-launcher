@@ -558,8 +558,8 @@ fn wide_shadows_follows_side_shadow_reaches_bottom_and_leaves_sunlit_road_alone(
         let right = (x * 2.0 - 1.0) * tan * ASPECT;
         // Side-cast shadow to the left of the car (x < 0.37, below bumper) and deep shadow down to the bottom edge.
         let in_side = y > 0.77 && y < 0.90 && x > 0.24 && x < 0.36;
-        let in_deep = y >= 0.88 && y < 0.99 && x > 0.39 && x < 0.52;
-        let in_under = y > 0.76 && y < 0.88 && x > 0.36 && x < 0.52;
+        let in_deep = y > 0.96 && y < 0.995 && x > 0.44 && x < 0.52;
+        let in_under = y > 0.76 && y < 0.88 && x > 0.36 && x < 0.44;
         let in_sunlit_behind_bumper = y > 0.76 && y < 0.86 && x > 0.54 && x < 0.61 && far < 8.0 && right > 0.0;
         if in_side {
             (1, x, y)
@@ -610,6 +610,60 @@ fn wide_shadows_follows_side_shadow_reaches_bottom_and_leaves_sunlit_road_alone(
     assert!(wide_side.0 * 10 > wide_side.1 * 8, "wide catches side-cast shadow: {wide_side:?}");
     assert!(wide_deep.0 * 10 > wide_deep.1 * 8, "wide catches deep lower-edge shadow: {wide_deep:?}");
     assert_eq!(wide_sunlit.0, 0, "wide must not freeze sunlit road behind the bumper: {wide_sunlit:?}");
+    // A uniform static building shadow across the lower road (`road < thresh`) must never be dragged along with the car.
+    let shade = |i: u32| ((if region(i).0 == 0 { road.sees(((i % SIZE[0]) as f32 + 0.5) / SIZE[0] as f32, ((i / SIZE[0]) as f32 + 0.5) / SIZE[1] as f32).0 } else { 0.06 } * 1023.0) as u32) * 0x10_0401 | 3 << 30;
+    fill(&gpu, &picture, format, SIZE, &(0..all).map(shade).collect::<Vec<_>>());
+    let mut distances = Distances { wide: true, ..Distances::default() };
+    let mut made = Err(String::new());
+    gpu.run(|list| distances.keep(list, &picture).unwrap());
+    gpu.run(|list| made = distances.record(list, &copies, &picture, &words_of, SIZE));
+    let got = words(&gpu, &made.unwrap()[1], DXGI_FORMAT_R16G16_FLOAT, SIZE);
+    let dragged = (0..all).filter(|&i| region(i).0 != 0 && got[i as usize] != moved[i as usize]).count();
+    assert_eq!(dragged, 0, "wide dragged static building shadow pixels with the car: {dragged}");
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{}", complaints.join(" | "));
+}
+
+/// `XIAOHU_NATIVE_FSR_SHOTS` is off by default; when enabled, `FsrShots::record` writes `fsr-<frame>-{0-real,1-made-of-1,2-real}.png`
+/// with distinct previous, generated, and current frames and no D3D12 debug-layer complaints.
+#[test]
+fn fsr_shots_is_off_by_default_and_writes_fsr_prefixed_png_set() {
+    if std::env::var_os(FSR_SHOTS_SWITCH).is_none() {
+        assert!(shots::Shots::wanted_for(FSR_SHOTS_SWITCH, "fsr", "FSR").is_none());
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [64, 4];
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let dir = std::env::temp_dir().join(format!("xiaohu-fsr-shots-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let made = |rgba: u32, flags| {
+        let tex = generate::texture(&gpu.device, &plain(SIZE, format, flags)).unwrap();
+        fill(&gpu, &tex, format, SIZE, &vec![rgba; (SIZE[0] * SIZE[1]) as usize]);
+        tex
+    };
+    let pic_a = made(0xFF00_00FF, D3D12_RESOURCE_FLAG_NONE);
+    let gen_ab = made(0xFF00_FF00, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let pic_b = made(0xFFFF_0000, D3D12_RESOURCE_FLAG_NONE);
+    let mut fsr_shots = FsrShots::new(shots::Shots::to_as("fsr", "FSR", dir.clone(), 2));
+    // SAFETY: `gpu.run` provides an open list and waits for completion; textures are in `COMMON`.
+    gpu.run(|list| unsafe { fsr_shots.record(list, &pic_a, std::slice::from_ref(&gen_ab), false, 1) });
+    // SAFETY: as above.
+    gpu.run(|list| unsafe { fsr_shots.record(list, &pic_b, std::slice::from_ref(&gen_ab), false, 1) });
+    // SAFETY: as above; `reset = true` flushes `waits` (`runs = 1 -> 0`) without taking a set on a cut.
+    gpu.run(|list| unsafe { fsr_shots.record(list, &pic_b, std::slice::from_ref(&gen_ab), true, 1) });
+
+    let paths = ["fsr-2-0-real.png", "fsr-2-1-made-of-1.png", "fsr-2-2-real.png"].map(|name| dir.join(name));
+    let complete = |p: &Path| {
+        std::fs::read(p).ok().filter(|b| b.len() > 20 && &b[..8] == b"\x89PNG\r\n\x1a\n" && b.ends_with(b"IEND\xae\x42\x60\x82"))
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !paths.iter().all(|p| complete(p).is_some()) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let bytes = paths.map(|p| complete(&p).unwrap_or_else(|| panic!("incomplete or missing {}", p.display())));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bytes[0] != bytes[1] && bytes[1] != bytes[2] && bytes[0] != bytes[2], "0-real, 1-made-of-1, and 2-real must differ");
     let complaints = gpu.complaints();
     assert!(complaints.is_empty(), "{}", complaints.join(" | "));
 }

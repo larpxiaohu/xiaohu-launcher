@@ -14,6 +14,8 @@
 //! `XIAOHU_NATIVE_PC_HIDDEN_CHECK=1` with it, for one run: the title's function draws the tile and ours a copy, both are timed, and every sample is compared;
 //! the log's line "what is hidden:" says what came out. (It costs what both cost.)
 //!
+//! `XIAOHU_NATIVE_PC_HIDDEN_EIGHT=1` with either: [`eight`] also where [`sixteen`] could run, to see on such a PC what the form for all others takes.
+//!
 //! Taken over from another project and changed; whose it is stands in `native/NOTICE.md`.
 mod eight;
 #[cfg(test)]
@@ -30,6 +32,7 @@ use super::hot_loops::same;
 use super::parts::HIDDEN_WIDE;
 
 const CHECK: &str = "XIAOHU_NATIVE_PC_HIDDEN_CHECK";
+const EIGHT: &str = "XIAOHU_NATIVE_PC_HIDDEN_EIGHT";
 
 /// The samples of a tile's row, 32 pixels of four, and those of a tile, 24 rows.
 const ROW: usize = 128;
@@ -65,10 +68,13 @@ static CHECKS: AtomicBool = AtomicBool::new(false);
 /// How ours can be done here: with sixteen samples at a time (`Some(true)`), with eight, or not at all. (The question asks the system too, whether it keeps
 /// the wide registers of a thread.)
 fn width() -> Option<bool> {
-    if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vl") {
-        return Some(true);
-    }
-    (is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")).then_some(false)
+    let sixteen = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vl");
+    width_of(sixteen, is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"), xiaohu_native_core::switch::on(EIGHT))
+}
+
+/// `held`: no more than eight, if the processor can do that ([`EIGHT`]).
+fn width_of(sixteen: bool, eight: bool, held: bool) -> Option<bool> {
+    if sixteen && !(held && eight) { Some(true) } else { eight.then_some(false) }
 }
 
 /// The list into the tile, by ours.

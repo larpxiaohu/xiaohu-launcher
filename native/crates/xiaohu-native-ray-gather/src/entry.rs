@@ -14,6 +14,7 @@ pub mod ent {
     pub const HANDLE: u64 = 0xE4;
     pub const RADIUS: u64 = 0xF0;
     pub const OWNER: u64 = 0xF4;
+    pub const ATTACHED: u64 = 0x110;
     pub const STATE: u64 = 0x122;
     pub const FLAGS_125: u64 = 0x125;
     pub const FLAGS_129: u64 = 0x129;
@@ -30,6 +31,7 @@ pub mod rec {
     pub const ENTITY: u64 = 0x00;
     pub const FLAGS: u64 = 0x08;
     pub const MORE: u64 = 0x10;
+    pub const KEPT: u64 = 0x14;
     pub const STRIDE: u64 = 0x18;
 }
 
@@ -171,6 +173,26 @@ pub fn entry<M: Memory, T: Title>(m: &M, title: &T, world: &World, s: u64, recor
     entry_held(m, title, world, s, record, &mut Held::default())
 }
 
+/// Counts of RT entities stepped to a simpler LOD (or kept at stock LOD) when `World::simpler_from_sq` is finite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SimplerCounts {
+    pub composites: u32,
+    pub simple: u32,
+    pub general: u32,
+    pub near_kept: u32,
+    pub guarded_kept: u32,
+}
+
+impl SimplerCounts {
+    pub fn add(&mut self, other: Self) {
+        self.composites += other.composites;
+        self.simple += other.simple;
+        self.general += other.general;
+        self.near_kept += other.near_kept;
+        self.guarded_kept += other.guarded_kept;
+    }
+}
+
 /// What the look read of a record's entity that something other than the walk
 /// changes while it runs, and that the title reads at the record's own turn:
 /// the commit holds the look to them there.
@@ -208,6 +230,31 @@ pub fn reads_model<M: Memory>(m: &M, frame: u32, e: u64) -> bool {
 
 /// The same, and what the commit holds the look to.
 pub fn entry_held<M: Memory, T: Title>(m: &M, title: &T, world: &World, s: u64, record: u64, held: &mut Held) -> Arm {
+    entry_held_with(m, title, world, s, record, held, None)
+}
+
+/// Whether `model` has a non-empty piece list at `level` (`list != 0`, vector != 0, count > 0).
+fn has_pieces<M: Memory>(m: &M, model: u64, level: u32) -> bool {
+    let list = m.u64(model + 0x50 + 8 * u64::from(level));
+    list != 0 && m.u64(list) != 0 && m.u16(list + 8) > 0
+}
+
+/// Whether `model` at `level` has a non-empty piece list whose first piece carries the simple-model flag (`+0x31 & 1`).
+fn has_simple_pieces<M: Memory>(m: &M, model: u64, level: u32) -> bool {
+    let list = m.u64(model + 0x50 + 8 * u64::from(level));
+    if list == 0 || m.u16(list + 8) == 0 {
+        return false;
+    }
+    let vec = m.u64(list);
+    if vec == 0 {
+        return false;
+    }
+    let first = m.u64(vec);
+    first != 0 && m.u8(first + 0x31) & 1 != 0
+}
+
+/// The same, optionally recording how many entities stepped to a simpler RT LOD.
+pub fn entry_held_with<M: Memory, T: Title>(m: &M, title: &T, world: &World, s: u64, record: u64, held: &mut Held, mut simpler: Option<&mut SimplerCounts>) -> Arm {
     let frame = world.frame;
     let e = m.u64(record + rec::ENTITY);
     if m.u32(e + ent::FRAME) != frame || m.u32(e + ent::SLOT) == u32::MAX {
@@ -243,7 +290,8 @@ pub fn entry_held<M: Memory, T: Title>(m: &M, title: &T, world: &World, s: u64, 
     let d = v4::blend(v4::mul(d, d), [0.0; 4], 8);
     let distance2 = v4::hadd(v4::hadd(d))[0];
 
-    let mut asked = if built && parts_flag(m, e) { 0 } else { (word >> 3 & 7) as u32 };
+    let forced_parts = built && parts_flag(m, e);
+    let mut asked = if forced_parts { 0 } else { (word >> 3 & 7) as u32 };
     if kind == 0x10 || (asked == 0 && kind1) {
         asked = u32::from(m.u8(e + ent::LEVEL));
     }
@@ -252,9 +300,26 @@ pub fn entry_held<M: Memory, T: Title>(m: &M, title: &T, world: &World, s: u64, 
     if kind == 0x15 || kind == 0 {
         return given(Unported::Kind0Or21);
     }
+    let simpler_on = world.simpler_from_sq.is_finite();
+    let far_enough = simpler_on && distance2 >= world.simpler_from_sq;
     let composite = kind1 && (asked < 3 || word & 0x80_0000_0000_0000 != 0 || m.u8(e + ent::FLAGS_B18) & 2 != 0);
     if composite {
-        return given(Unported::Composite);
+        let composite_asked = if simpler_on && asked < 2 {
+            if far_enough {
+                if let Some(c) = simpler.as_deref_mut() {
+                    c.composites += 1;
+                }
+                2
+            } else {
+                if let Some(c) = simpler.as_deref_mut() {
+                    c.near_kept += 1;
+                }
+                asked
+            }
+        } else {
+            asked
+        };
+        return Arm::Given(Given { arm: Unported::Composite, record, asked: composite_asked, flags: word, entity: e, cell: u32::MAX, radius: 0, a6: 0, a7: 0, high_125 });
     }
     if kind == 0x19 {
         return given(Unported::Kind25);
@@ -275,6 +340,24 @@ pub fn entry_held<M: Memory, T: Title>(m: &M, title: &T, world: &World, s: u64, 
         }
         if kind != 0x10 && (level > 3 || m.u64(model + 0x50 + u64::from(level) * 8) == 0) {
             return Arm::Nothing;
+        }
+        if simpler_on && kind != 0x10 && level < 3 {
+            if !far_enough {
+                if let Some(c) = simpler.as_deref_mut() {
+                    c.near_kept += 1;
+                }
+            } else if !forced_parts
+                && m.u64(e + ent::ATTACHED) == 0
+                && m.u32(record + rec::KEPT) == u32::MAX
+                && has_simple_pieces(m, model, level + 1)
+            {
+                level += 1;
+                if let Some(c) = simpler.as_deref_mut() {
+                    c.simple += 1;
+                }
+            } else if let Some(c) = simpler.as_deref_mut() {
+                c.guarded_kept += 1;
+            }
         }
         return Arm::Given(Given {
             arm: Unported::SimpleModel,
@@ -300,7 +383,7 @@ pub fn entry_held<M: Memory, T: Title>(m: &M, title: &T, world: &World, s: u64, 
     }
     let model = m.u64(e + ent::MODEL);
     let wanted = if kind1 && asked == 3 { 0 } else { asked };
-    let level = if wanted == 7 {
+    let mut level = if wanted == 7 {
         let l = title.level_for(m.u32(s + 0xF0), model + 0x20);
         if l == u32::MAX {
             return Arm::Nothing;
@@ -313,6 +396,29 @@ pub fn entry_held<M: Memory, T: Title>(m: &M, title: &T, world: &World, s: u64, 
     };
     if m.u64(model + 0x50 + 8 * u64::from(level)) == 0 {
         return Arm::Nothing;
+    }
+    if simpler_on && level < 3 {
+        if !far_enough {
+            if let Some(c) = simpler.as_deref_mut() {
+                c.near_kept += 1;
+            }
+        } else if !strands
+            && !kind9
+            && !forced_parts
+            && kind != 0x12
+            && kind != 0x13
+            && !crate::place::own_parts(m, e)
+            && m.u64(e + ent::ATTACHED) == 0
+            && m.u32(record + rec::KEPT) == u32::MAX
+            && has_pieces(m, model, level + 1)
+        {
+            level += 1;
+            if let Some(c) = simpler.as_deref_mut() {
+                c.general += 1;
+            }
+        } else if let Some(c) = simpler.as_deref_mut() {
+            c.guarded_kept += 1;
+        }
     }
     Arm::General(Entry {
         entity: e,

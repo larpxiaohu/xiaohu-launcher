@@ -23,6 +23,15 @@ const ASKS: usize = 0x3E5_7405;
 const ASKS_CODE: [u8; 5] = [0xE8, 0x56, 0x0F, 0x44, 0xFF];
 /// 1 while a weapon is aimed; the title compares it behind that call.
 const AIMS: usize = 0x98D_7819;
+
+/// Whether a weapon is aimed now (the title's own byte at [`AIMS`]).
+///
+/// # Safety
+/// The title's program of this build lies at `base`.
+pub(super) unsafe fn is_aiming(base: usize) -> bool {
+    // SAFETY: by contract; the title writes this byte on its update thread.
+    unsafe { ((base + AIMS) as *const u8).read_volatile() != 0 }
+}
 /// The frames aimed so far. The margin is for as long as it is under [`MARGIN_FRAMES`].
 const AIMED_FRAMES: usize = 0x98D_7840;
 const MARGIN_FRAMES: u32 = 10;

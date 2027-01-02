@@ -272,6 +272,32 @@ pub(crate) fn structure_of(w: &Words) -> Option<u64> {
     shows.then(|| u64::from(w[5]) | u64::from(w[6]) << 32)
 }
 
+/// For a shader-read view of a non-buffer, non-file texture, returns `Ok(object)` (`SHADER`) or `Err(title_address)` (`PLACED_SHADER`).
+/// Skips constants, UAVs, buffer/structure SRVs, and loader-named streamed textures (`NAMED`), which are never render/depth targets.
+#[inline]
+pub(crate) fn shader_texture_of(w: &Words) -> Option<Result<usize, u64>> {
+    if w[0] != TAG {
+        return None;
+    }
+    let kind = w[1] & 7;
+    let dim = (w[1] >> 4) & 15;
+    if kind == SHADER {
+        if w[1] & DESCRIBED != 0 && (dim == BUFFER || dim == STRUCTURE) {
+            return None;
+        }
+        let at = u64::from(w[2]) | u64::from(w[3] & 0xffff) << 32;
+        return Some(Ok(at as usize));
+    }
+    if kind == PLACED_SHADER && dim != BUFFER && dim != STRUCTURE {
+        let at = u64::from(w[2]) | u64::from(w[3] & 0xffff) << 32;
+        if at & NAMED != 0 {
+            return None;
+        }
+        return Some(Err(at));
+    }
+    None
+}
+
 fn named(at: u64, w: &Words) -> Name {
     Name { object: at as usize, turn: (w[3] >> 16) as u16 }
 }
@@ -420,5 +446,40 @@ mod tests {
             assert!(shapes.number(&shape(n)).is_some());
         }
         assert_eq!((shapes.number(&shape(1 << 20)), shapes.number(&shape(7)).is_some()), (None, true));
+    }
+
+    #[test]
+    fn shader_texture_of_matches_only_non_buffer_non_file_shader_textures() {
+        let shapes = Shapes::new(SHAPES);
+        let obj = Name { object: 0x1234_5678_9abc, turn: 7 };
+        let tex_d = [28, 4, ORDER, 0, 0, 1, 0, 0, 0, 0];
+        let buf_d = [0, BUFFER, ORDER, 0, 3, 0, 10, 16, 0, 0];
+        let rtas_d = [0, STRUCTURE, ORDER, 0, 0x1234_5600, 0x7f, 0, 0, 0, 0];
+        // Object-backed SRV: textures match (described or whole), buffers/structures/UAVs/constants do not.
+        assert_eq!(shader_texture_of(&of_object(false, obj, Some(&tex_d), NOWHERE).unwrap()), Some(Ok(obj.object)));
+        assert_eq!(shader_texture_of(&of_object(false, obj, None, NOWHERE).unwrap()), Some(Ok(obj.object)));
+        assert_eq!(shader_texture_of(&of_object(false, obj, Some(&buf_d), NOWHERE).unwrap()), None);
+        assert_eq!(shader_texture_of(&of_object(false, obj, Some(&rtas_d), NOWHERE).unwrap()), None);
+        assert_eq!(shader_texture_of(&of_object(true, obj, Some(&[42, 4, 3, 1, 0, 0, 0, 0, 0, 0]), NOWHERE).unwrap()), None);
+        assert_eq!(shader_texture_of(&constants(0x1000, 256, NOWHERE)), None);
+        assert_eq!(shader_texture_of(&[0; 8]), None);
+        // Placed SRV: title-memory texture matches; loader-named file texture, buffer, and UAV do not.
+        let tex_res = [3, 0, 0, 0, 640, 0, 480, 6 | 11 << 16, 71, 1, 0, 0x11b, 4, 0];
+        let mut placed_tex = [0u32; 16];
+        placed_tex[..10].copy_from_slice(&tex_d);
+        (placed_tex[10], placed_tex[11]) = (0x8765_4321, 0x7abc);
+        assert_eq!(shader_texture_of(&placed(&shapes, false, &tex_res, &placed_tex, 5).unwrap()), Some(Err(0x7abc_8765_4321)));
+        let mut file_tex = placed_tex;
+        (file_tex[10], file_tex[11]) = (0xffff_ffff, 1 << 30 | 0xff);
+        assert_eq!(shader_texture_of(&placed(&shapes, false, &tex_res, &file_tex, 5).unwrap()), None);
+        let buf_res = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut placed_buf = [0u32; 16];
+        placed_buf[..10].copy_from_slice(&buf_d);
+        (placed_buf[10], placed_buf[11]) = (0x1000, 0);
+        assert_eq!(shader_texture_of(&placed(&shapes, false, &buf_res, &placed_buf, 5).unwrap()), None);
+        let mut uav_tex = [0u32; 16];
+        uav_tex[..10].copy_from_slice(&[42, 4, 3, 1, 0, 0, 0, 0, 0, 0]);
+        (uav_tex[10], uav_tex[11]) = (0x2000, 0);
+        assert_eq!(shader_texture_of(&placed(&shapes, true, &tex_res, &uav_tex, 5).unwrap()), None);
     }
 }

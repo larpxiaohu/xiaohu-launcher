@@ -23,7 +23,7 @@ use super::passes::{self, Pass};
 use crate::d3d::err;
 
 #[path = "mvfg_shots.rs"]
-mod shots;
+pub(super) mod shots;
 
 macro_rules! code {
     ($name:literal) => {
@@ -67,6 +67,8 @@ const DEPTH: &[u8] = code!("mvfg_depth");
 const DEPTH_INVERTED: u32 = 1;
 const LINEAR: u32 = 2;
 const SHOW_B: u32 = 4;
+/// Pass 0 leaves level 0 alone; readers check `keys != 0` instead (`XIAOHU_NATIVE_MVFG_NO_CLEAR=1`).
+const NO_LVL0_CLEAR: u32 = 1 << 22;
 
 /// `Constants` in the program.
 #[repr(C)]
@@ -121,7 +123,7 @@ fn rules(list: &str) -> u32 {
 /// chance: no single unmoved pixels. smear: no dark dashes of a running thing's blur beside it. tried: no bites in its outline. dark: a shadow stays under
 /// its car by night. (The last three in the finer form alone.)
 /// And two by their names alone (`1,arm,light`), in the finer form: [`ARM`], which costs a pass and memory, and [`LIGHT`].
-fn mends(said: &str) -> u32 {
+pub(super) fn mends(said: &str) -> u32 {
     const ALL: [(&str, u32); 5] = [("band", 2048), ("chance", 4096), ("smear", 8192), ("tried", 16384), ("dark", 32768)];
     let said = said.trim().to_ascii_lowercase();
     let has = |name: &str| said.split(',').any(|one| one.trim() == name);
@@ -189,7 +191,7 @@ fn of_marks(marks: u32) -> [u32; 2] {
 // ---- The programs --------------------------------------------------------------------------------------------------------------------------
 
 /// Made once for a device.
-struct Programs {
+pub(super) struct Programs {
     device: ID3D12Device,
     signature: ID3D12RootSignature,
     /// By pass; the finer form has some of its own in their place.
@@ -199,6 +201,7 @@ struct Programs {
     fewer: bool,
     off: u32,
     mends: u32,
+    no_clear: bool,
 }
 
 // SAFETY: D3D12's objects are free-threaded.
@@ -222,12 +225,13 @@ fn programs(device: &ID3D12Device) -> Made {
     let all = Programs::new(device, fine(), asked("XIAOHU_NATIVE_MVFG_FEWER_PASSES")).map(Arc::new);
     match &all {
         Ok(p) => tracing::info!(
-            "frame generation: MVFG's programs are made in {} ms: {}, a picture in {} passes{}{}",
+            "frame generation: MVFG's programs are made in {} ms: {}, a picture in {} passes{}{}{}",
             began.elapsed().as_millis(),
             if p.fine { "the finer form" } else { "the plain form" },
             turns(p.fewer).count(),
             if p.off == 0 { String::new() } else { format!(", rules left out: {:#x}", p.off) },
-            if p.mends == 0 { String::new() } else { format!(", mends: {:#x}", p.mends) }
+            if p.mends == 0 { String::new() } else { format!(", mends: {:#x}", p.mends) },
+            if p.no_clear { ", no level-0 clear" } else { "" }
         ),
         Err(why) => tracing::warn!("frame generation: MVFG's programs are not made: {why}"),
     }
@@ -258,7 +262,9 @@ pub(super) fn never(device: &ID3D12Device) -> bool {
 
 impl Programs {
     fn new(device: &ID3D12Device, fine: bool, fewer: bool) -> Result<Programs, String> {
-        Programs::with(device, fine, fewer, std::env::var("XIAOHU_NATIVE_MVFG_MENDS").map_or(0, |list| mends(&list)))
+        let mut made = Programs::with(device, fine, fewer, std::env::var("XIAOHU_NATIVE_MVFG_MENDS").map_or(0, |list| mends(&list)))?;
+        made.no_clear = asked("XIAOHU_NATIVE_MVFG_NO_CLEAR");
+        Ok(made)
     }
 
     fn with(device: &ID3D12Device, fine: bool, fewer: bool, mends: u32) -> Result<Programs, String> {
@@ -282,7 +288,7 @@ impl Programs {
             own.push((*pass, make(code)?));
         }
         let off = std::env::var("XIAOHU_NATIVE_MVFG_OFF").map_or(0, |list| rules(&list));
-        Ok(Programs { device: device.clone(), signature, plain, own, fine, fewer, off, mends })
+        Ok(Programs { device: device.clone(), signature, plain, own, fine, fewer, off, mends, no_clear: false })
     }
 
     fn of(&self, pass: usize) -> Option<&ID3D12PipelineState> {
@@ -534,7 +540,12 @@ impl Context {
         let Some([depth_a, vectors_a]) = &before.inputs else { return Err("nothing to keep a frame in".into()) };
         let (scale, jitter) = (scale(said), jitter(said));
         if !work.reset {
-            let flags = [(said.inverted, DEPTH_INVERTED), (self.format == DXGI_FORMAT_R16G16B16A16_FLOAT, LINEAR), (!there, SHOW_B)];
+            let flags = [
+                (said.inverted, DEPTH_INVERTED),
+                (self.format == DXGI_FORMAT_R16G16B16A16_FLOAT, LINEAR),
+                (!there, SHOW_B),
+                (self.programs.no_clear, NO_LVL0_CLEAR),
+            ];
             let base = Constants {
                 size: self.grid,
                 size_a: self.grid,
@@ -676,6 +687,24 @@ impl Context {
 pub(super) fn waits() {
     static SAID: OnceLock<()> = OnceLock::new();
     SAID.get_or_init(|| tracing::info!("frame generation: MVFG's programs are being made; frames are shown as they are until then"));
+}
+
+#[cfg(test)]
+impl Programs {
+    pub(super) fn for_tests(device: &ID3D12Device, fine: bool, fewer: bool, mends: u32) -> Result<Programs, String> {
+        Programs::with(device, fine, fewer, mends)
+    }
+}
+
+#[cfg(test)]
+impl Context {
+    pub(super) fn for_tests(programs: Arc<Programs>, of: For, marks: u32) -> Result<Context, String> {
+        Context::with(programs, of, marks)
+    }
+
+    pub(super) fn level0(&self) -> &ID3D12Resource {
+        &self.levels[0]
+    }
 }
 
 #[cfg(test)]

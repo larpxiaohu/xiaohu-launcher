@@ -136,7 +136,8 @@ function Get-LaunchReadings { throw 'not read here' }
             Invoke-ModeClicked $id
             $got = "$(Get-ClassicWould $id)/$(Get-NativeWould $id)"
             if ($without) { Test-That ($got -ceq 'off/off' -and (Get-Text $file) -like '*XIAOHU_HDR=1*' -and (Get-Text $gameIni) -like '*hdr = on*' -and (Get-Text $natIni) -like '*hdr = on*' -and $script:Said -ceq $ModeConflictEnglish.fg_off.Replace('{0}', (Get-ModeLabel $id))) "mode $id clicked with ${engine}: off in both, nothing else gone, and it is said ($got; $($script:Said))" }
-            else { Test-That ($got -ceq 'on/2x' -and (& $whole) -ceq $was -and $script:Said -ceq '') "mode $id clicked with ${engine}: stays on, no file is touched ($got; $($script:Said))" }
+            # (The two without a limit say so, and that they run with generated frames.)
+            else { Test-That ($got -ceq 'on/2x' -and (& $whole) -ceq $was -and $script:Said -ceq $(if ($id -in '5', '6') { Get-TableText $WishMoreSaid 'mode_both' @($id) (Get-AskLanguage) } else { '' })) "mode $id clicked with ${engine}: stays on, no file is touched ($got; $($script:Said))" }
         }
     }
 
@@ -296,10 +297,10 @@ function Get-LaunchReadings { throw 'not read here' }
     $say = @{}
     foreach ($f in Get-ChildItem -LiteralPath (Join-Path $tree 'locales') -Filter '*.json') {
         $j = [IO.File]::ReadAllText($f.FullName, $utf8) | ConvertFrom-Json
-        foreach ($k in 'fg_off', 'fg_off_next') { $v = "$($j.messages."launcher.mode.$k")"; $say["$($f.BaseName) $k"] = $v; Test-That ($v.Contains('{0}') -and $v.Contains($(if ($k -eq 'fg_off') { 'F1' } else { 'PLAY' })) -and -not $v.Contains([string][char]0xFFFD)) "$($f.BaseName): $k" }
+        foreach ($k in 'fg_off', 'fg_off_next') { $v = "$($j.messages."launcher.mode.$k")"; $say["$($f.BaseName) $k"] = $v; Test-That ($v.Contains('{0}') -and $v.Contains($(if ($k -eq 'fg_off') { 'F1' } elseif ($f.BaseName -eq 'cs') { 'Hr' + [char]0xE1 + 't' } else { 'PLAY' })) -and -not $v.Contains([string][char]0xFFFD)) "$($f.BaseName): $k" }
         if ($f.BaseName -eq 'en') { Test-That ($v -ceq $ModeConflictEnglish.fg_off_next -and "$($j.messages.'launcher.mode.fg_off')" -ceq $ModeConflictEnglish.fg_off) 'the English texts are those of the script' }
     }
-    Test-That ($say.Count -eq 22 -and @($say.Values | Select-Object -Unique).Count -eq 22) "11 languages, each with its own words ($($say.Count))"
+    Test-That ($say.Count -eq 24 -and @($say.Values | Select-Object -Unique).Count -eq 24) "12 languages, each with its own words ($($say.Count))"
 } finally {
     & $clear
     foreach ($k in $kept.Keys) { Set-Item "Env:$k" $kept[$k] }

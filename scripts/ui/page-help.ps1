@@ -186,7 +186,7 @@ function Get-NuHelpXaml {
       </StackPanel>
 
       <StackPanel x:Name="NuHelpView" Visibility="Collapsed">
-        <Button x:Name="NuHelpBack" Style="{StaticResource NuBtnGhost}" HorizontalAlignment="Left" Margin="-17,-8,0,0" Content="@@help.back@@"/>
+        <Button x:Name="NuHelpBack" Style="{StaticResource NuBtnGhost}" HorizontalAlignment="Left" Margin="-7,0,0,0" Content="@@help.back@@"/>
         <TextBlock x:Name="NuHelpViewTitle" Style="{StaticResource NuH1}" Margin="0,0,0,12"/>
 
         <StackPanel x:Name="NuHelpViewWrong" Visibility="Collapsed">

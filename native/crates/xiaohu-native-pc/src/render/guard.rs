@@ -152,11 +152,13 @@ pub(super) struct Like {
     pub(super) texel: u64,
     /// Bytes of the interface beside each frame's.
     pub(super) over: u64,
+    /// Bytes of one pre-laid window picture, when those are made beforehand (`XIAOHU_NATIVE_FG_READY`).
+    pub(super) ready: u64,
     /// DLSS makes them, which has much memory of its own.
     pub(super) dlss: bool,
 }
 
-static LIKE: Mutex<Like> = Mutex::new(Like { pixels: 0, texel: 0, over: 0, dlss: false });
+static LIKE: Mutex<Like> = Mutex::new(Like { pixels: 0, texel: 0, over: 0, ready: 0, dlss: false });
 
 pub(super) fn they_are(like: Like) {
     *LIKE.lock().unwrap_or_else(PoisonError::into_inner) = like;
@@ -167,7 +169,13 @@ impl Like {
     /// 3840x2160 and an RTX 4070 at less.
     fn takes(&self, each: u32) -> u64 {
         let own = if self.dlss && self.pixels > 0 { 96 * MIB + 48 * self.pixels } else { 0 };
-        4 * (self.pixels * self.texel * (1 + u64::from(each)) + self.over) + own
+        let n = 1 + u64::from(each);
+        let sets = if self.ready > 0 {
+            (self.pixels * self.texel + 4 * self.ready) * n
+        } else {
+            4 * (self.pixels * self.texel * n + self.over)
+        };
+        sets + own
     }
 }
 
@@ -866,10 +874,12 @@ mod tests {
     /// As an RTX 5080 had it at 3840x2160: with 882 MiB free they came back to 857 MiB of their own, and Windows moved things out at once.
     #[test]
     fn they_come_back_only_with_room_to_spare_and_little_outside() {
-        let like = Like { pixels: 3840 * 2160, texel: 4, over: 3840 * 2160 * 4, dlss: true };
+        let like = Like { pixels: 3840 * 2160, texel: 4, over: 3840 * 2160 * 4, ready: 0, dlss: true };
         let by_size = like.takes(1);
         assert!((840..=870).contains(&(by_size >> 20)) && (1_340..=1_400).contains(&(like.takes(5) >> 20)), "{} {}", by_size >> 20, like.takes(5) >> 20);
         assert_eq!(Like::default().takes(3), 0);
+        let ready_like = Like { pixels: 2560 * 1440, texel: 4, over: 0, ready: 2560 * 1440 * 4, dlss: false };
+        assert_eq!(ready_like.takes(1), (2560 * 1440 * 4 + 4 * 2560 * 1440 * 4) * 2);
         let mut aside = Aside::default();
         let mut now = 0;
         // So many seconds with so much used, kept and outside of 15,005 MiB. Whether they are away then, and how much they want free.

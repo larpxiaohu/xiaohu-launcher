@@ -149,8 +149,10 @@ unsafe fn started(base: usize, routine: usize, own: usize, read_before: bool, st
         let held = held.get_or_insert_default();
         // (A number that was another thread's before is no longer that one's.)
         if is_draw && held.insert(which) {
+            crate::engine::order::rank_changed();
             // SAFETY: the thread just made.
             unsafe { SetThreadPriority(thread, at_most(THREAD_PRIORITY_HIGHEST, processors())) };
+            crate::engine::order::rank_changed();
             tracing::info!("threads: one that draws ({which}) stands as high as the game's other workers");
         } else if !is_draw {
             held.remove(&which);
@@ -317,12 +319,15 @@ fn lifts() -> bool {
 }
 
 extern "system" fn priority(thread: HANDLE, wish: i32) -> i32 {
+    crate::engine::order::rank_changed();
     // SAFETY: the engine's thread.
-    unsafe {
+    let done = unsafe {
         let held = HOLDS.load(Relaxed) && lock(&HELD).as_ref().is_some_and(|held| held.contains(&GetThreadId(thread)));
         let wish = if held { THREAD_PRIORITY_HIGHEST } else if lifts() { at_least_with(wish, lifts_to_normal()) } else { wish };
         SetThreadPriority(thread, at_most_with(wish, processors(), priority_max()))
-    }
+    };
+    crate::engine::order::rank_changed();
+    done
 }
 
 /// (Windows lifts a thread that was just woken a little. The console's games do without.)

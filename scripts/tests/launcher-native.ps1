@@ -412,6 +412,54 @@ try {
     $said = foreach ($d in "$($c.Dir)\toclassic", "$($c.Dir)\toclassic\7952987A\in", "$($c.Dir)\toall\classic", "$($c.Dir)\toother") { $m = $base.Clone(); $m.XIAOHU_NATIVE_DATA_DIR = $d; [bool](Get-NativePlace $m $repo).Trouble }
     Test-That (($said -join ' ') -ceq 'True True True False') "a link into Classic's folder is seen through, one to another drive is fine ($($said -join ' '))"
     foreach ($d in 'toclassic', 'toother', 'toall', "classic\7952987A\storage\elsewhere", "classic\7952987A\$user\$(& $of 'SARC0001')") { [IO.Directory]::Delete("$($c.Dir)\$d") }
+    # A file or a dead link where Native needs a folder: seen before the preparing, said in plain words, and only ever renamed.
+    $c = New-Case 'block'; $p = $c.Place; $far = "$($c.Dir)\drive\saves"
+    $see = { $b = Get-NativeFolderBlock $p; if ($b) { "$($b.Kind):$($b.Path.Replace("$($c.Dir)\", '')):$($b.MayRename)" } else { '-' } }
+    $link = { param($at, $to) & $env:ComSpec /c "mklink /J `"$at`" `"$to`"" | Out-Null }
+    $got = @(& $see)                                                                                             # nothing there yet
+    [void][IO.Directory]::CreateDirectory($p.Title); [void][IO.Directory]::CreateDirectory($p.Logs); [void][IO.Directory]::CreateDirectory($p.Cache); $got += & $see   # plain folders
+    [IO.Directory]::Delete($p.Cache); Put $p.Cache 'abc'; $got += & $see; [IO.File]::Delete($p.Cache)
+    [IO.Directory]::Delete($p.Logs); Put $p.Logs; $got += & $see; [IO.File]::Delete($p.Logs)
+    [IO.Directory]::Delete($p.Title); Put $p.Title ''; $got += & $see; [IO.File]::Delete($p.Title)
+    [IO.Directory]::Delete($p.Data); Put $p.Data; $got += & $see; [IO.File]::Delete($p.Data)
+    Test-That (($got -join ' ') -ceq '- - file:cache:True file:native\logs:True file:native\7952987A:True file:native:True') "a file in the place of any of Native's folders is seen, plain folders and none are no matter ($($got -join ' '))"
+    Put "$far\kept.txt" 'mine'; & $link $p.Data $far; $got = @(& $see)                                            # a good link, to a folder that is there
+    Put "$($c.Dir)\drive\saves\7952987A"; $got += & $see; [IO.File]::Delete("$($c.Dir)\drive\saves\7952987A")      # a file behind a good link
+    [IO.Directory]::Move("$($c.Dir)\drive", "$($c.Dir)\drive away"); $got += & $see; $b = Get-NativeFolderBlock $p; $NativeLanguage = 'en'
+    Test-That (($got -join ' ') -ceq '- file:native\7952987A:True link:native:True' -and $b.To -ieq $far -and (Get-NativeBlockWords $b 'en').Contains($far)) "a good link is fine, one whose target is gone is seen and says where it leads ($($got -join ' '); $($b.To))"
+    # Renamed on its own: the link keeps its target, what lay there is untouched, and a second name is found where the first is taken.
+    Put "$($p.Data)-old" 'taken'; $name = Get-NativeBlockOldName $p.Data
+    $r = Rename-NativeFolderBlock $p $b $name 'en'; $t = "$($r.Ok) $name $(Get-PathKind $p.Data) $((Get-LinkTarget "$($p.Data)-old-2") -ieq $far) $([IO.File]::ReadAllText("$($p.Data)-old")) $([IO.File]::Exists("$($c.Dir)\drive away\saves\kept.txt")) $(& $see)"
+    Test-That ($t -ceq 'True native-old-2 none True taken True -') "a dead link is renamed and keeps its target, nothing is deleted ($t; $($r.Why))"
+    # The drive came back between the look and the yes: nothing is renamed.
+    & $link $p.Data $far; $b = Get-NativeFolderBlock $p; [IO.Directory]::Move("$($c.Dir)\drive away", "$($c.Dir)\drive"); $r = Rename-NativeFolderBlock $p $b 'native-old-3' 'en'
+    $t = "$($r.Ok) $($r.Why -ceq (Get-NativeBlockText 'changed' @() 'en')) $(Get-PathKind "$($p.Data)-old-3") $([IO.File]::ReadAllText("$($p.Data)\kept.txt"))"
+    Test-That ($t -ceq 'False True none mine') "a link whose drive is back is left alone ($t)"
+    [IO.Directory]::Delete($p.Data); [IO.Directory]::Delete("$($p.Data)-old-2")
+    # A dead link in the game's own place, which Get-NativePlace refuses by itself with other words; and one above Native's folders, which is only said.
+    [void][IO.Directory]::CreateDirectory($p.Data); & $link $p.Title "$($c.Dir)\gone"; $menu = @{ XIAOHU_HOME = "$($c.Dir)\home"; XIAOHU_DATA_DIR = $c.Data; XIAOHU_NATIVE_DATA_DIR = $p.Data; XIAOHU_NATIVE_CACHE_DIR = $p.Cache }
+    $p = Get-NativePlace $menu $repo; $got = @("$([bool]$p.Trouble)", (& $see)); [IO.Directory]::Delete($p.Title)
+    & $link "$($c.Dir)\above" "$($c.Dir)\gone"; $menu.XIAOHU_NATIVE_DATA_DIR = "$($c.Dir)\above\native"; $p = Get-NativePlace $menu $repo; $got += & $see
+    $b = Get-NativeFolderBlock $p; $r = Rename-NativeFolderBlock $p $b 'above-old' 'en'; $got += "$($r.Ok) $((Get-LinkTarget "$($c.Dir)\above") -ne '')"; [IO.Directory]::Delete("$($c.Dir)\above")
+    Test-That (($got -join ' ') -ceq 'True link:native\7952987A:True link:above:False False True') "a dead link in the game's place may be renamed, one above Native's folders not ($($got -join ' '))"
+    # %LOCALAPPDATA%\victory itself is a link whose drive is gone: said with its target, renamed on its own, and a plain folder stands there again. Not while
+    # the target answers, and not for a link above it.
+    $wasLocal = $env:LOCALAPPDATA
+    try {
+        $env:LOCALAPPDATA = "$($c.Dir)\local"; [void][IO.Directory]::CreateDirectory($env:LOCALAPPDATA); $v = "$env:LOCALAPPDATA\victory"; $far = "$($c.Dir)\games\victory"
+        Put "$far\data\7952987A\saves\s.txt" 'my save'; & $link $v $far; $p = Get-NativePlace @{} $repo; $got = @("$($p.Trouble)", (& $see))
+        [IO.Directory]::Move("$($c.Dir)\games", "$($c.Dir)\games away"); $p = Get-NativePlace @{} $repo; $got += "$($p.Trouble)", (& $see); $b = Get-NativeFolderBlock $p
+        $said = Get-NativeBlockWords $b 'en'; $ask = Get-NativeBlockAsk $b 'victory-old' 'en'; $got += [string]($b.Whole -and $said.Contains($far) -and $said -match 'Classic' -and $ask.Contains($far) -and $ask -notmatch '\{\d\}')
+        $r = Rename-NativeFolderBlock $p $b (Get-NativeBlockOldName $v) 'en'
+        $got += "$($r.Ok) $(Get-PathKind $v) $(-not (Test-LinkFolder $v)) $((Get-LinkTarget "$v-old") -ieq $far) $([IO.File]::ReadAllText("$($c.Dir)\games away\victory\data\7952987A\saves\s.txt")) $(& $see)"
+        [IO.Directory]::Delete("$v-old"); [IO.Directory]::Delete($v, $true); [IO.Directory]::Delete($env:LOCALAPPDATA)
+        & $link $env:LOCALAPPDATA "$($c.Dir)\gone"; $p = Get-NativePlace @{} $repo; $got += & $see; [IO.Directory]::Delete($env:LOCALAPPDATA)
+    } finally { $env:LOCALAPPDATA = $wasLocal }
+    Test-That (($got -join '|') -ceq '|-||link:local\victory:True|True|True dir True True my save -|link:local:False') "victory itself as a dead link: said, renamed, and a plain folder in its place ($($got -join '|'); $($r.Why))"
+    $NativeLanguage = ''
+    $tags = @('en', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'cs', 'zh-CN', 'zh-TW'); $keys = @($NativeBlockSaid['en'].Keys | Sort-Object)
+    $bad = foreach ($l in $tags) { foreach ($k in $keys) { $w = "$(if ($NativeBlockSaid.ContainsKey($l)) { $NativeBlockSaid[$l][$k] })"; $m = @([regex]::Matches($w, '\{\d\}') | ForEach-Object Value | Sort-Object -Unique) -join ''; if (-not $w -or $m -cne (@([regex]::Matches($NativeBlockSaid['en'][$k], '\{\d\}') | ForEach-Object Value | Sort-Object -Unique) -join '') -or ($l -ne 'en' -and $w -ceq $NativeBlockSaid['en'][$k])) { "$l.$k" } } }
+    Test-That ($NativeBlockSaid.Count -eq 12 -and $keys.Count -eq 15 -and -not $bad -and (Get-NativeBlockText 'btn' @('x') 'fr-FR') -ceq (Get-NativeBlockText 'btn' @('x') 'fr') -and (Get-NativeBlockText 'btn' @('x') 'nl') -ceq (Get-NativeBlockText 'btn' @('x') 'en')) "these words are there in twelve languages with the same places ($($keys.Count) each; $($bad -join ', '))"
     # Windows' own cloud folders, without any such program: the folder is made one here and taken back after.
     $c = New-Case 'cloud'
     Put-Save "$($c.Real)\$user\$(& $of 'SARC0001')\v1" 'SARC0001' @('in the cloud'); Put "$($c.Real)\storage\GA1" 'photo'

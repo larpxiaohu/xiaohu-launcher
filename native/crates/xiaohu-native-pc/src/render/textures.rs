@@ -436,6 +436,23 @@ pub(crate) fn lazy_uav_birth() -> bool {
     })
 }
 
+/// `XIAOHU_NATIVE_DEAD_WHOLE=1` (off by itself): only what was written over in every byte counts as written over ([`stale::written_over_whole`]), and after the
+/// first dead one that somebody reads ([`Textures::read_late`]) none goes any more in this run. It costs memory of a full card, and no picture.
+fn dead_whole() -> bool {
+    #[cfg(test)]
+    if tests::WHOLE_ON.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_DEAD_WHOLE");
+        if on {
+            tracing::info!("PC renderer: only targets of which nothing is left give their memory back, and none any more once one is read after that (XIAOHU_NATIVE_DEAD_WHOLE=1)");
+        }
+        on
+    })
+}
+
 fn dead_of(said: Option<&str>) -> Option<Dead> {
     said.is_some_and(|s| s.trim().eq_ignore_ascii_case("all")).then_some(Dead::All)
 }
@@ -2355,9 +2372,18 @@ impl Textures {
 
     /// Notes which dead ones may go when the card is short. `lies`: where each of `all` lies; `over`: what [`stale::over_with`] says of it.
     fn note_dead(&self, which: Dead, all: &[(usize, Arc<Tex>)], lies: &[stale::Lies], over: &[bool], now: u32) {
+        if dead_whole() && self.counts.buried[2].load(Relaxed) != 0 {
+            self.dead.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.counts.dead[..2].iter().for_each(|n| n.store(0, Relaxed));
+            return;
+        }
+        let whole = dead_whole();
+        let written_all = (stale::fast_sweep() && which != Dead::None && which != Dead::Buried).then(|| stale::written_over_all(lies, whole));
+        let written_over = if whole { stale::written_over_whole } else { stale::written_over };
+        let is_written = |n: usize| written_all.as_ref().map_or_else(|| written_over(&lies[n], lies), |all| all[n]);
         // (What the processor reads in place, what is shared, what is aliased, and what was a texture of the files', is somebody's still.)
         let theirs = |n: usize| all[n].0 >= 0x1_0000 && all[n].1.title.drawn() && all[n].1.in_place.is_none() && all[n].1.alias_slot.is_none() && !all[n].1.shared.load(Relaxed);
-        let old = |n: usize| which != Dead::None && all[n].1.idle_for(now, dead_after()) && (which == Dead::All && over[n] || which != Dead::Buried && stale::written_over(&lies[n], lies));
+        let old = |n: usize| which != Dead::None && all[n].1.idle_for(now, dead_after()) && (which == Dead::All && over[n] || which != Dead::Buried && is_written(n));
         let buried = if by_pages() { self.buried(all, lies, now, |n| theirs(n) && all[n].1.idle_for(now, buried_after())) } else { Vec::new() };
         let lazy_uav = lazy_uav_birth();
         // (After how many frames: whoever lets them go looks at that once more.)
@@ -2654,18 +2680,19 @@ impl Textures {
         let now = all.iter().map(|(_, t)| t.used.last()).max().unwrap_or(0);
         let lies = lies(&all);
         let over_with = stale::over_with(&lies, now);
+        let written_all = stale::fast_sweep().then(|| stale::written_over_all(&lies, false));
         let mut kinds: Vec<([u64; 4], u64, u64)> = Vec::new();
         let (mut old, mut over, mut written, mut least, mut beside) = ([0; 2], [0; 2], [0; 2], 0, [0; 2]);
         // (Of the old ones: square depth textures, which are maps of shadows; what lies in the engine's pool; the world's, while it stands still.)
         let (stop, mut parts) = (Self::stood_still(&all, now), [0u64; 3]);
-        for (((_, t), over_with), l) in all.iter().zip(over_with).zip(&lies) {
+        for (idx, (((_, t), over_with), l)) in all.iter().zip(over_with).zip(&lies).enumerate() {
             if t.lies_beside {
                 beside = [beside[0] + 1, beside[1] + t.all_bytes()];
                 continue;
             }
             if over_with {
                 over = [over[0] + 1, over[1] + t.all_bytes()];
-                if stale::written_over(l, &lies) {
+                if written_all.as_ref().map_or_else(|| stale::written_over(l, &lies), |all| all[idx]) {
                     written = [written[0] + 1, written[1] + t.all_bytes()];
                 }
             }
@@ -2939,6 +2966,8 @@ mod tests {
     thread_local! {
         /// What another thread does while a texture is made and not known yet ([`Textures::of`]).
         pub(super) static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        /// Forces [`dead_whole`] on for this thread.
+        pub(super) static WHOLE_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Forces [`narrow_casts`] on for this thread.
         pub(super) static NARROW_CASTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Forces [`proactive_dead`] on for this thread.
@@ -3155,6 +3184,27 @@ mod tests {
         anew.used.was(now);
         assert!(!anew.idle(now + dead_after()) && anew.idle(now + 4 * dead_after()));
         assert!(gpu.complaints().is_empty());
+    }
+
+    /// With the stricter rule: after one that somebody read none goes any more.
+    #[test]
+    fn once_a_dead_one_is_read_none_goes_any_more() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let of = words(3, 256, 256, 1, 1, 28, 1, TARGET);
+        let now = 10 * dead_after();
+        textures.of(0x2_0000, &of).expect("a texture").used.was(1);
+        let could = || {
+            let all = textures.all();
+            textures.note_dead(Dead::All, &all, &lies(&all), &vec![true; all.len()], now);
+            textures.dead.lock().unwrap().len()
+        };
+        WHOLE_ON.set(true);
+        assert_eq!(could(), 1);
+        textures.counts.buried[2].store(1, Relaxed);
+        assert_eq!(could(), 0);
+        WHOLE_ON.set(false);
+        assert_eq!(could(), 1, "as ever without the switch");
     }
 
     #[test]

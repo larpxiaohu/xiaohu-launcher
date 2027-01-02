@@ -13,12 +13,20 @@ use std::sync::atomic::AtomicU32;
 use xiaohu_native_game::settings::Light;
 
 use super::cover::Cover;
+use super::estimate_hier::Hier;
+use super::estimate_quick::Quick;
 use super::*;
-use crate::engine::parts::{AIR_LAMPS, ESTIMATE_HALF, ESTIMATE_SHARED, LIGHT_BEHIND, REFLECT_ROOM, REFLECT_SKY, ROOM_BY_SIGHT, ROOM_CONTRAST, ROOM_SHINE, SHINE_ONCE, SKY_GUARD, SKY_LIGHT};
+use crate::engine::parts::{AIR_LAMPS, ESTIMATE_HALF, ESTIMATE_RAISE_FAST, ESTIMATE_REST, ESTIMATE_SHARED, LIGHT_BEHIND, REFLECT_ROOM, REFLECT_SKY, ROOM_BY_SIGHT, ROOM_CONTRAST, ROOM_GRAINS, ROOM_SHINE, SHINE_ONCE, SKY_GUARD, SKY_LIGHT, SKY_SHADE};
 use crate::render::desc::Pipeline;
 use crate::render::decode::pc_format;
+use crate::render::far_lit;
 use crate::render::history_rest;
 use crate::render::rays::own_buffer;
+
+/// Pure guard behind [`Recorder::estimate_overwrites_diffuse`].
+pub(in crate::render) fn estimate_overwrites(without_rays: bool, share: f32, neutral: f32, keeps_sky: bool, ready: bool, has_passes: bool) -> bool {
+    without_rays && share > 0.0 && neutral == 0.0 && !keeps_sky && ready && has_passes
+}
 
 /// What a program of the engine's does that something of ours follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +222,8 @@ enum Part {
     TellPicture,
     HoldShineOnce,
     GatherHalf,
+    HoldGrains,
+    RaiseSharedFast,
 }
 const CODE: [&[u8]; 12] = [
     include_bytes!("../../shaders/estimate_keep.dxil"),
@@ -257,12 +267,25 @@ const CODE_LEAN: [&[u8]; 3] = [
     include_bytes!("../../shaders/estimate_gather_half.dxil"),
 ];
 const LEAN: [Part; 3] = [Part::TellPicture, Part::HoldShineOnce, Part::GatherHalf];
+/// Compiled from `shaders/estimate_grains.hlsl` ([`ROOM_GRAINS`]); empty until somebody compiles it.
+const CODE_GRAINS: &[u8] = include_bytes!("../../shaders/estimate_hold_grains.dxil");
+/// Compiled from `shaders/estimate_raise_fast.hlsl` ([`ESTIMATE_RAISE_FAST`]); empty until somebody compiles it.
+const CODE_RAISE_FAST: &[u8] = include_bytes!("../../shaders/estimate_raise_shared_fast.dxil");
 /// The bit of the fifth word that has `gather_half` take the other half of the points (`OTHER_HALF` in `shaders/estimate.hlsl`).
 const OTHER_HALF: u32 = 2;
 /// One thread a point, eight by eight in a group.
 const COVER_GROUPS: [u32; 2] = [20, 12];
 /// The bit of the fifth word that has `reflect_open` and `raise_open` hold the sky's part down under a cover (`GUARDS` in that file).
 const GUARDS: u32 = 1;
+/// The bit of the fifth word that selects the guarded, hemisphere-weighted sky shade path (`SHADE_GUARDED` in `shaders/estimate_open.hlsl`).
+const SHADE_GUARDED: u32 = 4;
+/// The bit of the fifth word telling `raise_open` in `SKY_SHADE` mode that `34fb51b8.rested` ran on this frame (`RESTED_SKY` in `shaders/estimate_open.hlsl`).
+const RESTED_SKY: u32 = 8;
+/// Strength switch for [`SKY_SHADE`] (`0.0` to `1.0`; default `0.35`, about half of `OPEN_KEPT` in `SKY_LIGHT`).
+const SKY_SHADE_STRENGTH: &str = "XIAOHU_NATIVE_SKY_SHADE_STRENGTH";
+const SKY_SHADE_DEFAULT: f32 = 0.35;
+/// Telemetry for [`SKY_SHADE`] since the last log line: `[frames, rested]`.
+static SKY_SHADE_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 const CORNER: &[u8] = include_bytes!("../../shaders/estimate_corner.dxil");
 const MIRROR: &[u8] = include_bytes!("../../shaders/estimate_mirror.dxil");
 
@@ -289,14 +312,77 @@ fn reflection_parts(groups: [u32; 2], gathers: bool, skip_gather_more: bool) -> 
     }
 }
 
+/// Passes to run behind [`Role::Misses`] for [`Over::Sky`]: `SkyMeter` runs only on the opaque layer of a traced reflection frame. On a frame where
+/// `mirror_rest` rests, opaque reflections only list one corner of the screen, so skipping `SkyMeter` keeps the last traced frame's ratio in
+/// `points[SKY_SAID].x` instead of collapsing it to zero.
+fn sky_miss_parts(layer: u32, groups: [u32; 2], mirror_rests: bool) -> ([(Part, [u32; 2], u32); 2], usize) {
+    let reflect = (Part::ReflectOpen, groups, 1);
+    if layer == OPAQUE && !mirror_rests {
+        ([(Part::SkyMeter, [1, 1], 1), reflect], 2)
+    } else {
+        ([reflect, reflect], 1)
+    }
+}
+
+/// Fifth root constant (`count`) bit for [`SKY_GUARD`]: enabled while `guards` is active, except for `RaiseOpen` on a rested screen-probe gather frame
+/// (`34fb51b8.rested`). On traced frames `34fb51b8` blends `BLEND` of fresh sky light into `pastLightTex` and `raise_open` scales `was` by
+/// `share / (BLEND + (1 - BLEND) * share)` so the fixed point equals `share`; on rested frames `34fb51b8.rested` reprojects `pastLightTex` without adding
+/// `BLEND` of new sky light, so re-applying the factor would compound and darken sky light with the rest ratio. `ReflectOpen` always keeps `GUARDS`.
+fn guard_bits(guards: bool, raise_open: bool, gather_rested: bool) -> u32 {
+    if guards && !(raise_open && gather_rested) { GUARDS } else { 0 }
+}
+
+/// Parses `XIAOHU_NATIVE_SKY_SHADE_STRENGTH`: finite values clamped to `0.0..=1.0`, missing or invalid falls back to [`SKY_SHADE_DEFAULT`].
+fn parse_sky_shade_strength(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(SKY_SHADE_DEFAULT).clamp(0.0, 1.0)
+}
+
+/// Active strength for [`SKY_SHADE`], read once from [`SKY_SHADE_STRENGTH`].
+fn sky_shade_strength() -> f32 {
+    static STRENGTH: OnceLock<f32> = OnceLock::new();
+    *STRENGTH.get_or_init(|| parse_sky_shade_strength(std::env::var(SKY_SHADE_STRENGTH).ok().as_deref()))
+}
+
+/// Fifth root constant (`count`) bits for [`SKY_SHADE`]-only `RaiseOpen`: keeps `GUARDS` on every frame so `covered()` still suppresses newly-covered
+/// pixels immediately, and sets `RESTED_SKY` on rested gather frames so `raise_open` does not re-apply the per-traced-frame `BLEND` attenuation.
+fn shade_guard_bits(gather_rested: bool) -> u32 {
+    GUARDS | SHADE_GUARDED | if gather_rested { RESTED_SKY } else { 0 }
+}
+
+/// Second root constant (`other`) passed to `raise_open` behind [`Role::Resolves`]: `1.0` for full [`SKY_LIGHT`]/[`REFLECT_SKY`], the configured strength
+/// for [`SKY_SHADE`] alone, and `0.0` otherwise.
+fn resolve_sky_other(full_sky: bool, shade_sky: bool, shade_strength: f32) -> f32 {
+    if full_sky {
+        1.0
+    } else if shade_sky {
+        shade_strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn format_sky_shade_line(frames: u64, rested: u64, strength: f32) -> Option<String> {
+    (frames > 0).then(|| {
+        format!("sky shade without rays: {frames} frames ({rested} on rested gather) at strength {strength:.2} ({SKY_SHADE_STRENGTH})")
+    })
+}
+
+/// For the periodic log: how often [`SKY_SHADE`] ran and at what strength.
+pub(in crate::render) fn sky_shade_line() -> Option<String> {
+    let frames = SKY_SHADE_COUNTS[0].swap(0, Relaxed);
+    let rested = SKY_SHADE_COUNTS[1].swap(0, Relaxed);
+    format_sky_shade_line(frames, rested, sky_shade_strength())
+}
+
 /// What each part is called where the card's time goes by names ([`clock`]): without one it counted as the engine's program in front of it.
-const NAMES: [&str; 26] = [
+const NAMES: [&str; 28] = [
     "light estimate: keep", "light estimate: mean", "light estimate: place", "light estimate: gather", "light estimate: gather more", "light estimate: raise",
     "light estimate: air", "light estimate: reflect", "light estimate: bound", "light estimate: neutral", "light estimate: nothing", "light estimate: measured",
     "light estimate: raise, shared", "light estimate: open sky", "light estimate: sky meter", "light estimate: reflect, open sky",
     "light estimate: raise, open sky", "light estimate: tell rooms", "light estimate: hold shine", "light estimate: sky cover",
     "light estimate: sky cover, wide", "light estimate: tell inside", "light estimate: hold shine, inside", "light estimate: tell picture",
-    "light estimate: hold shine, once", "light estimate: gather half",
+    "light estimate: hold shine, once", "light estimate: gather half", "light estimate: hold shine, grains",
+    "light estimate: raise, shared fast",
 ];
 
 /// Whether the light of each pixel may be worked out once for four at one depth (`raise_shared` in `shaders/estimate.hlsl`, [`ESTIMATE_SHARED`]): only without
@@ -367,6 +453,23 @@ fn guards_the_sky(rays: bool) -> bool {
     true
 }
 
+/// Whether open-sky shade keeps a lower-strength, cover-guarded share of the engine's sky light ([`SKY_SHADE`]): only without rays, and only when both
+/// `raise_open` and the two cover passes are compiled. Leaves `REFLECT_SKY` and `GLASS_SEES` off.
+fn shades_the_sky(rays: bool) -> bool {
+    if rays || !SKY_SHADE.wanted() {
+        return false;
+    }
+    if CODE_OPEN[3].is_empty() || CODE_COVER.iter().any(|code| code.is_empty()) {
+        SKY_SHADE.is_not("shaders/estimate_raise_open.dxil, estimate_sky_cover.dxil and estimate_sky_cover_wide.dxil were never compiled");
+        return false;
+    }
+    let strength = sky_shade_strength();
+    SKY_SHADE.is_there(&format!(
+        "shade under the open sky keeps a cover-guarded share of the sky's light (strength {strength:.2}, {SKY_SHADE_STRENGTH}); roofs and reflections untouched"
+    ));
+    true
+}
+
 /// What follows the engine's resolve of its light, in order: the points (`half` of them), then what tells the open sky from a room (`tells`), what looks how much of the sky is
 /// covered (`guards`, and only in front of the program that keeps the sky's light), and the program that writes the light.
 fn resolve_parts(half: bool, tells: bool, guards: bool, raise: (Part, [u32; 2], u32)) -> ([(Part, [u32; 2], u32); 7], usize) {
@@ -393,11 +496,14 @@ fn resolve_parts(half: bool, tells: bool, guards: bool, raise: (Part, [u32; 2], 
 
 /// What runs over the light of the probes, in order, and what then goes over each picture of what is reflected of it. `rooms`: the probes' light is looked at
 /// anew (not where half of its points were left out just now, `half_gather.rs`: what was told last stays). `once`: what the picture is like is asked in a
-/// program of its own ([`SHINE_ONCE`]). `sight`: the picture says too whether it is a room ([`ROOM_BY_SIGHT`]), whose program always asks once.
-fn shine_parts(rooms: bool, once: bool, sight: bool) -> (Vec<(Part, [u32; 2], u32)>, Part) {
-    let all = [(rooms, (Part::TellRooms, [20, 12], 1)), (once || sight, (Part::TellPicture, [1, 1], 1)), (sight, (Part::TellInside, [1, 1], 1))];
+/// program of its own ([`SHINE_ONCE`]). `sight`: the picture says too whether it is a room ([`ROOM_BY_SIGHT`]), whose program always asks once. `grains`: the sky
+/// by night and single points of it are held too ([`ROOM_GRAINS`]), by a program that asks once as well; beside `sight` that one goes first.
+fn shine_parts(rooms: bool, once: bool, sight: bool, grains: bool) -> (Vec<(Part, [u32; 2], u32)>, Part) {
+    let all = [(rooms, (Part::TellRooms, [20, 12], 1)), (once || sight || grains, (Part::TellPicture, [1, 1], 1)), (sight, (Part::TellInside, [1, 1], 1))];
     let hold = if sight {
         Part::HoldInside
+    } else if grains {
+        Part::HoldGrains
     } else if once {
         Part::HoldShineOnce
     } else {
@@ -444,6 +550,24 @@ fn tells_once(rays: bool) -> bool {
     }
     SHINE_ONCE.is_there("what doors and people in a room reflect asks once what the picture is like, and not in each of its groups");
     true
+}
+
+/// Whether the sky by night and single points of it are held in rooms too ([`ROOM_GRAINS`]): only where [`holds_shine`], and only with its programs.
+fn holds_grains(rays: bool) -> bool {
+    if rays || !ROOM_GRAINS.wanted() || !ROOM_SHINE.wanted() {
+        return false;
+    }
+    if !has_grains() {
+        ROOM_GRAINS.is_not("shaders/estimate_hold_grains.dxil and estimate_tell_picture.dxil were never compiled");
+        return false;
+    }
+    ROOM_GRAINS.is_there("nothing in a room reflects the sky by night either, nor single points of a sky");
+    true
+}
+
+pub(super) fn has_grains() -> bool {
+    // (Its program goes by what `tell_picture` says.)
+    !CODE_GRAINS.is_empty() && !CODE_LEAN[0].is_empty()
 }
 
 /// Whether half of the points are gathered anew in a frame ([`ESTIMATE_HALF`]).
@@ -508,9 +632,27 @@ pub(super) fn has_shared() -> bool {
     !CODE_SHARED.is_empty()
 }
 
-/// The bytes of what is kept from frame to frame, as `shaders/estimate.hlsl` has it: the cells and the points.
+/// Whether the program that works the light out for four pixels at once may be the one that reads each depth once ([`ESTIMATE_RAISE_FAST`]).
+fn raises_fast(rays: bool) -> bool {
+    if rays || !ESTIMATE_RAISE_FAST.wanted() {
+        return false;
+    }
+    if !has_raise_fast() {
+        ESTIMATE_RAISE_FAST.is_not("shaders/estimate_raise_shared_fast.dxil was never compiled");
+        return false;
+    }
+    ESTIMATE_RAISE_FAST.is_there("our own light around reads each depth once, and is not worked out for the sky");
+    true
+}
+
+pub(super) fn has_raise_fast() -> bool {
+    !CODE_RAISE_FAST.is_empty()
+}
+
+/// The bytes of what is kept from frame to frame, as `shaders/estimate.hlsl` has it: the cells and the points. (Behind the cells four times 16x9 are those of
+/// `shaders/estimate_hier.hlsl`.)
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (79 * CELLS + 2) * 16;
+pub(super) const CELL_BYTES: u64 = (79 * CELLS + 2 + 4 * 16 * 9) * 16;
 /// (Behind the points one place for each cell and one more are those of `shaders/estimate_open.hlsl`, and the last, one for each point, those of
 /// `shaders/estimate_shine.hlsl`, and behind them one for each point again, what covers the sky there: `sky_cover`. The very last says whether the eye is in a
 /// room: `shaders/estimate_inside.hlsl`.)
@@ -521,8 +663,8 @@ pub(super) struct Passes {
     parts: Vec<ID3D12PipelineState>,
     /// Created on first use when `ESTIMATE_SHARED` is active; failure here never breaks the other passes.
     raise_shared: OnceLock<Option<ID3D12PipelineState>>,
-    /// The same for [`OPEN`] and, behind them, [`SHINE`], [`COVER`], [`SIGHT`] and [`LEAN`].
-    open: [OnceLock<Option<ID3D12PipelineState>>; 13],
+    /// The same for [`OPEN`] and, behind them, [`SHINE`], [`COVER`], [`SIGHT`], [`LEAN`], [`Part::HoldGrains`] and [`Part::RaiseSharedFast`].
+    open: [OnceLock<Option<ID3D12PipelineState>>; 15],
     /// For a mirror's view, by the format of what is drawn into.
     mirror: Mutex<Vec<(u32, Option<ID3D12PipelineState>)>>,
     cells: ID3D12Resource,
@@ -559,8 +701,12 @@ pub(super) struct Estimate {
     pub(super) sight: AtomicBool,
     /// See [`guards_the_sky`].
     pub(super) guard: AtomicBool,
+    /// See [`shades_the_sky`].
+    pub(super) shade: AtomicBool,
     /// See [`tells_once`].
     pub(super) once: AtomicBool,
+    /// See [`holds_grains`].
+    pub(super) grains: AtomicBool,
     /// See [`gathers_half`].
     pub(super) half: AtomicBool,
     /// How many times half of the points were gathered.
@@ -569,6 +715,12 @@ pub(super) struct Estimate {
     pub(super) lamps_whole: AtomicBool,
     /// What lies over each place ([`super::cover`]).
     pub(super) cover: Cover,
+    /// The points gathered in less time ([`super::estimate_quick`]).
+    pub(super) quick: Quick,
+    /// The same from cells in two levels ([`super::estimate_hier`]).
+    pub(super) hier: Hier,
+    /// See [`raises_fast`].
+    pub(super) raise_fast: AtomicBool,
     passes: OnceLock<Option<Passes>>,
     colours: Mutex<Option<Colours>>,
     /// The roles somebody followed already (for the log).
@@ -588,10 +740,15 @@ impl Default for Estimate {
             shine: AtomicBool::new(holds_shine(rays)),
             sight: AtomicBool::new(knows_by_sight(rays)),
             guard: AtomicBool::new(guards_the_sky(rays)),
+            shade: AtomicBool::new(shades_the_sky(rays)),
             once: AtomicBool::new(tells_once(rays)),
+            grains: AtomicBool::new(holds_grains(rays)),
             half: AtomicBool::new(gathers_half(rays)),
             halves: AtomicU32::new(0),
             cover: Cover::new(rays),
+            quick: Quick::new(rays),
+            hier: Hier::new(rays),
+            raise_fast: AtomicBool::new(raises_fast(rays)),
             passes: OnceLock::new(),
             colours: Mutex::default(),
             said: AtomicU32::new(0),
@@ -608,7 +765,7 @@ fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
     D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() }
 }
 
-pub(super) fn compute_pso(device: &ID3D12Device, signature: &ID3D12RootSignature, bytes: &[u8]) -> Result<ID3D12PipelineState, String> {
+pub(in crate::render) fn compute_pso(device: &ID3D12Device, signature: &ID3D12RootSignature, bytes: &[u8]) -> Result<ID3D12PipelineState, String> {
     // SAFETY: plain creation; a program of ours, whose root signature stands in it.
     unsafe {
         let mut desc =
@@ -647,15 +804,20 @@ impl Passes {
             .as_ref()
     }
 
-    /// One of [`OPEN`], [`SHINE`], [`COVER`], [`SIGHT`] or [`LEAN`], built once on first use; `None` if it was never compiled or the driver refuses it.
+    /// One of [`OPEN`], [`SHINE`], [`COVER`], [`SIGHT`], [`LEAN`], [`Part::HoldGrains`] or [`Part::RaiseSharedFast`], built once on first use; `None` if it was never compiled or the driver
+    /// refuses it.
     fn open(&self, device: &ID3D12Device, part: Part) -> Option<&ID3D12PipelineState> {
-        let n = OPEN.iter().chain(&SHINE).chain(&COVER).chain(&SIGHT).chain(&LEAN).position(|&one| one as usize == part as usize)?;
+        let n = OPEN.iter().chain(&SHINE).chain(&COVER).chain(&SIGHT).chain(&LEAN).chain(&[Part::HoldGrains, Part::RaiseSharedFast]).position(|&one| one as usize == part as usize)?;
         let code = match n.checked_sub(OPEN.len()) {
             None => CODE_OPEN[n],
             Some(shine) if shine < SHINE.len() => CODE_SHINE[shine],
             Some(cover) if cover < SHINE.len() + COVER.len() => CODE_COVER[cover - SHINE.len()],
             Some(sight) if sight < SHINE.len() + COVER.len() + SIGHT.len() => CODE_SIGHT[sight - SHINE.len() - COVER.len()],
-            Some(lean) => CODE_LEAN[lean - SHINE.len() - COVER.len() - SIGHT.len()],
+            Some(lean) => match lean - SHINE.len() - COVER.len() - SIGHT.len() {
+                lean if lean < LEAN.len() => CODE_LEAN[lean],
+                lean if lean == LEAN.len() => CODE_GRAINS,
+                _ => CODE_RAISE_FAST,
+            },
         };
         self.open[n]
             .get_or_init(|| {
@@ -827,10 +989,20 @@ impl Recorder {
         self.r.estimate.open.load(Relaxed) && REFLECT_SKY.works() && self.has(&OPEN)
     }
 
+    /// Whether full [`SKY_LIGHT`] or [`REFLECT_SKY`] keeps the engine's own light at full open-sky strength.
+    fn keeps_full_sky(&self) -> bool {
+        self.tells_the_sky() || self.r.estimate.sky.load(Relaxed) && SKY_LIGHT.works() && self.has(&[Part::RaiseOpen])
+    }
+
+    /// Whether [`SKY_SHADE`] is active just now (cover-guarded, hemisphere-weighted open-sky shade without `REFLECT_SKY`).
+    fn shades_the_sky(&self) -> bool {
+        self.r.estimate.shade.load(Relaxed) && SKY_SHADE.works() && self.has(&[Part::RaiseOpen]) && self.has(&COVER)
+    }
+
     /// Whether the engine's own light stays where it is brighter, just now. What tells the sky from rooms brings it with it: the engine blends its light into what we
     /// wrote the frame before, so with ours over all of it there would be no sky left to tell.
     fn keeps_the_sky(&self) -> bool {
-        self.tells_the_sky() || self.r.estimate.sky.load(Relaxed) && SKY_LIGHT.works() && self.has(&[Part::RaiseOpen])
+        self.keeps_full_sky() || self.shades_the_sky()
     }
 
     /// Whether what faces the eye gets some of the light from behind it, just now.
@@ -838,9 +1010,9 @@ impl Recorder {
         self.r.estimate.behind.load(Relaxed) && LIGHT_BEHIND.works()
     }
 
-    /// Whether the sky's part is held down under a cover, just now: only where something keeps or reflects the sky.
+    /// Whether the sky's part is held down under a cover, just now: only where something keeps or reflects the sky (always on for [`SKY_SHADE`]).
     fn guards_the_sky(&self) -> bool {
-        self.r.estimate.guard.load(Relaxed) && SKY_GUARD.works() && self.keeps_the_sky() && self.has(&COVER)
+        self.r.estimate.guard.load(Relaxed) && SKY_GUARD.works() && self.keeps_the_sky() && self.has(&COVER) || self.shades_the_sky()
     }
 
     /// Whether these of [`OPEN`] or [`SHINE`] can run.
@@ -876,12 +1048,77 @@ impl Recorder {
                 None => None,
             };
             let image = image.filter(|i| pc_format(i.tex.title.format) == history_rest::ANSWERS_FORMAT && !i.tex.title.volume());
-            let there = image.is_some() && self.passes().is_some();
-            if let Some(image) = image.filter(|_| there) {
-                self.run_passes(list, &image, image.slot, [0.0; 2], [0; 2], &[(Part::Nothing, image.size().map(|s| s.div_ceil(8)), 1)]);
-            }
+            let there = if let Some(image) = image {
+                let uav_is_unorm = image.words.is_none_or(|w| w[0] == 0 || pc_format(w[0]) == history_rest::ANSWERS_FORMAT);
+                if uav_is_unorm && self.r.views.has_plain(image.slot) {
+                    // (`barrier(list, false)` only syncs `COMPUTE_SHADING`, not `CLEAR_UNORDERED_ACCESS_VIEW`; `barrier(list, true)` syncs both sides.)
+                    // Hardware UAV clear avoids initializing `Passes::new` (12 compute PSOs + ~7 MiB buffers) mid-play when rays are on.
+                    barrier(list, true);
+                    let ok = self.r.views.clear_float(list, image.slot, &image.tex.resource, [0.0; 4]);
+                    if ok {
+                        barrier(list, true);
+                        self.waits_for_ours();
+                    }
+                    ok
+                } else if self.passes().is_some() {
+                    self.run_passes(list, &image, image.slot, [0.0; 2], [0; 2], &[(Part::Nothing, image.size().map(|s| s.div_ceil(8)), 1)]);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             history_rest::counts(there);
             there
+        }
+    }
+
+    /// Without rays, in place of the far lights' five shadow passes ([`far_lit`]): fills the mask at table 1, entry 10 with 255 on [`far_lit::Step::First`],
+    /// and leaves out the other four in the same frame on this thread. `false` if the mask was not found or could not be filled (the title's program runs).
+    /// Unlike [`Self::run_passes`], `ClearUnorderedAccessViewUint` touches neither pipeline nor root signature, so nothing has to be forgotten.
+    ///
+    /// # Safety
+    /// As [`Self::was_hidden_nowhere`]: behind [`Recorder::arguments`] and the barriers in front of the dispatch, on the context's thread.
+    pub(super) unsafe fn far_is_lit(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, step: far_lit::Step) -> bool {
+        let frame = self.r.space.frames();
+        match step {
+            far_lit::Step::First => {
+                // SAFETY: the caller's.
+                let filled = unsafe {
+                    let image = match pipe.roots(self.ctx) {
+                        Some(roots) => self.seen(1, &roots, far_lit::MASK),
+                        None => None,
+                    };
+                    let image = image.filter(|i| {
+                        pc_format(i.tex.title.format) == far_lit::MASK_FORMAT && !i.tex.title.volume() && self.r.views.has_plain(i.slot)
+                    });
+                    if let Some(image) = image {
+                        // (`barrier(list, false)` only syncs `COMPUTE_SHADING`, not `CLEAR_UNORDERED_ACCESS_VIEW`; `barrier(list, true)` syncs both sides.)
+                        barrier(list, true);
+                        let ok = self.r.views.fill(list, image.slot, &image.tex.resource, far_lit::LIT);
+                        if ok {
+                            barrier(list, true);
+                            self.waits_for_ours();
+                        }
+                        ok
+                    } else {
+                        false
+                    }
+                };
+                if filled {
+                    far_lit::note_filled(frame);
+                }
+                far_lit::counts(filled);
+                filled
+            }
+            far_lit::Step::Later | far_lit::Step::Depth => {
+                let ok = far_lit::was_filled(frame);
+                if ok {
+                    far_lit::counts(true);
+                }
+                ok
+            }
         }
     }
 
@@ -892,7 +1129,22 @@ impl Recorder {
         // (The last is for `raise_open` alone.)
         let behind = if self.makes_up_behind() { BEHIND } else { 0.0 };
         // (The fifth is bits for `reflect_open` and `raise_open`; nothing else that runs from here reads it.)
-        let bits = if self.guards_the_sky() { GUARDS } else { 0 };
+        let raise_open = parts.iter().any(|one| one.0 == Part::RaiseOpen);
+        let gather_rested = raise_open && self.hashes()[0] == Some(super::super::gather_rest::MIXES) && super::super::gather_rest::rests();
+        let shade_only = raise_open && !self.keeps_full_sky() && self.shades_the_sky();
+        let guards = self.guards_the_sky();
+        let bits = if shade_only {
+            SKY_SHADE_COUNTS[0].fetch_add(1, Relaxed);
+            if gather_rested {
+                SKY_SHADE_COUNTS[1].fetch_add(1, Relaxed);
+            }
+            shade_guard_bits(gather_rested)
+        } else {
+            if guards && raise_open && gather_rested {
+                crate::engine::gather_rest::note_sky_guard_held();
+            }
+            guard_bits(guards, raise_open, gather_rested)
+        };
         // (Or for `gather_half`, whose turn it is: counted by itself, for the engine's program may rest in every other frame.)
         let halves = parts.iter().any(|one| one.0 == Part::GatherHalf);
         let bits = if halves && self.r.estimate.halves.fetch_add(1, Relaxed) & 1 != 0 { bits | OTHER_HALF } else { bits };
@@ -915,7 +1167,7 @@ impl Recorder {
                         Some(pso) => pso,
                         None => continue,
                     },
-                    Part::OpenSky | Part::SkyMeter | Part::ReflectOpen | Part::RaiseOpen | Part::TellRooms | Part::HoldShine | Part::SkyCover | Part::SkyCoverWide | Part::TellInside | Part::HoldInside | Part::TellPicture | Part::HoldShineOnce | Part::GatherHalf => match p.open(&self.r.device, part) {
+                    Part::OpenSky | Part::SkyMeter | Part::ReflectOpen | Part::RaiseOpen | Part::TellRooms | Part::HoldShine | Part::SkyCover | Part::SkyCoverWide | Part::TellInside | Part::HoldInside | Part::TellPicture | Part::HoldShineOnce | Part::GatherHalf | Part::HoldGrains | Part::RaiseSharedFast => match p.open(&self.r.device, part) {
                         Some(pso) => pso,
                         None => continue,
                     },
@@ -943,6 +1195,39 @@ impl Recorder {
         }
     }
 
+    /// Whether the light may be written by the program that leaves the sky's pixels out ([`ESTIMATE_RAISE_FAST`]): only behind the one of the engine's that is
+    /// known to have set those to nought ([`super::super::gather_rest::MIXES`], at rest too). Of the others of [`Role::Resolves`] nobody has read it.
+    fn raises_fast_here(&self) -> bool {
+        self.r.estimate.raise_fast.load(Relaxed)
+            && ESTIMATE_RAISE_FAST.works()
+            && self.hashes()[0] == Some(super::super::gather_rest::MIXES)
+            && self.has(&[Part::RaiseSharedFast])
+    }
+
+    /// Whether our own estimate overwrites the diffuse light written by [`super::super::gather_rest::MIXES`] unread on every non-sky pixel in this frame:
+    /// ray tracing is off, the estimate is active (not neutral), the sky's own light is not kept, its pipelines are ready, and both [`Role::Keeps`] and
+    /// [`Role::Resolves`] have already populated the cells and points.
+    pub(in crate::render) fn estimate_overwrites_diffuse(&self) -> bool {
+        const READY: u32 = (1 << Role::Keeps as u32) | (1 << Role::Resolves as u32);
+        let wanted = Wanted::now();
+        estimate_overwrites(
+            self.r.estimate.without_rays.load(Relaxed),
+            wanted.share,
+            wanted.neutral,
+            self.keeps_the_sky(),
+            self.r.estimate.said.load(Relaxed) & READY == READY,
+            self.passes().is_some(),
+        )
+    }
+
+    /// Whether the points our own light is gathered at rest in this frame ([`ESTIMATE_REST`], `engine/gather_rest.rs`), behind the program of
+    /// [`Role::Resolves`]: those of a frame or two ago are used again. What is written from them goes by this frame's depth all the same, with the shade in
+    /// creases, and the light the surfaces send out is kept in every frame. Not where the engine's own light is told from ours.
+    fn our_points_rest(&self) -> bool {
+        use super::super::gather_rest::{MIXES, ours_rests};
+        ours_rests() && ESTIMATE_REST.on() && !self.keeps_the_sky() && self.hashes()[0] == Some(MIXES)
+    }
+
     /// Behind a dispatch of the engine's program of `role`, with nothing built for rays.
     ///
     /// # Safety
@@ -954,6 +1239,7 @@ impl Recorder {
         if over.is_none() && (role == Role::Misses || !wanted.follows(role)) {
             return;
         }
+
         // SAFETY: the caller's.
         unsafe {
             let Some(roots) = pipe.roots(self.ctx) else { return };
@@ -980,24 +1266,44 @@ impl Recorder {
                         return self.r.why("light estimate: no depth of the picture's size where the engine resolves its light");
                     };
                     let contrast = self.r.estimate.contrast.load(Relaxed) && ROOM_CONTRAST.works();
-                    let use_shared = (contrast || self.r.estimate.shared.load(Relaxed) && ESTIMATE_SHARED.works())
-                        && self.passes().is_some_and(|p| p.raise_shared(&self.r.device).is_some());
+                    // (Not in a cutscene: faces from near, and there is time.)
+                    let four = self.r.estimate.shared.load(Relaxed) && ESTIMATE_SHARED.works() && !crate::script_watch::cutscene_plays();
+                    let use_shared = (contrast || four) && self.passes().is_some_and(|p| p.raise_shared(&self.r.device).is_some());
                     // (With the contrast of rooms, too, where it is there: it holds a room's light as its lamp leaves the view, which `raise_shared` does not.)
-                    let sky = self.keeps_the_sky();
+                    let full_sky = self.keeps_full_sky();
+                    let shade_sky = !full_sky && self.shades_the_sky();
+                    let sky = full_sky || shade_sky;
                     let (raise, second) = if sky || (contrast || self.makes_up_behind()) && self.has(&[Part::RaiseOpen]) {
-                        ((Part::RaiseOpen, groups, 1), sky)
+                        ((Part::RaiseOpen, groups, 1), resolve_sky_other(full_sky, shade_sky, sky_shade_strength()))
+                    } else if use_shared && self.raises_fast_here() {
+                        ((Part::RaiseSharedFast, size.map(|s| s.div_ceil(16)), 1), if contrast { 1.0 } else { 0.0 })
                     } else if use_shared {
-                        ((Part::RaiseShared, size.map(|s| s.div_ceil(16)), 1), contrast)
+                        ((Part::RaiseShared, size.map(|s| s.div_ceil(16)), 1), if contrast { 1.0 } else { 0.0 })
                     } else {
-                        ((Part::Raise, groups, 1), false)
+                        ((Part::Raise, groups, 1), 0.0)
                     };
                     // (The engine's own light tells where the sky is seen from; `raise` writes over it.)
-                    let half = self.r.estimate.half.load(Relaxed) && ESTIMATE_HALF.works() && self.has(&[Part::GatherHalf]);
+                    // (Half of the points keep the light of the frame before, so not where that is another place's.)
+                    let halves = self.r.estimate.half.load(Relaxed) && ESTIMATE_HALF.works();
+                    let half = halves && crate::engine::gather_rest::our_light_goes_on() && self.has(&[Part::GatherHalf]);
                     let (parts, len) = resolve_parts(half, self.tells_the_sky(), self.guards_the_sky(), raise);
+                    // (Whose turn it is of the two halves is counted in the same place, whoever gathers.)
+                    let turn = half.then(|| if self.r.estimate.halves.load(Relaxed) & 1 != 0 { OTHER_HALF } else { 0 });
+                    let rest = self.our_points_rest();
+                    let quick = !rest && (self.gather_hier(list, depth.slot, image.slot, size, turn) || self.gather_quickly(list, depth.slot, image.slot, size, turn));
+                    if quick && half {
+                        self.r.estimate.halves.fetch_add(1, Relaxed);
+                    }
+                    // (At rest: where the cells are, for the keep of this frame, and the light itself.)
+                    let at_rest = [parts[0], parts[len - 1]];
+                    let parts = if rest { &at_rest[..] } else { &parts[if quick { GATHERED.len() } else { 0 }..len] };
                     // (The second number: see `raise_shared` and `raise_open`. `raise` and what gathers do not read it.)
-                    self.run_passes(list, &image, depth.slot, [wanted.share, if second { 1.0 } else { 0.0 }], size, &parts[..len]);
+                    self.run_passes(list, &image, depth.slot, [wanted.share, second], size, parts);
                 }
-                Role::Keeps => self.run_passes(list, &image, image.slot, [wanted.share, 0.0], size, &[(Part::Keep, [64, 36], 1), (Part::Mean, [1, 1], 1)]),
+                Role::Keeps => {
+                    self.run_passes(list, &image, image.slot, [wanted.share, 0.0], size, &[(Part::Keep, [64, 36], 1), (Part::Mean, [1, 1], 1)]);
+                    self.make_coarse(list, image.slot, size);
+                }
                 Role::Air | Role::Transparent => {
                     let most = if role == Role::Air { wanted.air } else { 1.0 };
                     self.hold_down(list, &image, wanted.share, most);
@@ -1012,9 +1318,13 @@ impl Recorder {
                     };
                     match (over, depth) {
                         (Over::Sky(how), Some(depth)) => {
-                            // (How bright the sky is that comes in is asked of the first layer alone, which is the opaque one.)
-                            let parts = [(Part::SkyMeter, [1, 1], 1), (Part::ReflectOpen, groups, 1)];
-                            self.run_passes(list, &image, depth.slot, [ROOM_REFLECTED, how as f32], depth.size(), &parts[usize::from(layer != OPAQUE)..]);
+                            // (How bright the sky is that comes in is asked of the first layer alone, on traced reflection frames; at rest `points[SKY_SAID].x` keeps the last traced frame's value.)
+                            let mirror_rests = super::super::mirror_rest::rests();
+                            if layer == OPAQUE && mirror_rests {
+                                crate::engine::gather_rest::note_sky_meter_kept();
+                            }
+                            let (parts, len) = sky_miss_parts(layer, groups, mirror_rests);
+                            self.run_passes(list, &image, depth.slot, [ROOM_REFLECTED, how as f32], depth.size(), &parts[..len]);
                         }
                         // Without it nobody can say what the sky reaches: nothing, as without all this.
                         (Over::Sky(_), None) => {
@@ -1062,7 +1372,10 @@ impl Recorder {
             let sight = !cover && self.r.estimate.sight.load(Relaxed) && ROOM_BY_SIGHT.works() && self.has(&SIGHT) && self.has(&LEAN[..1]);
             // (Where the gather left every other point out just now, `XIAOHU_NATIVE_GI_HALF_GATHER_RAYLESS`, the others hold no light of this frame: the rooms
             // stay as the last frame told them that lit every point, one in eight.)
-            let (first, hold) = shine_parts(!crate::render::half_gather::left_out_just_now(), once, sight);
+            let whole = !crate::render::half_gather::left_out_just_now();
+            // (That goes on in such frames too: whether a point stands alone is asked of its own half of them.)
+            let grains = self.r.estimate.grains.load(Relaxed) && ROOM_GRAINS.works() && self.has(&[Part::TellPicture, Part::HoldGrains]);
+            let (first, hold) = shine_parts(whole, once, sight, grains);
             if !first.is_empty() {
                 self.run_passes(list, &probes, depth.slot, [share, 0.0], size, &first);
             }
@@ -1281,7 +1594,7 @@ mod over {
         assert_eq!(POINT_BYTES, (16 * 160 * 90 + 2 + CELLS + 1 + 2 * 160 * 90 + 1) * 16);
         assert!(text.contains(&format!("#define GUARDS {GUARDS}u")) && text.matches("(count & GUARDS) != 0").count() == 2);
         assert_eq!(NAMES[Part::SkyCover as usize], "light estimate: sky cover");
-        assert_eq!(NAMES.len(), Part::GatherHalf as usize + 1);
+        assert_eq!(NAMES.len(), Part::RaiseSharedFast as usize + 1);
     }
 
     #[test]
@@ -1304,7 +1617,7 @@ mod over {
     #[test]
     fn a_room_is_known_by_sight_only_when_asked_for() {
         let kinds = |rooms, once, sight| {
-            let (first, hold) = shine_parts(rooms, once, sight);
+            let (first, hold) = shine_parts(rooms, once, sight, false);
             (first.iter().map(|p| p.0).collect::<Vec<_>>(), hold)
         };
         assert_eq!(kinds(true, false, false), (vec![Part::TellRooms], Part::HoldShine));
@@ -1325,6 +1638,27 @@ mod over {
     }
 
     #[test]
+    fn single_points_of_a_sky_are_held_only_when_asked_for() {
+        let kinds = |once, sight| {
+            let (first, hold) = shine_parts(true, once, sight, true);
+            (first.iter().map(|p| p.0).collect::<Vec<_>>(), hold)
+        };
+        // Its program asks once what the picture is like, whatever that part's own switch says; where a room is known by sight that one's goes first.
+        for once in [false, true] {
+            assert_eq!(kinds(once, false), (vec![Part::TellRooms, Part::TellPicture], Part::HoldGrains));
+            assert_eq!(kinds(once, true).1, Part::HoldInside);
+        }
+        // Where the gather left every other point out, too, and then the rooms stay as the last whole frame told them.
+        assert_eq!(shine_parts(false, false, false, true), (vec![(Part::TellPicture, [1, 1], 1)], Part::HoldGrains));
+        assert_eq!(NAMES[Part::HoldGrains as usize], "light estimate: hold shine, grains");
+        // (Without that word the programs that are there are made from the same text as before, and what they pass over stands in both forms.)
+        let text = include_str!("../../shaders/estimate_shine.hlsl");
+        assert_eq!((text.matches("#ifdef GRAINS").count(), text.matches("    if (has <= 0.02) return;").count()), (3, 1));
+        let grains = include_str!("../../shaders/estimate_grains.hlsl");
+        assert!(grains.find("#define GRAINS\n").unwrap() < grains.find("#include \"estimate_shine.hlsl\"").unwrap());
+    }
+
+    #[test]
     fn reflection_passes_skip_gather_more_only_when_switched_on() {
         let groups = [20, 11];
         let of = |gathers, skip| {
@@ -1335,5 +1669,122 @@ mod over {
         assert_eq!(of(true, true), [Part::Place, Part::Gather, Part::Reflect]);
         assert_eq!(of(false, false), [Part::Reflect]);
         assert_eq!(of(false, true), [Part::Reflect]);
+    }
+
+    #[test]
+    fn sky_meter_is_skipped_on_rested_reflection_frames_and_keeps_its_slot() {
+        let groups = [93, 52];
+        let of = |layer, mirror_rests| {
+            let (parts, len) = sky_miss_parts(layer, groups, mirror_rests);
+            parts[..len].iter().map(|p| p.0).collect::<Vec<_>>()
+        };
+        assert_eq!(of(OPAQUE, false), [Part::SkyMeter, Part::ReflectOpen]);
+        assert_eq!(of(OPAQUE, true), [Part::ReflectOpen]);
+        assert_eq!(of(SEEN_THROUGH, false), [Part::ReflectOpen]);
+        assert_eq!(of(SEEN_THROUGH, true), [Part::ReflectOpen]);
+        // Only `sky_meter` writes `points[SKY_SAID].x`; `open_sky` writes `.w` alone, so skipping `sky_meter` preserves `.x` across rested frames.
+        let text = include_str!("../../shaders/estimate_open.hlsl");
+        assert_eq!(text.matches("points[SKY_SAID].x = ").count(), 1);
+        assert_eq!(text.matches("points[SKY_SAID].w = ").count(), 1);
+    }
+
+    #[test]
+    fn sky_guard_omits_blend_attenuation_on_rested_gather_frames_to_keep_fixed_point() {
+        assert_eq!(guard_bits(false, true, false), 0);
+        assert_eq!(guard_bits(false, false, false), 0);
+        assert_eq!(guard_bits(true, true, false), GUARDS);
+        assert_eq!(guard_bits(true, true, true), 0);
+        // `ReflectOpen` does not feed back into `34fb51b8` and always keeps `GUARDS`.
+        assert_eq!(guard_bits(true, false, true), GUARDS);
+        assert_eq!(guard_bits(true, false, false), GUARDS);
+
+        // Steady-state check against `estimate_open.hlsl` (`BLEND = 0.04`, `OPEN_KEPT = 0.8`, `GUARD = 0.9`):
+        // skipping `GUARDS` on rested frames holds the exact fixed point `share` for every rest cadence `k`.
+        const BLEND: f64 = 0.04;
+        const OPEN_KEPT: f64 = 0.8;
+        const GUARD: f64 = 0.9;
+        for covered in [0.0f64, 0.5, 1.0] {
+            let share = OPEN_KEPT * (1.0 - GUARD * covered);
+            let factor = share / (BLEND + (1.0 - BLEND) * share);
+            for k in [1usize, 2, 3, 5] {
+                let mut fixed = share;
+                let mut drifted = share;
+                for frame in 0..4000 {
+                    let traced = frame % k == 0;
+                    fixed = if traced { (1.0 - BLEND) * fixed + BLEND } else { fixed };
+                    if guard_bits(true, true, !traced) != 0 {
+                        fixed *= factor;
+                    }
+                    drifted = (if traced { (1.0 - BLEND) * drifted + BLEND } else { drifted }) * factor;
+                }
+                assert!((fixed - share).abs() < 1e-4, "covered={covered}, k={k}: fixed={fixed}, share={share}");
+                if k > 1 {
+                    assert!(drifted < share * 0.9, "covered={covered}, k={k}: unfixed would drift to {drifted} vs {share}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sky_shade_strength_bits_and_fixed_point() {
+        // Strength switch parses finite values clamped to [0, 1] and defaults to 0.35.
+        assert_eq!(parse_sky_shade_strength(None), SKY_SHADE_DEFAULT);
+        assert_eq!(parse_sky_shade_strength(Some("")), SKY_SHADE_DEFAULT);
+        assert_eq!(parse_sky_shade_strength(Some("abc")), SKY_SHADE_DEFAULT);
+        assert_eq!(parse_sky_shade_strength(Some("NaN")), SKY_SHADE_DEFAULT);
+        assert_eq!(parse_sky_shade_strength(Some("inf")), SKY_SHADE_DEFAULT);
+        assert_eq!(parse_sky_shade_strength(Some("-0.2")), 0.0);
+        assert_eq!(parse_sky_shade_strength(Some("0")), 0.0);
+        assert_eq!(parse_sky_shade_strength(Some(" 0.25 ")), 0.25);
+        assert_eq!(parse_sky_shade_strength(Some("1.5")), 1.0);
+        assert_eq!(resolve_sky_other(false, false, 0.35), 0.0);
+        assert_eq!(resolve_sky_other(true, false, 0.35), 1.0);
+        assert_eq!(resolve_sky_other(true, true, 0.35), 1.0);
+        assert_eq!(resolve_sky_other(false, true, 0.35), 0.35);
+        assert_eq!(resolve_sky_other(false, true, 0.0), 0.0);
+
+        // Count flag bits are pairwise disjoint and match `shaders/estimate_open.hlsl`.
+        let flags = [GUARDS, OTHER_HALF, SHADE_GUARDED, RESTED_SKY];
+        for i in 0..flags.len() {
+            assert!(flags[i].is_power_of_two());
+            for j in (i + 1)..flags.len() {
+                assert_eq!(flags[i] & flags[j], 0);
+            }
+        }
+        assert_eq!(shade_guard_bits(false), GUARDS | SHADE_GUARDED);
+        assert_eq!(shade_guard_bits(true), GUARDS | SHADE_GUARDED | RESTED_SKY);
+        let text = include_str!("../../shaders/estimate_open.hlsl");
+        assert!(text.contains(&format!("#define SHADE_GUARDED {SHADE_GUARDED}u")));
+        assert!(text.contains(&format!("#define RESTED_SKY {RESTED_SKY}u")));
+        assert!(text.contains("if (df <= 0.5) continue;"));
+        assert!(text.contains("if (wall ? z_here < foot.z - near_slack : abs(z_here - foot.z) > near_slack) return -1.0;"));
+        assert_eq!(format_sky_shade_line(0, 0, 0.35), None);
+        assert_eq!(
+            format_sky_shade_line(300, 120, 0.35).as_deref(),
+            Some("sky shade without rays: 300 frames (120 on rested gather) at strength 0.35 (XIAOHU_NATIVE_SKY_SHADE_STRENGTH)")
+        );
+
+        // Steady-state check: `SKY_SHADE` holds exact fixed point `share = strength * hemi * (1 - cov)` for every rest cadence `k`,
+        // and drops to exact 0.0 under full cover (`cov = 1`) or downward ceilings (`hemi = 0`) even on a fresh disoccluded pixel.
+        const BLEND: f64 = 0.04;
+        for strength in [0.2f64, 0.35, 0.6] {
+            for hemi in [0.0f64, 0.55, 1.0] {
+                for cov in [0.0f64, 0.5, 1.0] {
+                    let share = strength * hemi * (1.0 - cov);
+                    let factor = share / (BLEND + (1.0 - BLEND) * share);
+                    if cov == 1.0 || hemi == 0.0 {
+                        assert_eq!(factor, 0.0);
+                    }
+                    for k in [1usize, 2, 3, 5] {
+                        let mut val = 1.0f64;
+                        for frame in 0..4000 {
+                            let traced = frame % k == 0;
+                            val = if traced { ((1.0 - BLEND) * val + BLEND) * factor } else if share <= 0.0 { 0.0 } else { val };
+                        }
+                        assert!((val - share).abs() < 1e-4, "strength={strength}, hemi={hemi}, cov={cov}, k={k}: val={val} vs {share}");
+                    }
+                }
+            }
+        }
     }
 }

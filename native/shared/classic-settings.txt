@@ -54,7 +54,7 @@ fov_third_on_foot | mapped | fov_third_on_foot | set third_person_fov | 80;85;90
 fov_third_vehicle | mapped | fov_third_vehicle | set third_person_vehicle_fov | 80;85;90;95;100;105;110;115;120 |
 fov_first_on_foot | mapped | fov_first_on_foot | set first_person_fov | 80;85;90;95;100;105;110;115;120 |
 fov_first_vehicle | mapped | fov_first_vehicle | set first_person_vehicle_fov | 80;85;90;95;100;105;110;115;120 |
-weather | mapped | weather XIAOHU_WEATHER VICTORY_WEATHER | set weather + var XIAOHU_NATIVE_WEATHER_FIX | game,off,0;story,chapters,1=game;varied,classic,2 + game,off,0=0;story,chapters,1=1;varied,classic,2=0 |
+weather | mapped | weather XIAOHU_WEATHER VICTORY_WEATHER | set weather + var XIAOHU_NATIVE_WEATHER_FIX | game,off,0;story,chapters,1=game;varied,classic,2 + game,off,0=default;story,chapters,1=1;varied,classic,2=0 |
 vignette | mapped | vignette | set vignette + set aim_vignette | @switch |
 screen_gradient | mapped | screen_gradient | set dark_edges | @switch |
 film_grain | classic | film_grain | | |

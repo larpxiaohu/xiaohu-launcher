@@ -11,7 +11,7 @@
 //!
 //! Which passes these are and what they keep is taken over from another project (`native/NOTICE.md`).
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -21,6 +21,7 @@ use super::rays;
 use super::recorder::Recorder;
 use super::stand_in::{Place, StandIn, Wants};
 use super::textures::Tex;
+use crate::engine::parts::{ESTIMATE_REST, PROBES_SLOW, REST_LEAN};
 
 /// What becomes of a pass in a frame at rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,35 +49,60 @@ const LEFT_OUT: [u64; 14] = [
     0x2dc3_64df_5d32_78b8,
     0x940c_2635_dc13_12f4,
 ];
+/// Without ray tracing this is not recorded either: CS_ScreenProbes_PrefilterRadianceMips, which only the two that gather read. (Not the picture's depth made
+/// small, 0xaf70_2fa3_ced4_e6be: who reads that was looked up in one frame alone, and water or smoke would go by an old one.)
+const LEFT_OUT_WITHOUT_RAYS: [u64; 1] = [0x17e7_3620_4a05_a105];
 /// CS_ScreenProbes_RadianceSpatialFilter.
 const FILTERS: u64 = 0x8cb2_7ccf_2d50_c606;
 /// CS_ScreenProbes_TemporalResolve.
-const MIXES: u64 = 0x34fb_51b8_a031_2e82;
+pub(super) const MIXES: u64 = 0x34fb_51b8_a031_2e82;
 
 /// In the filter's tables: what the last frame left, and where this one's goes that the next one reads: buffers and pictures.
 const BYTES: [[Place; 2]; 4] = [[(1, 2), (1, 10)], [(1, 0), (1, 11)], [(1, 1), (1, 12)], [(1, 4), (0, 35)]];
 const PICTURES: [[Place; 2]; 2] = [[(1, 7), (1, 13)], [(1, 9), (1, 6)]];
 
 const PROGRAM: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82.rested.dxil");
-/// As `native/shaders/replace/34fb51b8a0312e82.compute.tabled` has them.
-static AGAIN: StandIn = StandIn::new(
-    "the light the rays gather",
-    PROGRAM,
-    Wants {
-        constants: &[(1, 28), (0, 120), (0, 123), (1, 27)],
-        raw: &[(1, 0), (0, 38), (0, 23)],
-        read: &[
-            (1, 5), (1, 9), (1, 13), (0, 80), (1, 7), (1, 14), (0, 56), (0, 58), (0, 65), (0, 86), (1, 1), (1, 2), (1, 3), (1, 4), (1, 6), (1, 8), (1, 10), (1, 11),
-            (1, 12), (1, 15),
-        ],
-        written: &[(1, 20), (1, 21), (1, 16), (1, 18), (1, 17), (1, 19), (1, 24), (1, 25)],
-        shifts: 6,
-        table_1: Some(5),
-    },
-);
+/// What [`MIXES`] is given, as `native/shaders/replace/34fb51b8a0312e82.compute.tabled` has it. ([`super::young_light`] stands in for it too.)
+pub(super) const MIXING_WANTS: Wants = Wants {
+    constants: &[(1, 28), (0, 120), (0, 123), (1, 27)],
+    raw: &[(1, 0), (0, 38), (0, 23)],
+    read: &[
+        (1, 5), (1, 9), (1, 13), (0, 80), (1, 7), (1, 14), (0, 56), (0, 58), (0, 65), (0, 86), (1, 1), (1, 2), (1, 3), (1, 4), (1, 6), (1, 8), (1, 10), (1, 11),
+        (1, 12), (1, 15),
+    ],
+    written: &[(1, 20), (1, 21), (1, 16), (1, 18), (1, 17), (1, 19), (1, 24), (1, 25)],
+    shifts: 6,
+    table_1: Some(5),
+};
+static AGAIN: StandIn = StandIn::new("the light the rays gather", PROGRAM, MIXING_WANTS);
+const PROGRAM_LEAN: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82.rested.lean.dxil");
+static AGAIN_LEAN: StandIn = StandIn::new("the lean light the rays gather", PROGRAM_LEAN, MIXING_WANTS);
+
+/// An empty `.dxil` beside the source means the lean program has not been compiled yet; `StandIn::of` would otherwise hand it to a worker thread and fail.
+fn lean_refuses(program: &[u8]) -> Option<&'static str> {
+    program.is_empty().then_some("shaders/programs/34fb51b8a0312e82.rested.lean.dxil was never compiled")
+}
+
+fn lean_is_there() -> bool {
+    static THERE: OnceLock<bool> = OnceLock::new();
+    *THERE.get_or_init(|| {
+        if !REST_LEAN.wanted() {
+            return false;
+        }
+        let why = lean_refuses(PROGRAM_LEAN);
+        match why {
+            Some(why) => REST_LEAN.is_not(why),
+            None => REST_LEAN.is_there("frames at rest run the lean program for the light around"),
+        }
+        why.is_none()
+    })
+}
 
 static ASKED: AtomicBool = AtomicBool::new(false);
 static RESTS: AtomicBool = AtomicBool::new(false);
+/// In the frame that is recorded next our own light without rays may rest as well ([`ours_rests`]).
+static OURS: AtomicBool = AtomicBool::new(false);
+
 /// The last whole frame's filter had everything where it can be handed on; something went wrong in a frame at rest.
 static HANDS_ON: AtomicBool = AtomicBool::new(false);
 static MISSED: Misses = Misses::new();
@@ -87,9 +113,17 @@ pub(crate) fn asks() {
 }
 
 /// The frame that is recorded next rests or not. (Said by the title's update before it has the frame recorded, as the title's own marks for these passes are.)
-pub(crate) fn frame(rests: bool) {
+pub(crate) fn frame(rests: bool, ours: bool) {
     RESTS.store(rests, Release);
+    OURS.store(ours, Release);
 }
+
+/// Whether the points of our own light without rays are not gathered anew in this frame. (The light itself is written in every frame, by its own depth: else
+/// the shade under whatever moves would be a frame old.)
+pub(super) fn ours_rests() -> bool {
+    OURS.load(Acquire)
+}
+
 
 /// Whether a frame could rest. (Ray Reconstruction makes its picture from the rays of every frame.)
 pub(crate) fn ready() -> bool {
@@ -102,7 +136,20 @@ pub(super) fn rests() -> bool {
 
 /// What a frame at rest does with the program of this sum, if it is one of these. (Nothing is, while nobody asks.)
 pub(super) fn of(hash: u64) -> Option<Rest> {
-    if ASKED.load(Relaxed) { known(hash) } else { None }
+    if !ASKED.load(Relaxed) {
+        return None;
+    }
+    known(hash).or_else(|| {
+        if !LEFT_OUT_WITHOUT_RAYS.contains(&hash) && !super::probes_shine::DEAD_AT_REST.contains(&hash) {
+            return None;
+        }
+        if super::light::rays() {
+            return None;
+        }
+        let by_estimate = LEFT_OUT_WITHOUT_RAYS.contains(&hash) && (ESTIMATE_REST.on() || PROBES_SLOW.on());
+        let by_shine = super::probes_shine::dead_at_rest(hash);
+        (by_estimate || by_shine).then_some(Rest::LeftOut)
+    })
 }
 
 fn known(hash: u64) -> Option<Rest> {
@@ -233,13 +280,17 @@ impl Recorder {
     /// # Safety
     /// As [`Recorder::dispatch`], behind [`Recorder::arguments`] and right before the dispatch itself.
     pub(super) unsafe fn lights_again(&mut self, list: &ID3D12GraphicsCommandList7, made: &Made, rests: bool) {
-        let ours = AGAIN.of(&self.shared().device, made);
+        let device = &self.shared().device;
+        let again = AGAIN.of(device, made);
+        let lean = lean_is_there().then(|| AGAIN_LEAN.of(device, made)).flatten();
+        let ours = if REST_LEAN.works() { lean.or(again) } else { again };
+
         if !rests {
             return;
         }
         match ours {
             Some(state) => {
-                // SAFETY: a list of ours with this signature set; the state lives as long as the renderer, for `AGAIN` holds it.
+                // SAFETY: a list of ours with this signature set; the state lives as long as the renderer, for `AGAIN` / `AGAIN_LEAN` holds it.
                 unsafe { list.SetPipelineState(&state) };
                 self.forget_pipeline();
             }
@@ -273,6 +324,8 @@ mod tests {
             assert_eq!(known(hash), None, "{hash:016x}");
         }
         assert_eq!(of(MIXES), None, "nobody asked");
+        // (The two that rest without rays alone are none of them.)
+        assert!(LEFT_OUT_WITHOUT_RAYS.iter().all(|&hash| known(hash).is_none() && of(hash).is_none()));
         assert!(!ready());
     }
 
@@ -286,5 +339,13 @@ mod tests {
     #[test]
     fn our_program_is_one() {
         assert!(PROGRAM.starts_with(b"DXBC") && u32::from_le_bytes(PROGRAM[24..28].try_into().unwrap()) as usize == PROGRAM.len());
+        assert!(lean_refuses(&[]).is_some());
+        assert!(lean_refuses(PROGRAM).is_none());
+        if !PROGRAM_LEAN.is_empty() {
+            assert!(
+                PROGRAM_LEAN.starts_with(b"DXBC")
+                    && u32::from_le_bytes(PROGRAM_LEAN[24..28].try_into().unwrap()) as usize == PROGRAM_LEAN.len()
+            );
+        }
     }
 }

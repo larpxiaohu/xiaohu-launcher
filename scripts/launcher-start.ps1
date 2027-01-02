@@ -14,11 +14,31 @@
 #   -CloseAfter <s>   tests only, as in launcher-gui.ps1: far off the screen
 param([int]$CloseAfter = 0)
 
-# The small window. $S: what both sides know. Repo, Off and Done come from here; Dispatcher, Box, Active, Closed and Shown from the window.
+# The small window. $S: what both sides know. Repo, Off and Done come from here; Dispatcher, Box, Active, Closed, Shown, Api, First and End from the window.
 $XiaohuStartFace = {
     param($S)
     try {
         $repo = [string]$S.Repo
+        # Windows' own word on which window is in front (First: the one at this moment, from which the launcher was started). Made without a compiler,
+        # which would cost Windows PowerShell half a second here. Before anything that leaves this window out: the launcher asks for it all the same.
+        try {
+            $made = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly((New-Object Reflection.AssemblyName 'XiaohuStartApi'), 'Run').DefineDynamicModule('XiaohuStartApi').DefineType('XiaohuStartApi', 'Public,Class')
+            foreach ($f in @('GetForegroundWindow', 'user32.dll', [IntPtr], @()), @('GetWindowThreadProcessId', 'user32.dll', [int], @([IntPtr], [int].MakeByRefType())), @('GetWindowTextW', 'user32.dll', [int], @([IntPtr], [Text.StringBuilder], [int])), @('GetConsoleWindow', 'kernel32.dll', [IntPtr], @()), @('GetAncestor', 'user32.dll', [IntPtr], @([IntPtr], [int])),
+                @('TerminateProcess', 'kernel32.dll', [bool], @([IntPtr], [int]))) {
+                $made.DefinePInvokeMethod($f[0], $f[1], 'Public,Static,PinvokeImpl', 'Standard', $f[2], [Type[]]$f[3], 'Winapi', 'Unicode').SetImplementationFlags('PreserveSig')
+            }
+            $api = $made.CreateType()
+            $S.First = $api::GetForegroundWindow()
+            $S.Api = $api
+            # And an end for a launcher that is closed and does not go (launcher-gui.ps1, where its window has closed): this program, ended with 0. For a
+            # clock of .NET's own, which needs no PowerShell and holds nothing up.
+            $last = New-Object Reflection.Emit.DynamicMethod('XiaohuStartEnd', [void], [Type[]]@([object]), $true)
+            $il = $last.GetILGenerator()
+            $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_M1); $il.Emit([Reflection.Emit.OpCodes]::Conv_I); $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_0)
+            $il.Emit([Reflection.Emit.OpCodes]::Call, [Reflection.MethodInfo]$api.GetMethod('TerminateProcess')); $il.Emit([Reflection.Emit.OpCodes]::Pop); $il.Emit([Reflection.Emit.OpCodes]::Ret)
+            $S.End = $last.CreateDelegate([Threading.TimerCallback])
+        } catch { }
+
         if ("$($env:XIAOHU_START_WINDOW)".Trim() -eq '0') { return }
 
         # Only before a launcher that takes it away again: beside an older one, after an update that broke off, it would stand there as long as that is open.
@@ -135,6 +155,52 @@ $XiaohuStartFace = {
         try { $window.Icon = [Windows.Media.Imaging.BitmapFrame]::Create([Uri][IO.Path]::Combine($repo, 'assets\xiaohu.ico'), 'None', 'OnLoad') } catch { }
         if ($S.Off) { $window.WindowStartupLocation = 'Manual'; $window.Left = -30000; $window.Top = -30000; $window.ShowActivated = $false; $window.ShowInTaskbar = $false }
 
+        # It comes up in front, also where Windows does not give it the focus: the black window of Xiaohu-Launcher.cmd has that, and may itself come up
+        # later than this one (Windows Terminal). So in the first seconds it goes in front of that one again, and of no other.
+        $isConsole = {
+            param([IntPtr]$At)
+            if (-not $S.Api -or $At -eq [IntPtr]::Zero) { return $false }
+            $api = $S.Api
+            $black = $api::GetConsoleWindow()
+            if ($black -ne [IntPtr]::Zero -and $At -in $black, $api::GetAncestor($black, 3)) { return $true }
+            # (Not by WT_SESSION: a start by double click is handed to Windows Terminal later, and has no such variable.)
+            try {
+                $of = 0; [void]$api::GetWindowThreadProcessId($At, [ref]$of)
+                if ($of -gt 0) {
+                    $p = [Diagnostics.Process]::GetProcessById($of)
+                    try {
+                        if ($p.ProcessName -ieq 'WindowsTerminal') {
+                            $sb = New-Object Text.StringBuilder 256
+                            [void]$api::GetWindowTextW($At, $sb, $sb.Capacity)
+                            if ($sb.ToString() -like '*Xiaohu Launcher*') { return $true }
+                        }
+                    } finally { $p.Dispose() }
+                }
+            } catch { }
+            return $false
+        }
+        $mayFront = {
+            if (-not $S.Api) { return $true }
+            try {
+                $at = $S.Api::GetForegroundWindow()
+                if ($at -eq [IntPtr]::Zero -or $at -eq $S.First) { return $true }
+                $of = 0; [void]$S.Api::GetWindowThreadProcessId($at, [ref]$of)
+                if ($of -eq $PID) { return $true }
+                # (Windows' own: the folder, the Start menu or the search it was started from. The latter two close, and First with them.)
+                $p = [Diagnostics.Process]::GetProcessById($of)
+                try { if ($p.ProcessName -in 'explorer', 'StartMenuExperienceHost', 'SearchHost', 'SearchApp', 'SearchUI', 'ShellExperienceHost') { return $true } } finally { $p.Dispose() }
+                return (& $isConsole $at)
+            } catch { return $false }
+        }
+        $front = { if (-not $S.Off -and "$($window.WindowState)" -ne 'Minimized') { $window.Topmost = $true; $window.Topmost = $false; [void]$window.Activate() } }
+        $looks = @{ Left = 14 }
+        $over = New-Object Windows.Threading.DispatcherTimer
+        $over.Interval = [TimeSpan]::FromMilliseconds(250)
+        $over.Add_Tick({
+                if (--$looks.Left -le 0 -or $S.Done -or -not $S.Api) { $over.Stop(); return }
+                if (& $isConsole ($S.Api::GetForegroundWindow())) { & $front }
+            })
+
         # Where it stands, for the launcher's window. (While it is minimized or maximized: where it would stand otherwise.)
         $place = {
             $state = "$($window.WindowState)"
@@ -144,7 +210,7 @@ $XiaohuStartFace = {
         }
         $window.Add_LocationChanged($place); $window.Add_SizeChanged($place); $window.Add_StateChanged($place)
         $window.Add_Activated({ $S.Active = $true }); $window.Add_Deactivated({ $S.Active = $false })
-        $window.Add_ContentRendered({ & $place; $S.Shown = [int]([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds })
+        $window.Add_ContentRendered({ & $place; $S.Shown = [int]([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds; if (& $mayFront) { & $front }; if (-not $S.Off) { $over.Start() } })
         $window.Add_Closed({ if (-not $S.Done) { $S.Closed = $true }; $window.Dispatcher.BeginInvokeShutdown('Normal') })
         # A launcher that breaks off with an error never closes this window, and the program would wait for it for ever: after a minute it goes by itself.
         # (A launcher that is only slow still opens then. Not by a try around it: inside of one its small errors would end it, which it goes on after now.
@@ -155,6 +221,7 @@ $XiaohuStartFace = {
         $watch.Start()
         $S.Dispatcher = $window.Dispatcher
         if ($S.Done) { return }   # (the launcher's window was there first)
+        if (-not $S.Off -and -not (& $mayFront)) { $window.ShowActivated = $false }
         $window.Show()
         [Windows.Threading.Dispatcher]::Run()
     } catch { $S.Error = "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" }
@@ -169,7 +236,7 @@ $XiaohuStartAhead = {
     }
 }
 
-$XiaohuStartWindow = [hashtable]::Synchronized(@{ Repo = [IO.Path]::GetDirectoryName($PSScriptRoot); Off = ($CloseAfter -gt 0); Done = $false; Closed = $false; Active = $false; Dispatcher = $null; Box = $null; Shown = 0; Error = '' })
+$XiaohuStartWindow = [hashtable]::Synchronized(@{ Repo = [IO.Path]::GetDirectoryName($PSScriptRoot); Off = ($CloseAfter -gt 0); Done = $false; Closed = $false; Active = $false; Dispatcher = $null; Box = $null; Shown = 0; Error = ''; Api = $null; First = [IntPtr]::Zero; End = $null })
 foreach ($XiaohuStartPart in @(@($XiaohuStartFace, $XiaohuStartWindow), @($XiaohuStartAhead, $PSScriptRoot))) {
     try {
         $XiaohuStartSpace = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()

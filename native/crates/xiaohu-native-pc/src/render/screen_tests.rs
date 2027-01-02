@@ -1283,6 +1283,125 @@ fn a_bright_picture_keeps_what_is_above_white() {
     assert_eq!(brightest(&Shot { white: 0.0, ..shot(3_400) }), 1.0);
 }
 
+/// `XIAOHU_NATIVE_DEBAND=1` is off by default, uses its own ordinary and sharpened `DEBAND=1` shaders with static `±1`-step triangular dither on
+/// 8- and 10-bit output, keeps pure black and pure white untouched, leaves the interface untouched, skips when `skip_dither` is set, and falls back
+/// to today's shaders on `BLACK`, `CRISP`, `GRADE`, `MOVED`, and full-float targets.
+#[test]
+fn deband_is_off_by_default_and_dithers_within_one_step_preserving_black_white_and_ui() {
+    assert!(has_deband(), "shaders/screen_*texel_deband.dxil must be compiled");
+    if std::env::var_os("XIAOHU_NATIVE_DEBAND").is_none() {
+        assert!(!debands());
+    }
+    assert!(deband_format(DXGI_FORMAT_R8G8B8A8_UNORM));
+    assert!(deband_format(DXGI_FORMAT_B8G8R8A8_UNORM));
+    assert!(deband_format(DXGI_FORMAT_R10G10B10A2_UNORM));
+    assert!(!deband_format(DXGI_FORMAT_R16G16B16A16_FLOAT));
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [32, 16];
+    let textures = Textures::new(&gpu.device).unwrap();
+    // 8-bit SDR: rows 0..4 pure black, 4..8 pure white, 8..16 mid-grey (128); opaque interface on x == 0.
+    let under_sdr = texture(&gpu, &textures, 0x9700, SIZE, 28, |_, y| match y {
+        0..4 => 0xff00_0000,
+        4..8 => 0xffff_ffff,
+        _ => 0xff80_8080,
+    });
+    let over_sdr = texture(&gpu, &textures, 0x9701, SIZE, 28, |x, _| if x == 0 { 0xff40_80c0 } else { 0 });
+    let mut pass_stock = Pass::new(&gpu.device).unwrap();
+    pass_stock.wanted = || PLAIN;
+    let mut pass_deband = Pass::new(&gpu.device).unwrap();
+    pass_deband.wanted = || PLAIN;
+    pass_deband.deband = true;
+
+    let stock_sdr = drawn(&gpu, &mut pass_stock, SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under_sdr, false, Some(&over_sdr));
+    let deb_sdr = drawn(&gpu, &mut pass_deband, SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under_sdr, false, Some(&over_sdr));
+    let deb_sdr2 = drawn(&gpu, &mut pass_deband, SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under_sdr, false, Some(&over_sdr));
+    let (mut lo, mut hi) = (0usize, 0usize);
+    for y in 0..SIZE[1] {
+        // Opaque interface at x == 0 is laid after dither and must stay untouched.
+        assert_eq!(at(&deb_sdr, 0, y), at(&stock_sdr, 0, y), "interface at (0,{y})");
+        for x in 1..SIZE[0] {
+            // Static: two draws produce identical bits.
+            assert_eq!(at(&deb_sdr, x, y), at(&deb_sdr2, x, y), "static at ({x},{y})");
+            let rgb = eight(at(&deb_sdr, x, y));
+            match y {
+                0..4 => assert_eq!(rgb, [0, 0, 0], "black at ({x},{y})"),
+                4..8 => assert_eq!(rgb, [255, 255, 255], "white at ({x},{y})"),
+                _ => {
+                    assert!(near(rgb, [128, 128, 128], 1), "within 1 step at ({x},{y}): {rgb:?}");
+                    assert_eq!(rgb[0], rgb[1], "achromatic at ({x},{y})");
+                    assert_eq!(rgb[1], rgb[2], "achromatic at ({x},{y})");
+                    lo += usize::from(rgb[0] == 127);
+                    hi += usize::from(rgb[0] == 129);
+                }
+            }
+        }
+    }
+    assert!(lo > 0 && hi > 0, "expected both -1 and +1 steps on mid-grey: lo={lo} hi={hi}");
+
+    // `skip_dither` falls back to stock for one draw alone (for captures, FG inputs, and resize fallbacks).
+    pass_deband.skip_dither = true;
+    let skipped = drawn(&gpu, &mut pass_deband, SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under_sdr, false, Some(&over_sdr));
+    for y in 0..SIZE[1] {
+        for x in 0..SIZE[0] {
+            assert_eq!(at(&skipped, x, y), at(&stock_sdr, x, y), "skip_dither at ({x},{y})");
+        }
+    }
+    let after_skip = drawn(&gpu, &mut pass_deband, SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under_sdr, false, Some(&over_sdr));
+    for y in 0..SIZE[1] {
+        for x in 0..SIZE[0] {
+            assert_eq!(at(&after_skip, x, y), at(&deb_sdr, x, y), "skip_dither resets at ({x},{y})");
+        }
+    }
+
+    // Sharpened deband path (`SHARP_DEBAND`): black and white stay exact, mid-grey stays within 1 step.
+    pass_deband.sharp = 0.5;
+    let deb_sharp = drawn(&gpu, &mut pass_deband, SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under_sdr, false, Some(&over_sdr));
+    for x in 1..SIZE[0] {
+        assert_eq!(eight(at(&deb_sharp, x, 1)), [0, 0, 0], "sharp black at {x}");
+        assert_eq!(eight(at(&deb_sharp, x, 5)), [255, 255, 255], "sharp white at {x}");
+        assert!(near(eight(at(&deb_sharp, x, 12)), [128, 128, 128], 1), "sharp mid at {x}");
+    }
+
+    // 10-bit HDR (`TEN_BITS`): black (0), white (1023), and mid PQ (512).
+    let pack10 = |v: u32| (3 << 30) | v | (v << 10) | (v << 20);
+    let under_hdr = texture(&gpu, &textures, 0x9702, SIZE, 24, |_, y| match y {
+        0..4 => pack10(0),
+        4..8 => pack10(1023),
+        _ => pack10(512),
+    });
+    let deb_hdr = drawn(&gpu, &mut pass_deband, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 150.0, &under_hdr, true, None);
+    let (mut hlo, mut hhi) = (0usize, 0usize);
+    for y in 0..SIZE[1] {
+        for x in 0..SIZE[0] {
+            let rgb = ten(at(&deb_hdr, x, y));
+            match y {
+                0..4 => assert_eq!(rgb, [0, 0, 0], "HDR black at ({x},{y})"),
+                4..8 => assert_eq!(rgb, [1023, 1023, 1023], "HDR white at ({x},{y})"),
+                _ => {
+                    assert!(near(rgb, [512, 512, 512], 1), "HDR mid at ({x},{y}): {rgb:?}");
+                    hlo += usize::from(rgb[0] == 511);
+                    hhi += usize::from(rgb[0] == 513);
+                }
+            }
+        }
+    }
+    assert!(hlo > 0 && hhi > 0, "expected both -1 and +1 steps on 10-bit HDR mid: hlo={hlo} hhi={hhi}");
+
+    // Fallback when `black` / `crisp` / `grade` is active: matches today's shader bit-for-bit.
+    let mut pass_black = Pass::new(&gpu.device).unwrap();
+    pass_black.wanted = || PLAIN;
+    pass_black.black = true;
+    pass_black.deband = true;
+    let black_shot = drawn(&gpu, &mut pass_black, SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under_sdr, false, Some(&over_sdr));
+    for y in 0..SIZE[1] {
+        for x in 0..SIZE[0] {
+            assert_eq!(at(&black_shot, x, y), at(&stock_sdr, x, y), "black fallback at ({x},{y})");
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 #[test]
 fn async_capture_is_off_by_default_and_converts_rows_in_one_pass() {
     if std::env::var_os("XIAOHU_NATIVE_PC_CAPTURE_ASYNC").is_none() {
@@ -1399,6 +1518,126 @@ fn ui_crisp_filters_downscaled_prompts_and_keeps_hdr_glow_hue() {
     let add_crisp = nits_at(&hdr_crisp, 10);
     assert!((add_stock[0] - 5.0).abs() < 1.0, "stock deletes A=0 additive glow: {add_stock:?}");
     assert!(add_crisp[0] > 80.0 && add_crisp[0] > add_crisp[1] * 2.0, "crisp preserves A=0 additive glow: {add_crisp:?}");
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// Pre-laid ready pictures copied into the window buffer match today's direct draw pixel for pixel:
+/// with interface, a panel, black bars at the sides, in SDR and HDR, and at 3x (three draws in one list, with RCAS sharpening).
+#[test]
+fn ready_pictures_match_drawn_pictures_bit_for_bit() {
+    let Some(gpu) = Gpu::get() else { return };
+    const PIC: [u32; 2] = [32, 16];
+    const WIN: [u32; 2] = [48, 16];
+    let canvas = Canvas::of(PIC, Some(WIN));
+    assert_eq!(canvas.size, WIN, "side bars present");
+    let textures = Textures::new(&gpu.device).unwrap();
+    let pane = Arc::new(panel([10, 3], [8, 5], 1));
+    let over = texture(&gpu, &textures, 0x9500, PIC, 28, |x, y| match (x, y) {
+        (2..8, 2..6) => 0xff20_c040,
+        (20..28, 10..14) => 0x8040_2080,
+        _ => 0,
+    });
+    let make_win = |format: DXGI_FORMAT| unsafe {
+        let desc = generate::plain(WIN, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let device: ID3D12Device10 = gpu.device.cast().unwrap();
+        let mut buf: Option<ID3D12Resource> = None;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        device.CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_PRESENT, None, None, None, &mut buf).unwrap();
+        let buf = buf.unwrap();
+        let views: ID3D12DescriptorHeap = gpu
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+            .unwrap();
+        let view = views.GetCPUDescriptorHandleForHeapStart();
+        gpu.device.CreateRenderTargetView(&buf, None, view);
+        (buf, views, view)
+    };
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    let home = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_PRESENT);
+    // 2x SDR, 2x HDR (150 nits), and 3x SDR with RCAS sharpening (three distinct pictures laid in one command list).
+    for (case_idx, (format, tex_fmt, bright, white, sharp, each)) in [
+        (DXGI_FORMAT_R8G8B8A8_UNORM, 28u32, false, 0.0f32, 0.0f32, 1u32),
+        (DXGI_FORMAT_R10G10B10A2_UNORM, 24u32, true, 150.0f32, 0.0f32, 1u32),
+        (DXGI_FORMAT_R8G8B8A8_UNORM, 28u32, false, 0.0f32, 0.25f32, 2u32),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let count = each as usize + 1;
+        let pics: Vec<Arc<Tex>> = (0..count)
+            .map(|k| {
+                let obj = 0x9600 + case_idx * 16 + k;
+                texture(&gpu, &textures, obj, PIC, tex_fmt, |x, y| {
+                    if tex_fmt == 24 {
+                        3 << 30 | ((x * 24 + k as u32 * 90) & 1023) | (((y * 40 + 120) & 1023) << 10) | (500 << 20)
+                    } else {
+                        0xff00_0000 | ((x * 7 + k as u32 * 50) & 255) | (((y * 12 + k as u32 * 30) & 255) << 8) | ((120 + k as u32 * 40) << 16)
+                    }
+                })
+            })
+            .collect();
+        let ready = generated::ReadySet::new(&gpu.device, WIN, format, each, 0, 0).unwrap();
+        let (win_buf, _win_views, win_view) = make_win(format);
+        let over_part = Some(Part { texture: &over.resource, format: DXGI_FORMAT_R8G8B8A8_UNORM, bright: false });
+        // Way A: lay all `1 + each` pictures in ONE command list into `ready`, then copy each into `win_buf`.
+        let mut sheets_ready = Vec::new();
+        let sheet_ready = Sheet::of(&mut sheets_ready, &gpu.device, &pane, [0, 0], 0).unwrap();
+        gpu.run(|l| {
+            for (k, pic) in pics.iter().enumerate() {
+                let laid = Laid { under: Part { texture: &pic.resource, format, bright }, over: over_part, moved: None, white };
+                pass.sharp = sharp;
+                // SAFETY: open list; all textures and sheets live until `gpu.run` finishes.
+                unsafe {
+                    target(l, &ready.pictures[k], true);
+                    pass.draw(&gpu.device, l, pass_pair(0, k), ready.rtvs[k], canvas, PIC, format, &laid, k == each as usize).unwrap();
+                    pass.lay(&gpu.device, l, format, &pane, sheet_ready, white).unwrap();
+                    target(l, &ready.pictures[k], false);
+                }
+            }
+        });
+        let mut ready_shots = Vec::with_capacity(count);
+        for k in 0..count {
+            let mut read = None;
+            gpu.run(|l| unsafe {
+                copy_into(l, &ready.pictures[k], &win_buf);
+                turn(l, &win_buf, home, Use::CopiedFrom.api());
+                read = Some(read_back(&gpu.device, l, &win_buf).unwrap());
+                barrier(l, &win_buf, Use::CopiedFrom, Use::Shown);
+            });
+            let (bytes, rows) = read.unwrap();
+            ready_shots.push(Shot { size: WIN, format, pitch: rows.RowPitch as usize, rows: mapped(&bytes).unwrap(), white });
+        }
+        // Way B: direct draw + panel into `win_buf` for each picture, compared pixel-for-pixel.
+        let mut sheets_direct = Vec::new();
+        let sheet_direct = Sheet::of(&mut sheets_direct, &gpu.device, &pane, [0, 0], 1).unwrap();
+        for (k, pic) in pics.iter().enumerate() {
+            let laid = Laid { under: Part { texture: &pic.resource, format, bright }, over: over_part, moved: None, white };
+            let mut read = None;
+            pass.sharp = sharp;
+            gpu.run(|l| unsafe {
+                barrier(l, &win_buf, Use::Shown, Use::Target);
+                pass.draw(&gpu.device, l, FRONT_PASS_PAIR as u32, win_view, canvas, PIC, format, &laid, true).unwrap();
+                pass.lay(&gpu.device, l, format, &pane, sheet_direct, white).unwrap();
+                barrier(l, &win_buf, Use::Target, Use::CopiedFrom);
+                read = Some(read_back(&gpu.device, l, &win_buf).unwrap());
+                barrier(l, &win_buf, Use::CopiedFrom, Use::Shown);
+            });
+            let (bytes, rows) = read.unwrap();
+            let direct = Shot { size: WIN, format, pitch: rows.RowPitch as usize, rows: mapped(&bytes).unwrap(), white };
+            for y in 0..WIN[1] {
+                for x in 0..WIN[0] {
+                    assert_eq!(at(&ready_shots[k], x, y), at(&direct, x, y), "case {case_idx} pic {k} at ({x},{y})");
+                }
+            }
+        }
+        if each == 2 {
+            let (px, py) = (canvas.at[0] + 12, canvas.at[1] + 8);
+            assert_ne!(at(&ready_shots[0], px, py), at(&ready_shots[1], px, py), "3x slots must not alias (0 vs 1)");
+            assert_ne!(at(&ready_shots[1], px, py), at(&ready_shots[2], px, py), "3x slots must not alias (1 vs 2)");
+        }
+    }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

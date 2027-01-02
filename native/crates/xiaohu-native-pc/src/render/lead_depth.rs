@@ -26,6 +26,10 @@ const SHARE: f64 = 0.6;
 const LEAST: f64 = 6.0;
 /// `XIAOHU_NATIVE_LEAD_DEPTH`: another one, 0.6 to 2. With more the card stands less and what the player does is seen later.
 const CAP: f64 = 1.15;
+/// The same with [`super::reflex::own_lead`]. With more than one frame's work in front of the card pictures were handed over unevenly: standing in the city on an RTX
+/// 4070 (1 January 2027, against NVIDIA's own sleep in turns) 99 of 100 frames came within 25.4 ms with 1.15, and 22.6 with NVIDIA's; with 1.0 within 20.0, and 20.1
+/// with NVIDIA's. A frame is 0.64 ms shorter than with NVIDIA's so, give or take 0.08, and the card through 0.4 ms later.
+const OWN_CAP: f64 = 1.0;
 /// More than the pause between two frames' lists by this (milliseconds).
 const CUSHION: f64 = 1.5;
 /// Lists that were there by less than this before the card wanted them were nearly late; it stood where it had nothing for so long; and a tick that waited less was
@@ -71,6 +75,21 @@ const ROOM_OVER: u32 = 300;
 const CHANGES: u32 = 16;
 /// Each time the card stood again at once it is so much longer until the driver's sleep is looked at again: twice as long, and this many times at the most.
 const PATIENCE: u32 = 16;
+
+/// `XIAOHU_NATIVE_LEAD_GUARD=1` (off): where our own rule gives up ([`Guard`]). Limits nobody tells us of (NVIDIA's panel, RTSS, V-Sync from there) have the card
+/// stand too, and a tick that begins sooner then is seen later and brings no frame more. So many frames are looked at; the card stood for so much longer than it may
+/// (milliseconds a frame), and
+const LOOKS: usize = 120;
+const IDLE: f64 = 0.5;
+/// what lies in front of it was made so much more without frames that came sooner by this, or most ticks could not be held at all,
+const GROWN: f64 = 3.0;
+const SOONER: f64 = 0.5;
+/// or frames, eight at a time, were as even as this (a part of their length): 0.011 is the least a game without a limit had in any of 400 looks
+/// (1 January 2027), and 0.006 to 0.013 came out with one in a model.
+const EVEN: f64 = 0.01;
+/// The driver has the ticks for so long then, twice as long each time it was for nothing to ask again, and so many times at the most.
+const RESTS: Duration = Duration::from_secs(60);
+const RESTS_MOST: u32 = 8;
 
 /// What the graphics queue was given: a batch of the engine's lists, by its signal, or pictures of ours, by their number.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -174,6 +193,98 @@ impl Judge {
     }
 }
 
+/// A frame as [`Guard`] sees it (milliseconds): from the end of the one before to its own, how long the card stood in it and its tick was held, and what was added
+/// in front of the card.
+#[derive(Clone, Copy)]
+struct Seen {
+    long: f64,
+    stood: f64,
+    held: f64,
+    floor: f64,
+}
+
+/// Takes the ticks from our own rule where it can win nothing. A limit we know of is none of its business ([`limited`]): that hands them over and takes them back
+/// as it comes and goes, and no rest follows it.
+struct Guard {
+    all: [Seen; LOOKS],
+    n: usize,
+    /// Frames under way since the ticks changed hands.
+    skips: u32,
+    ours: bool,
+    /// Since when the driver has them because of this, how many rests that is to be, and when we had them back.
+    given: Option<Instant>,
+    times: u32,
+    back: Option<Instant>,
+}
+
+impl Guard {
+    const fn new() -> Guard {
+        Guard { all: [Seen { long: 0.0, stood: 0.0, held: 0.0, floor: 0.0 }; LOOKS], n: 0, skips: CHANGES, ours: false, given: None, times: 1, back: None }
+    }
+
+    /// Something else holds the frames back just now: what was looked at goes, and nothing is said.
+    fn looks_away(&mut self) {
+        (self.n, self.skips) = (0, CHANGES);
+    }
+
+    /// A frame is over whose tick was `ours` or not. `may`: so long the card may stand. What changes, if anything does: whether the ticks are ours from here on.
+    fn sees(&mut self, ours: bool, frame: Seen, may: f64, now: Instant) -> Option<bool> {
+        if self.ours != ours {
+            self.ours = ours;
+            self.looks_away();
+        }
+        // (The driver has them for another reason, and nothing is to be found out.)
+        if !ours && self.given.is_none() {
+            return None;
+        }
+        if self.skips > 0 {
+            self.skips -= 1;
+            return None;
+        }
+        self.all[self.n] = Seen { stood: frame.stood.min(STOOD_MOST), ..frame };
+        self.n += 1;
+        if self.n < LOOKS {
+            return None;
+        }
+        self.n = 0;
+        let held_back = self.mean(|f| f.stood) >= may + IDLE && (self.is_even() || (ours && self.is_vain()));
+        match self.given {
+            None if held_back => {
+                // (Asked again and it was for nothing: longer now. It did well for a good while: as at first.)
+                let soon = self.back.is_some_and(|back| now.saturating_duration_since(back) < RESTS);
+                self.times = if soon { (2 * self.times).min(RESTS_MOST) } else { 1 };
+                self.given = Some(now);
+                Some(false)
+            }
+            Some(since) if !held_back && now.saturating_duration_since(since) >= RESTS * self.times => {
+                (self.given, self.back) = (None, Some(now));
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    fn mean(&self, of: fn(&Seen) -> f64) -> f64 {
+        self.all.iter().map(of).sum::<f64>() / LOOKS as f64
+    }
+
+    /// Frames of light and heavy work by turns are not even one by one, whoever holds them back; eight of them are.
+    fn is_even(&self) -> bool {
+        let mut eights: [f64; LOOKS / 8] = std::array::from_fn(|i| self.all[8 * i..8 * i + 8].iter().map(|f| f.long).sum::<f64>() / 8.0);
+        eights.sort_by(f64::total_cmp);
+        eights[eights.len() - 2] - eights[1] <= EVEN * self.mean(|f| f.long)
+    }
+
+    /// The card stands whatever is done: most ticks could not be held any more, or more and more was added (or all there may be) and the frames came no sooner.
+    fn is_vain(&self) -> bool {
+        let (first, last) = (&self.all[..LOOKS / 3], &self.all[LOOKS - LOOKS / 3..]);
+        let long = |some: &[Seen]| some.iter().map(|f| f.long).sum::<f64>() / some.len() as f64;
+        let least = |some: &[Seen]| some.iter().map(|f| f.floor).fold(f64::MAX, f64::min);
+        let more = last[last.len() - 1].floor - least(first) >= GROWN || least(&self.all) >= FLOOR - SOONER;
+        2 * self.all.iter().filter(|f| f.held < HELD).count() > LOOKS || (more && long(last) > long(first) - SOONER)
+    }
+}
+
 /// Times in milliseconds.
 struct Depth {
     row: VecDeque<Given>,
@@ -230,6 +341,10 @@ struct Depth {
     judge: Judge,
     aside: bool,
     said: Option<Said>,
+    /// Asked only with [`guards`]. What it said last is told by the next tick too.
+    guard: Guard,
+    guarded: bool,
+    gives: Option<bool>,
 }
 
 /// What a look at the ticks came to: whether they are to be ours, whose they were, and what it goes by ([`Judge::says`]).
@@ -271,7 +386,7 @@ fn chosen() -> (bool, bool) {
         if by_word || by_own {
             tracing::info!(
                 "lead: ticks go by how much lies in front of the card, up to {} times a frame's time{}",
-                cap(),
+                cap_for(by_own && !by_word),
                 if by_word { "" } else { ", but not while we make pictures (XIAOHU_NATIVE_REFLEX_OWN_LEAD)" }
             );
         }
@@ -304,16 +419,22 @@ fn stands_of(said: Option<&str>) -> f64 {
 
 fn cap() -> f64 {
     static CAPPED: OnceLock<f64> = OnceLock::new();
-    *CAPPED.get_or_init(|| cap_of(std::env::var("XIAOHU_NATIVE_LEAD_DEPTH").ok().as_deref()))
+    *CAPPED.get_or_init(|| cap_for(rests_beside_pictures()))
 }
 
-fn cap_of(said: Option<&str>) -> f64 {
-    said.and_then(|text| text.trim().parse::<f64>().ok()).filter(|n| n.is_finite()).map_or(CAP, |n| n.clamp(0.6, 2.0))
+/// What somebody said, or what it is by itself: with our `own` lead, or by the rule's own name.
+fn cap_for(own: bool) -> f64 {
+    cap_of(std::env::var("XIAOHU_NATIVE_LEAD_DEPTH").ok().as_deref(), if own { OWN_CAP } else { CAP })
+}
+
+fn cap_of(said: Option<&str>, usual: f64) -> f64 {
+    said.and_then(|text| text.trim().parse::<f64>().ok()).filter(|n| n.is_finite()).map_or(usual, |n| n.clamp(0.6, 2.0))
 }
 
 fn depth() -> MutexGuard<'static, Depth> {
+    let cap = cap();
     let mut d = DEPTH.lock().unwrap_or_else(PoisonError::into_inner);
-    d.cap = cap();
+    d.cap = cap;
     d
 }
 
@@ -332,14 +453,41 @@ fn judges() -> bool {
     *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_LEAD_GAPS"))
 }
 
+/// The driver has the ticks since our own rule won nothing ([`Guard`]).
+static GIVEN_UP: AtomicBool = AtomicBool::new(false);
+
+/// `XIAOHU_NATIVE_LEAD_GUARD=1` (off by itself: it has not run yet): whether [`Guard`] is asked. Not with [`judges`], not while our own lead takes turns, and not
+/// while the benchmark or "Tune my PC" measures: who holds the ticks is not to change in the middle of that.
+fn guards() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = xiaohu_native_core::switch::on("XIAOHU_NATIVE_LEAD_GUARD") && rests_beside_pictures();
+        asked && !judges() && !crate::engine::parts::OWN_LEAD.turns() && !crate::scene::bench::runs()
+    })
+}
+
+/// Our own rule gave up, and the driver is to look within a frame too as long (`render/reflex.rs`, `WITHIN`): a PC that cannot keep up looks much like a limit,
+/// and the driver's plain sleep loses most there.
+pub(super) fn gave_up() -> bool {
+    GIVEN_UP.load(Relaxed)
+}
+
 /// Whether [`super::reflex::own_lead`] has anything to win just now.
 pub(super) fn wins() -> bool {
-    !judges() || GAPPY.load(Relaxed)
+    if judges() { GAPPY.load(Relaxed) } else { !gave_up() }
+}
+
+/// Tells what [`Guard`] said.
+fn gives(ours: bool) {
+    if GIVEN_UP.swap(!ours, Relaxed) == ours {
+        let what = if ours { "our own rule holds the ticks again" } else { "the card stands whatever our own rule does, as with a limit of the frame rate from outside: the driver holds the ticks" };
+        tracing::info!("lead: {what} (XIAOHU_NATIVE_LEAD_GUARD)");
+    }
 }
 
 /// What was learned stays when the ticks change hands: each goes on from where it was, and the look at them too.
 pub(super) fn changes_hands() -> bool {
-    judges() && rests_beside_pictures()
+    (judges() || guards()) && rests_beside_pictures()
 }
 
 /// Tells what was judged, and the log where that is new.
@@ -365,10 +513,16 @@ pub(super) fn limited() -> bool {
     LIMITED.load(Relaxed)
 }
 
-/// Whether so many frames a second at the most leave a card that works so long for each (milliseconds) that much time; `was`: whether they did. It goes by the
+/// How much more time than it works for a frame a limit has to leave the card before the driver gets the ticks, and how much it may leave it before we have them
+/// back. With [`guards`] sooner: a limit that only just binds has our rule hold nothing, and the frames pile up before it.
+fn room() -> [f64; 2] {
+    if guards() { [1.08, 1.04] } else { [1.15, 1.1] }
+}
+
+/// Whether so many frames a second at the most leave a card that works so long for each (milliseconds) that much time (`room`); `was`: whether they did. It goes by the
 /// work and not by what lies between two frames: that is another once the driver holds the ticks, and the two would hand them to each other for ever.
-fn leaves_time(most: Option<u32>, work: f64, was: bool) -> bool {
-    most.is_some_and(|most| most > 0 && work > 1.0 && 1000.0 / f64::from(most) >= work * if was { 1.1 } else { 1.15 })
+fn leaves_time(most: Option<u32>, work: f64, was: bool, room: [f64; 2]) -> bool {
+    most.is_some_and(|most| most > 0 && work > 1.0 && 1000.0 / f64::from(most) >= work * room[usize::from(was)])
 }
 
 /// Whether it is limited now, when it `was` and a tick says that it `is`; `other`: how many in a row said otherwise.
@@ -428,6 +582,9 @@ impl Depth {
             judge: Judge::new(),
             aside: false,
             said: None,
+            guard: Guard::new(),
+            guarded: false,
+            gives: None,
         }
     }
 
@@ -556,6 +713,15 @@ impl Depth {
         nears(&mut self.work, worked, 0.05);
         self.learns(&this, now, stood, margin);
         self.seen = self.seen.saturating_add(1);
+        if self.guarded && self.aside {
+            self.guard.looks_away();
+        } else if let Some(long) = since.filter(|_| self.guarded) {
+            let seen = Seen { long, stood, held: this.held, floor: self.floor };
+            if let Some(ours) = self.guard.sees(!self.others, seen, self.stands_for, now) {
+                // (What was added for nothing is not what the next tick of ours begins with.)
+                (self.gives, self.floor) = (Some(ours), self.floor.min(0.0));
+            }
+        }
         if !self.aside {
             let ours = !self.others;
             self.said = self.judge.says(ours, this.held, self.period, stood).map(|(to_us, by)| Said { to_us, were_ours: ours, by }).or(self.said);
@@ -768,6 +934,7 @@ pub(super) fn whole(frame: u64) {
 
 pub(super) fn anew() {
     *depth() = Depth::new();
+    GIVEN_UP.store(false, Relaxed);
     news();
 }
 
@@ -777,21 +944,29 @@ static HELD_LAST: Mutex<(u64, f64)> = Mutex::new((0, 0.0));
 pub(super) fn begins(frame: u64) {
     let (of, long) = *HELD_LAST.lock().unwrap_or_else(PoisonError::into_inner);
     let others = !super::reflex::ours();
-    let (most, refresh) = (super::frames::most(), super::refresh::interval() > 0);
+    // (Asked before the lock, as in [`waits`].)
+    let (most, refresh, guarded, may, room) = (super::frames::most(), super::refresh::interval() > 0, guards(), may_stand(), room());
     let mut d = depth();
     let was = LIMITED.load(Relaxed);
-    let is = leaves_time(most, d.work, was);
+    let is = leaves_time(most, d.work, was, room);
     LIMITED.store(settles(was, is, &mut d.other), Relaxed);
     // (The frames of before the change that are still to come are learned from as the newer ones: a handful of three hundred.)
     d.others = others;
     d.aside = refresh || LIMITED.load(Relaxed) || binds(most, d.period, d.aside);
-    let said = d.said.take();
+    if guarded {
+        // (For who looks on while the driver holds the ticks: [`waits`] is not asked then.)
+        (d.guarded, d.stands_for) = (true, may);
+    }
+    let (said, given) = (d.said.take(), d.gives.take());
     d.frames.push_back(Frame { n: frame, began: Instant::now(), built: None, waited: 0.0, held: if of == frame { long } else { 0.0 }, given: None });
     while d.frames.len() > 16 {
         d.frames.pop_front();
     }
     drop(d);
-    if let Some(said) = said.filter(|_| changes_hands()) {
+    if let Some(ours) = given {
+        gives(ours);
+    }
+    if let Some(said) = said.filter(|_| judges() && changes_hands()) {
         tells(said);
     }
 }
@@ -1073,8 +1248,8 @@ mod tests {
         });
         assert_eq!(over, Some(SETTLED));
         // 60 frames a second are just above what a card with 14.7 ms of work does, and far below one with 10; none, or nothing known, is no limit.
-        assert_eq!([(Some(60), 14.7), (Some(60), 10.0), (Some(30), 14.7), (None, 10.0), (Some(0), 10.0), (Some(60), 0.0)].map(|(most, work)| leaves_time(most, work, false)), [false, true, true, false, false, false]);
-        assert_eq!([false, true].map(|was| leaves_time(Some(60), 14.8, was)), [false, true]);
+        assert_eq!([(Some(60), 14.7), (Some(60), 10.0), (Some(30), 14.7), (None, 10.0), (Some(0), 10.0), (Some(60), 0.0)].map(|(most, work)| leaves_time(most, work, false, [1.15, 1.1])), [false, true, true, false, false, false]);
+        assert_eq!([false, true].map(|was| leaves_time(Some(60), 14.8, was, [1.15, 1.1])), [false, true]);
     }
 
     /// The card stands because the processor is slow: beginning sooner is not to be had.
@@ -1096,8 +1271,9 @@ mod tests {
 
     #[test]
     fn how_deep_it_may_be_can_be_said_and_has_bounds() {
-        assert_eq!([None, Some(""), Some("x"), Some("NaN")].map(cap_of), [CAP; 4]);
-        assert_eq!([Some("0.9"), Some(" 9 "), Some("0")].map(cap_of), [0.9, 2.0, 0.6]);
+        assert_eq!([None, Some(""), Some("x"), Some("NaN")].map(|said| cap_of(said, CAP)), [CAP; 4]);
+        assert_eq!((cap_of(None, OWN_CAP), cap_of(Some("1.15"), OWN_CAP)), (1.0, 1.15));
+        assert_eq!([Some("0.9"), Some(" 9 "), Some("0")].map(|said| cap_of(said, CAP)), [0.9, 2.0, 0.6]);
         assert_eq!([None, Some("x"), Some("0.2"), Some("0"), Some("5")].map(stands_of), [STANDS, STANDS, 0.2, 0.02, 1.0]);
     }
 
@@ -1209,6 +1385,103 @@ mod tests {
         d.lean = false;
         d.learns(&f, now, 0.0, 5.0);
         assert_eq!(d.floor, 0.0);
+    }
+
+    /// Whatever was added for having stood: with our own lead no more than one frame's work lies in front of the card.
+    #[test]
+    fn with_our_own_lead_no_more_than_a_frame_lies_in_front_of_the_card() {
+        let now = Instant::now();
+        let depth = |cap: f64, floor: f64| {
+            let mut d = Depth { lean: true, cap, floor, seen: FIRST, period: 16.0, ..Depth::new() };
+            // (The card stood for just what it may: the floor stays.)
+            d.learns(&begun(1, now, 4.0), now, STANDS, 5.0);
+            d.depth
+        };
+        assert!((depth(OWN_CAP, FLOOR) - 16.0).abs() < 1e-9 && (depth(CAP, FLOOR) - 1.15 * 16.0).abs() < 1e-9);
+        // Where less is wanted than that, both are the same.
+        assert_eq!(depth(OWN_CAP, -5.0), depth(CAP, -5.0));
+    }
+
+    /// Frames one after the other for a guard, each `(long, stood, held, floor)` by its number: after how many it says something, and what.
+    fn watches_over(g: &mut Guard, at: &mut f64, ours: bool, frames: u32, of: impl Fn(u32) -> [f64; 4]) -> Option<(u32, bool)> {
+        static START: OnceLock<Instant> = OnceLock::new();
+        let start = *START.get_or_init(Instant::now);
+        (1..=frames).find_map(|n| {
+            let [long, stood, held, floor] = of(n);
+            *at += long;
+            g.sees(ours, Seen { long, stood, held, floor }, 0.15, start + time(*at)).map(|to_us| (n, to_us))
+        })
+    }
+
+    /// Uneven by some milliseconds, and never the same way for long.
+    fn uneven(n: u32) -> f64 {
+        [0.0, 2.1, -1.4, 0.6, 3.0, -2.2, 1.1, -0.5, 2.6, -1.9, 0.3][(n as usize * n as usize + n as usize / 7) % 11]
+    }
+
+    const AT_ONCE: u32 = CHANGES + LOOKS as u32;
+    const MINUTE: u32 = 60_000 / 16;
+
+    #[test]
+    fn our_rule_keeps_the_ticks_while_the_card_is_fed() {
+        let (mut g, mut at) = (Guard::new(), 0.0);
+        // The city for ten minutes: the card stands for what it may, now and then for more; what was added comes and goes.
+        let city = |n: u32| [16.0 + uneven(n), if n % 9 == 0 { 1.4 } else { 0.0 }, 4.0, 1.5 + uneven(n)];
+        assert_eq!(watches_over(&mut g, &mut at, true, 10 * MINUTE, city), None);
+        // A parked scene, as even as one can be, but fed.
+        assert_eq!(watches_over(&mut g, &mut at, true, MINUTE, |n| [14.0 + 0.1 * f64::from(n % 2), 0.1, 8.0, -1.0]), None);
+        // The card stands for more, but what was added helps, for frames come sooner: no reason to give up.
+        assert_eq!(watches_over(&mut Guard::new(), &mut 0.0, true, AT_ONCE, |n| [18.0 - 0.02 * f64::from(n) + uneven(n), 1.2, 4.0, 0.03 * f64::from(n)]), None);
+    }
+
+    /// A limit from NVIDIA's panel or RTSS: frames of light and heavy work by turns, 16.67 ms apart on average, and the card stands. The driver has the ticks after
+    /// two seconds, and keeps them as long as the limit is there.
+    #[test]
+    fn a_limit_nobody_told_us_of_gives_the_ticks_to_the_driver_for_good() {
+        let light = |n: u32| if n % 2 == 0 { 0.5 } else { -0.5 };
+        // Held, and even; not held any more, and uneven; held, and more and more was added for nothing.
+        let (mut g, mut at) = (Guard::new(), 0.0);
+        assert_eq!(watches_over(&mut g, &mut at, true, MINUTE, |n| [16.67 + light(n), 2.5, 6.0, 1.0]), Some((AT_ONCE, false)));
+        assert_eq!(watches_over(&mut g, &mut at, false, 30 * MINUTE, |n| [16.67 + light(n), 2.5, 0.0, 0.0]), None);
+        let others: [fn(u32) -> [f64; 4]; 3] =
+            [|n| [24.0 + 2.0 * uneven(n), 1.8, 0.0, 0.0], |n| [20.0 + uneven(n), 1.8, 3.0, (0.1 * f64::from(n)).min(FLOOR)], |n| [20.0 + uneven(n), 1.8, 3.0, FLOOR]];
+        for of in others {
+            assert_eq!(watches_over(&mut Guard::new(), &mut 0.0, true, MINUTE, of), Some((AT_ONCE, false)));
+        }
+    }
+
+    /// The player goes to another window and comes back, again and again: a limit of ours holds the frames meanwhile, and no rest follows it.
+    #[test]
+    fn a_limit_we_know_of_is_forgotten_as_soon_as_it_is_gone() {
+        let (mut g, mut at) = (Guard::new(), 0.0);
+        let held_back = |n: u32| [33.0 + uneven(n), 3.0, 0.0, 0.0];
+        for _ in 0..20 {
+            // (It is known with its first frame ([`binds`]), and nobody looks until the driver has the ticks.)
+            (0..SETTLED).for_each(|_| g.looks_away());
+            assert_eq!(watches_over(&mut g, &mut at, false, 400, held_back), None);
+            assert_eq!(watches_over(&mut g, &mut at, true, 1000, |n| [16.0 + uneven(n), 0.1, 4.0, 0.0]), None);
+        }
+        assert!(g.given.is_none() && g.times == 1);
+        // The card works 15 ms for a frame: 60 a second only just bind, and count with the guard alone.
+        assert_eq!([[1.15, 1.1], [1.08, 1.04]].map(|room| leaves_time(Some(60), 15.0, false, room)), [false, true]);
+    }
+
+    #[test]
+    fn the_ticks_change_hands_ever_less_often() {
+        let (mut g, mut at) = (Guard::new(), 0.0);
+        let vain = |n: u32| [16.0 + uneven(n), 2.0, 0.0, 0.0];
+        let mut rests = Vec::new();
+        for _ in 0..5 {
+            assert!(matches!(watches_over(&mut g, &mut at, true, MINUTE, vain), Some((_, false))));
+            let from = at;
+            assert!(matches!(watches_over(&mut g, &mut at, false, 20 * MINUTE, vain), Some((_, true))));
+            rests.push(((at - from) / 60_000.0).floor() as u32);
+        }
+        assert_eq!(rests, [1, 2, 4, 8, 8], "minutes");
+        // It does well for two minutes: a limit after that is the first one again.
+        assert_eq!(watches_over(&mut g, &mut at, true, 2 * MINUTE, |n| [16.0 + uneven(n), 0.1, 4.0, 0.0]), None);
+        assert!(watches_over(&mut g, &mut at, true, MINUTE, vain).is_some() && g.times == 1);
+        // While the driver has them for another reason (generated pictures, V-Sync, "boost") nothing is said.
+        assert_eq!(watches_over(&mut Guard::new(), &mut 0.0, false, MINUTE, vain), None);
     }
 
     /// So many frames until something is said, and what.

@@ -54,6 +54,7 @@ fn details() -> Vec<u8> {
     // VS_FIXEDFILEINFO: its mark and version, the file's and the product's version, no flags, for 32-bit Windows and later, a program.
     let fixed: Vec<u8> = [0xFEEF_04BD, 0x0001_0000, number[0], number[1], number[0], number[1], 0x3F, 0, 0x0004_0004, 1, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect();
     let says = [
+        ("CompanyName", "Xiaohu Contributors"),
         ("FileDescription", "Xiaohu Native (beta)"),
         ("FileVersion", version.as_str()),
         ("InternalName", "xiaohu-native"),

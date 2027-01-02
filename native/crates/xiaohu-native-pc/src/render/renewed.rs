@@ -25,11 +25,18 @@
 //! shadow where casters let light through in a colour (after relaymlg and recompdev 0.7.2, GPL-3.0-or-later). On NVIDIA's cards on Windows
 //! alone: packs for others bind otherwise. Its source is beside it too.
 //!
+//! And two that stand in the place of a form of the pack's for NVIDIA's cards, not of its usual one ([`READS`], `XIAOHU_NATIVE_CULL_READS=1`, off by default):
+//! the closer culling of mesh groups, with its reads of the depth pyramid asked for together. The same answer. `native/tools/cull-reads.ps1` makes them.
+//!
+//! And two forms of the skinned-leaf mesh shader `89a622617919c92a` (`XIAOHU_NATIVE_SHORT_LEAVES=1`, off by default): the 32-thread short-chain builds
+//! (`foliage_mesh_short.hlsli`, whole and foliage-pair) standing in for the pack's 128-thread `OWN` and `OWN_PAIR` forms. `native/tools/short-leaves.ps1` makes them.
+//!
 //! They are made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -DXIAOHU_NATIVE_VIEW_HEAP_SIZE=1000000u -I shaders/replace`
 //! from `shaders/replace/<hash>.compute.hlsl`, those with `.tabled` with `-DXIAOHU_NATIVE_PACK_TABLES` too, as `crates/xiaohu-native-pack/build.rs` makes them.
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use super::arch::{Arch, classify_adapter_description};
+use crate::engine::parts::{CLOSER_PLANTS, CULL_READS, SMALL_MESHLETS, SMALL_PARTS_AT_SPEED};
 use super::desc::Stage;
 use super::driver_profile::NVIDIA;
 
@@ -109,6 +116,11 @@ fn steady_mode() -> SteadyMode {
     )
 }
 
+/// Whether another program is in the place of 34fb51b8a0312e82 in this run. ([`super::young_light`] leaves it there.)
+pub(super) fn steady_is_on() -> bool {
+    steady_mode() != SteadyMode::Off
+}
+
 fn steady_for(mode: SteadyMode, hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
     let entry = match mode {
         SteadyMode::Off => return None,
@@ -143,6 +155,116 @@ fn radeon_lamp_waves_for(enabled: bool, is_radeon: bool, hash: u64, stage: Stage
 const OWN_ON_RADEON: [u64; 6] = [
     0x002e_93a6_cc2a_a355, 0x07c9_3bfb_77fe_cebb, 0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0xdbdb_f362_9872_7135, 0xf0c9_1b4d_2578_f5bf,
 ];
+
+/// The closer culling of mesh groups ([`super::nvidia`], `HIDDEN`), which can ask for its reads together. (Empty: not made yet.)
+static READS: [(u64, &[&[u8]]); 2] = [
+    (0x3b47_1c12_2be7_9b3e, &[include_bytes!("../../shaders/programs/3b471c122be79b3e.reads.dxil")]),
+    (0x4fb4_1636_9fc5_0b6e, &[include_bytes!("../../shaders/programs/4fb416369fc50b6e.reads.dxil")]),
+];
+/// One of them has taken its place.
+static READS_THERE: AtomicBool = AtomicBool::new(false);
+
+/// Whether one of [`READS`] runs, or may.
+pub(super) fn reads_together() -> bool {
+    READS_THERE.load(Relaxed)
+}
+
+/// Whether they are asked for, from the start or in turns. Pipelines depend on it ([`super::prepare`]).
+pub(super) fn wants_reads() -> bool {
+    CULL_READS.wanted() || SMALL_MESHLETS.wanted() || SMALL_PARTS_AT_SPEED.wanted() || CLOSER_PLANTS.wanted()
+}
+
+/// Skinned foliage G-buffer mesh shader (`89a622617919c92a`) in the 32-thread short-chain form
+/// (`XIAOHU_NATIVE_SHORT_LEAVES=1`, off by default), replacing the pack's 128-thread `OWN` and `OWN_PAIR` forms
+/// without rebuilding `render.pack`. (Empty until `native/tools/short-leaves.ps1` makes them.)
+pub(crate) const SHORT_LEAVES_SWITCH: &str = "XIAOHU_NATIVE_SHORT_LEAVES";
+const SHORT_LEAVES_HASH: u64 = 0x89a6_2261_7919_c92a;
+static SHORT_LEAVES_WHOLE: &[u8] = include_bytes!("../../shaders/programs/89a622617919c92a.short.dxil");
+static SHORT_LEAVES_PAIR: &[u8] = include_bytes!("../../shaders/programs/89a622617919c92a.short_pair.dxil");
+/// Whole (`OWN`) and pair (`OWN_PAIR`) pipeline loads that took the short-chain mesh shader, for the log.
+static SHORT_LEAVES_THERE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static SHORT_LEAVES_WARNED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
+fn short_leaves_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn short_leaves_wanted(said: Option<&str>, by_itself: impl FnOnce() -> bool) -> bool {
+    match said.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(word) => short_leaves_from(Some(word)),
+        None => by_itself(),
+    }
+}
+
+fn wants_short_leaves() -> bool {
+    short_leaves_wanted(std::env::var(SHORT_LEAVES_SWITCH).ok().as_deref(), || crate::engine::parts::saving_asked(SHORT_LEAVES_SWITCH))
+}
+
+fn short_leaves_for(enabled: bool, hash: u64, stage: Stage, form: u8, code: &[u8]) -> Option<&'static [u8]> {
+    let candidate = match form {
+        super::pack::OWN => SHORT_LEAVES_WHOLE,
+        super::pack::OWN_PAIR => SHORT_LEAVES_PAIR,
+        _ => return None,
+    };
+    short_leaves_match(enabled, hash, stage, code, candidate)
+}
+
+fn short_leaves_match<'a>(enabled: bool, hash: u64, stage: Stage, code: &[u8], candidate: &'a [u8]) -> Option<&'a [u8]> {
+    if !enabled || hash != SHORT_LEAVES_HASH || stage != Stage::Mesh {
+        return None;
+    }
+    let there = declared(code)?;
+    if declared(candidate).as_ref() != Some(&there) || (!traces(code) && traces(candidate)) {
+        return None;
+    }
+    let old_out = super::values::handed_on(code).ok()?;
+    let new_out = super::values::handed_on(candidate).ok()?;
+    (!old_out.is_empty()
+        && super::values::misfit(&new_out, &old_out, true).is_none()
+        && super::values::misfit(&old_out, &new_out, true).is_none())
+    .then_some(candidate)
+}
+
+/// For the log: how many pipeline loads took the 32-thread short-chain skinned-leaf mesh shader.
+pub(super) fn short_leaves_line() -> Option<String> {
+    short_leaves_said(SHORT_LEAVES_THERE.each_ref().map(|n| n.load(Relaxed)))
+}
+
+fn short_leaves_said([whole, pair]: [u32; 2]) -> Option<String> {
+    (whole + pair > 0).then(|| {
+        format!(
+            "skinned leaves {SHORT_LEAVES_HASH:016x}: 32-thread short-chain mesh shader in place for {whole} whole and {pair} pair pipeline loads ({SHORT_LEAVES_SWITCH}=1)"
+        )
+    })
+}
+
+/// The newer code for program `hash` in the pack's form `form`, where that is `code`.
+pub(super) fn beside(hash: u64, stage: Stage, form: u8, code: &[u8]) -> Option<&'static [u8]> {
+    if form == super::pack::OWN && READS.iter().any(|one| one.0 == hash) && wants_reads() {
+        let new = among(&READS, hash, stage, code);
+        if new.is_some() {
+            READS_THERE.store(true, Relaxed);
+        } else {
+            tracing::warn!("PC renderer: {hash:016x}: nothing of ours with its reads together binds what the pack's does, or it was not made yet: the pack's runs (XIAOHU_NATIVE_CULL_READS, XIAOHU_NATIVE_SMALL_MESHLETS)");
+        }
+        return new;
+    }
+    if hash == SHORT_LEAVES_HASH && stage == Stage::Mesh && matches!(form, super::pack::OWN | super::pack::OWN_PAIR) && wants_short_leaves() {
+        let slot = usize::from(form == super::pack::OWN_PAIR);
+        let new = short_leaves_for(true, hash, stage, form, code);
+        if new.is_some() {
+            if SHORT_LEAVES_THERE[slot].fetch_add(1, Relaxed) == 0 {
+                let kind = if slot == 0 { "whole" } else { "pair" };
+                tracing::info!("PC renderer: {hash:016x}: 32-thread short-chain mesh shader in place for {kind} pipelines ({SHORT_LEAVES_SWITCH}=1)");
+            }
+        } else if !SHORT_LEAVES_WARNED[slot].swap(true, Relaxed) {
+            let kind = if slot == 0 { "whole" } else { "pair" };
+            tracing::warn!("PC renderer: {hash:016x}: short-chain {kind} mesh shader was not made yet or does not match the pack's bindings/outputs: the pack's runs ({SHORT_LEAVES_SWITCH}=1)");
+        }
+        return new;
+    }
+    None
+}
 
 /// The renderer's card is AMD's, and this is Wine.
 static RADV: AtomicBool = AtomicBool::new(false);
@@ -275,6 +397,8 @@ fn among(all: impl IntoIterator<Item = &'static (u64, &'static [&'static [u8]])>
 #[cfg(test)]
 mod chequered;
 #[cfg(test)]
+mod cull_reads;
+#[cfg(test)]
 mod leaves;
 #[cfg(test)]
 mod nearby;
@@ -405,6 +529,36 @@ mod tests {
         }
     }
 
+    /// Nobody has them who does not ask, and they stand for the form with the closer test alone.
+    #[test]
+    fn the_culling_with_its_reads_together_has_to_be_asked_for() {
+        use crate::render::pack::{OWN, WIDE};
+        for (hash, forms) in READS {
+            assert!(!forms[0].is_empty(), "{hash:016x}: not made yet (`native/tools/cull-reads.ps1`)");
+            assert!(forms[0].starts_with(b"DXBC") && u32::from_le_bytes(forms[0][24..28].try_into().unwrap()) as usize == forms[0].len(), "{hash:016x}");
+            assert_eq!(among(&READS, hash, Stage::Compute, forms[0]).unwrap().as_ptr(), forms[0].as_ptr());
+            // The pack's usual one is the title's, which binds otherwise, and no other list has them.
+            assert!(of(hash, Stage::Compute, forms[0]).is_none() && RENEWED.iter().all(|r| r.0 != hash));
+            if ["XIAOHU_NATIVE_CULL_READS", "XIAOHU_NATIVE_SMALL_MESHLETS", "XIAOHU_NATIVE_PC_PARTS"].iter().all(|name| std::env::var_os(name).is_none()) {
+                assert!([OWN, WIDE].iter().all(|form| beside(hash, Stage::Compute, *form, forms[0]).is_none()));
+            }
+        }
+        assert_eq!(declared(READS[0].1[0]), declared(READS[1].1[0]));
+        assert!(among(&READS, READS[0].0, Stage::Compute, b"").is_none());
+    }
+
+    /// They find their places in this PC's pack.
+    #[test]
+    #[ignore = "needs the pack of the game's programs, one for an NVIDIA card"]
+    fn the_culling_with_its_reads_together_binds_what_the_real_packs_does() {
+        use crate::render::pack::OWN;
+        let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
+        for (hash, forms) in READS {
+            let there = pack.beside(hash, Stage::Compute, OWN).unwrap().unwrap();
+            assert_eq!(declared(&there.code), declared(forms[0]), "{hash:016x}");
+        }
+    }
+
     #[test]
     fn one_that_binds_anything_else_stays() {
         let (hash, forms) = RENEWED[0];
@@ -477,5 +631,92 @@ mod tests {
         let wants = part(&without, b"SFI0").unwrap().as_ptr() as usize - without.as_ptr() as usize;
         without[wants + 2] &= !0x10;
         assert!(radeon_lamp_waves_for(true, true, hash, Stage::Compute, &without).is_none());
+    }
+
+    #[test]
+    fn short_leaves_replaces_only_89a62261_mesh_when_enabled_and_matching() {
+        use super::super::pack::{ASKS, OWN, OWN_PAIR, WIDE};
+        use super::super::values::tests::{container, value};
+        let mesh_dxbc = |bindings: &[[u32; 4]], outputs: &[super::super::values::Value]| -> Vec<u8> {
+            let osg_box = container(b"OSG1", outputs);
+            let osg_body = part(&osg_box, b"OSG1").unwrap();
+            let mut psv_body: Vec<u8> = [0u32, bindings.len() as u32, 16].into_iter().flat_map(u32::to_le_bytes).collect();
+            for &b in bindings {
+                psv_body.extend(b.into_iter().flat_map(u32::to_le_bytes));
+            }
+            let psv_at = 40u32;
+            let osg_at = psv_at + 8 + psv_body.len() as u32;
+            let total = osg_at + 8 + osg_body.len() as u32;
+            let mut out = b"DXBC".to_vec();
+            out.extend([0u8; 20]);
+            out.extend([total, 2, psv_at, osg_at].into_iter().flat_map(u32::to_le_bytes));
+            out.extend(b"PSV0");
+            out.extend((psv_body.len() as u32).to_le_bytes());
+            out.extend(psv_body);
+            out.extend(b"OSG1");
+            out.extend((osg_body.len() as u32).to_le_bytes());
+            out.extend(osg_body);
+            out
+        };
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!short_leaves_from(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some(" ON "), Some("true"), Some("yes")] {
+            assert!(short_leaves_from(on), "{on:?}");
+        }
+        assert_eq!([true, false].map(|by| short_leaves_wanted(None, || by)), [true, false]);
+        assert_eq!([true, false].map(|by| short_leaves_wanted(Some(" "), || by)), [true, false]);
+        assert!(!short_leaves_wanted(Some("0"), || unreachable!()));
+        assert!(short_leaves_wanted(Some("1"), || unreachable!()));
+        let binds = [[0, 0, 0, 0], [2, 1, 252, 252], [2, 1, 253, 253], [2, 1, 3, 3], [1, 0, 0, 0]];
+        let other_binds = [[0, 0, 0, 0], [2, 4, 0, 0]];
+        let whole_out = [value("sv_position", 0, 0, 0xf), value("texcoord", 0, 1, 0xf), value("texcoord", 11, 3, 0x7)];
+        let pair_out = [value("sv_position", 0, 0, 0xf), value("texcoord", 0, 1, 0xf), value("texcoord", 12, 2, 0x8)];
+        let old_whole = mesh_dxbc(&binds, &whole_out);
+        let new_whole = mesh_dxbc(&binds, &whole_out);
+        let old_pair = mesh_dxbc(&binds, &pair_out);
+        let wide_whole = mesh_dxbc(&other_binds, &whole_out);
+        // Matching bindings and outputs replace when enabled.
+        assert_eq!(short_leaves_match(true, SHORT_LEAVES_HASH, Stage::Mesh, &old_whole, &new_whole).map(<[u8]>::as_ptr), Some(new_whole.as_ptr()));
+        // Off by default, wrong hash, wrong stage, empty candidate, binding mismatch, or output mismatch all decline.
+        assert!(short_leaves_match(false, SHORT_LEAVES_HASH, Stage::Mesh, &old_whole, &new_whole).is_none());
+        assert!(short_leaves_match(true, SHORT_LEAVES_HASH ^ 1, Stage::Mesh, &old_whole, &new_whole).is_none());
+        assert!(short_leaves_match(true, SHORT_LEAVES_HASH, Stage::Compute, &old_whole, &new_whole).is_none());
+        assert!(short_leaves_match(true, SHORT_LEAVES_HASH, Stage::Mesh, &old_whole, b"").is_none());
+        assert!(short_leaves_match(true, SHORT_LEAVES_HASH, Stage::Mesh, &wide_whole, &new_whole).is_none());
+        assert!(short_leaves_match(true, SHORT_LEAVES_HASH, Stage::Mesh, &old_pair, &new_whole).is_none());
+        // `short_leaves_for` rejects forms other than OWN and OWN_PAIR (such as WIDE or OWN + ASKS).
+        assert!(short_leaves_for(true, SHORT_LEAVES_HASH, Stage::Mesh, WIDE, &old_whole).is_none());
+        assert!(short_leaves_for(true, SHORT_LEAVES_HASH, Stage::Mesh, OWN + ASKS, &old_whole).is_none());
+        // When compiled blobs are present, they must be valid DXBC containers with bindings and outputs.
+        for (form, blob) in [(OWN, SHORT_LEAVES_WHOLE), (OWN_PAIR, SHORT_LEAVES_PAIR)] {
+            if !blob.is_empty() {
+                assert!(blob.starts_with(b"DXBC") && u32::from_le_bytes(blob[24..28].try_into().unwrap()) as usize == blob.len(), "form {form}");
+                assert!(!declared(blob).unwrap().is_empty(), "form {form}");
+                assert!(!super::super::values::handed_on(blob).unwrap().is_empty(), "form {form}");
+                assert_eq!(short_leaves_for(true, SHORT_LEAVES_HASH, Stage::Mesh, form, blob).map(<[u8]>::as_ptr), Some(blob.as_ptr()));
+            }
+        }
+        // Off by default through `beside` when env var is unset.
+        if std::env::var_os(SHORT_LEAVES_SWITCH).is_none() {
+            assert!(beside(SHORT_LEAVES_HASH, Stage::Mesh, OWN, &old_whole).is_none());
+            assert!(beside(SHORT_LEAVES_HASH, Stage::Mesh, OWN_PAIR, &old_pair).is_none());
+        }
+        assert_eq!(short_leaves_said([0, 0]), None);
+        let line = short_leaves_said([2, 5]).unwrap();
+        assert!(line.contains("89a622617919c92a") && line.contains("2 whole and 5 pair") && line.contains(SHORT_LEAVES_SWITCH), "{line}");
+    }
+
+    /// Both short-chain builds fit this PC's NVIDIA pack (`native/tools/short-leaves.ps1` makes them first).
+    #[test]
+    #[ignore = "needs the pack of the game's programs (NVIDIA) and compiled short-leaves DXILs"]
+    fn short_leaves_matches_the_real_pack() {
+        use super::super::pack::{OWN, OWN_PAIR};
+        let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
+        let whole = pack.beside(SHORT_LEAVES_HASH, Stage::Mesh, OWN).unwrap().unwrap();
+        let pair = pack.code_beside(SHORT_LEAVES_HASH, Stage::Mesh, OWN_PAIR).unwrap();
+        assert!(!SHORT_LEAVES_WHOLE.is_empty() && !SHORT_LEAVES_PAIR.is_empty(), "run native/tools/short-leaves.ps1 first");
+        assert!(short_leaves_for(true, SHORT_LEAVES_HASH, Stage::Mesh, OWN, &whole.code).is_some());
+        assert!(short_leaves_for(true, SHORT_LEAVES_HASH, Stage::Mesh, OWN_PAIR, &pair).is_some());
     }
 }

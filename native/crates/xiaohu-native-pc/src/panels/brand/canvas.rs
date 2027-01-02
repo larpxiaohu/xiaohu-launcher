@@ -586,7 +586,7 @@ pub(in crate::panels) fn draw_menu_toggle(c: &mut Canvas<'_>, x0: f32, cy: f32, 
     }
 }
 
-/// Tiny decorative inline switch beside `CHANGES AUTO-SAVE`.
+/// Tiny decorative inline switch beside the words that changes are saved by themselves.
 pub(in crate::panels) fn draw_mini_switch(c: &mut Canvas<'_>, x0: f32, cy: f32, s: f32) {
     let w = 22.0 * s;
     let h = 11.5 * s;

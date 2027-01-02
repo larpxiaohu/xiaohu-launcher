@@ -19,6 +19,7 @@ mod optimised;
 pub(crate) mod shape;
 mod sooner;
 pub(crate) mod tries;
+pub(crate) mod world_at_speed;
 
 pub use classic::begin as begin_with_classics;
 pub(crate) use classic::{Held, console_instead, held, is_small};
@@ -1191,7 +1192,7 @@ fn tell(o: &Opt) {
         Target::Fov(view) => engine::view_angle::set(view, engine::view_angle::Asked::from_setting(view, value)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
-        Target::CarDetailDistance => engine::car_detail::set(value.or_else(|| (!o.alone).then(optimised::car_detail).flatten()).map(|v| v as f32)),
+        Target::CarDetailDistance => engine::car_detail::set(value.map(|v| v as f32), (!o.alone).then(optimised::car_detail).flatten().map(|v| v as f32)),
         Target::Hdr => crate::render::hdr::set(value == Some(1.0)),
         Target::Reflex => crate::render::reflex::set(value),
         Target::FrameWarp => crate::render::warp::ask(value == Some(1.0)),
@@ -1478,7 +1479,7 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting, Op
             GATHERED.fetch_add(1, Relaxed);
             *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
-        CHANGED.store(true, Release);
+        mark_changed(true);
     }
     // (The upscaler and its size go with the same new pictures: who is still at them is not done yet.)
     if matches!(def.target, Target::Upscaler | Target::UpscalerScale)
@@ -1491,15 +1492,15 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting, Op
     if def.target == Target::Upscaler && s.opts.iter().any(|o| o.def.key == TAA && o.value() == Some(0.0)) {
         s.changed.push(TAA);
         *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        CHANGED.store(true, Release);
+        mark_changed(true);
     }
     if def.target == Target::Upscaler && flare_floor::enabled() {
         s.changed.push(flare_floor::KEY);
-        CHANGED.store(true, Release);
+        mark_changed(true);
     }
     if def.target == Target::Upscaler && level_bias::enabled() {
         s.changed.push(level_bias::KEY);
-        CHANGED.store(true, Release);
+        mark_changed(true);
     }
     Ok((s.path.clone(), def, value))
 }
@@ -1696,6 +1697,14 @@ fn draw_scale(opts: &[Opt], opt_on: bool) -> Option<(f64, bool)> {
     optimised::draw_scale_with(opt_on).map(|v| (optimised::draw_scale_further(v), true))
 }
 
+/// Whether the player explicitly chose `draw_distance` (including `= own`), so automatic speed scaling leaves world distance/cull alone.
+fn draw_player_chosen(opts: &[Opt]) -> bool {
+    opts.iter().any(|o| {
+        (o.def.target == Target::DrawScale || o.def.key == world_at_speed::OBJECT_DETAIL)
+            && (o.value().is_some() || o.alone)
+    })
+}
+
 /// `=0`: a row that counts from the next start on goes to the engine with the next change of another row, as it did before.
 const START_ROWS_WAIT: &str = "XIAOHU_NATIVE_PC_START_ROWS_WAIT";
 
@@ -1724,6 +1733,7 @@ unsafe fn applying_with_crisp(s: &mut State, block: Block, opt_on: bool, crisp_o
     let upscaled = upscaled(&s.opts);
     let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
     let scale = draw_scale(&s.opts, opt_on);
+    let speed_blocked = draw_player_chosen(&s.opts) || optimised::farther();
     let mut ours = Vec::new();
     // SAFETY: by contract; the places of the fields are the table's.
     unsafe {
@@ -1739,7 +1749,8 @@ unsafe fn applying_with_crisp(s: &mut State, block: Block, opt_on: bool, crisp_o
             let now = if o.def.key == flare_floor::KEY {
                 flare_floor::for_engine(o.value(), own, output, external)
             } else {
-                o.for_engine(upscaled)
+                let base = o
+                    .for_engine(upscaled)
                     .or_else(|| level_bias::in_force(o, own, external))
                     .or_else(|| {
                         let (scale, from_opt) = scale?;
@@ -1752,7 +1763,8 @@ unsafe fn applying_with_crisp(s: &mut State, block: Block, opt_on: bool, crisp_o
                         at_distance(o.def.key, own, scale)
                     })
                     .or_else(|| optimised::held_with(o.def.key, o.value(), o.alone, own, opt_on))
-                    .or_else(|| crisp_soft_shadows(o.def.key, o.value(), o.alone, own, crisp_on))
+                    .or_else(|| crisp_soft_shadows(o.def.key, o.value(), o.alone, own, crisp_on));
+                world_at_speed::adjust(o, own, base, speed_blocked)
             };
             let now = match o.def.when {
                 When::Start(_) if first => {
@@ -1812,6 +1824,7 @@ unsafe fn otherwise_with_crisp(s: &State, block: Block, opt_on: bool, crisp_on: 
     let upscaled = upscaled(&s.opts);
     let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
     let scale = draw_scale(&s.opts, opt_on);
+    let speed_blocked = draw_player_chosen(&s.opts) || optimised::farther();
     let mut found = Vec::new();
     // (The size of the picture is ours to settle, and what the engine has not heard of yet is no difference.)
     for o in s.opts.iter().filter(|o| !o.def.at_launch() && !s.changed.contains(&o.def.key)) {
@@ -1820,7 +1833,8 @@ unsafe fn otherwise_with_crisp(s: &State, block: Block, opt_on: bool, crisp_on: 
         let meant = if o.def.key == flare_floor::KEY {
             flare_floor::expected(o.value(), own, s.output, external).unwrap_or(own)
         } else {
-            o.for_engine(upscaled)
+            let base = o
+                .for_engine(upscaled)
                 .or_else(|| level_bias::in_force(o, own, external))
                 .or_else(|| {
                     let (scale, from_opt) = scale?;
@@ -1833,8 +1847,8 @@ unsafe fn otherwise_with_crisp(s: &State, block: Block, opt_on: bool, crisp_on: 
                     at_distance(o.def.key, own, scale)
                 })
                 .or_else(|| optimised::held_with(o.def.key, o.value(), o.alone, own, opt_on))
-                .or_else(|| crisp_soft_shadows(o.def.key, o.value(), o.alone, own, crisp_on))
-                .unwrap_or(own)
+                .or_else(|| crisp_soft_shadows(o.def.key, o.value(), o.alone, own, crisp_on));
+            world_at_speed::adjust(o, own, base, speed_blocked).unwrap_or(own)
         };
         if (is - meant).abs() > 1e-3 {
             found.push(format!("{} = {} (F1 has {})", o.def.key, o.text(is), o.text(meant)));
@@ -1986,7 +2000,16 @@ extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
 
 /// Something waits for the engine to hear of it.
 static CHANGED: AtomicBool = AtomicBool::new(false);
+/// Whether the pending change came from a player / `by_screen` / `sooner` (logged at `info!`), rather than `world_at_speed` alone (`debug!`).
+static LOUD_CHANGE: AtomicBool = AtomicBool::new(false);
 static ASKED: AtomicUsize = AtomicUsize::new(0);
+
+fn mark_changed(loud: bool) {
+    if loud {
+        LOUD_CHANGE.store(true, Release);
+    }
+    CHANGED.store(true, Release);
+}
 /// So much memory of the card's may be in pictures the engine gave up for the change before when it hears of the next: a change may have it make
 /// all of them anew, and there is not room for many sets of them.
 const GIVEN_UP: u64 = 512 << 20;
@@ -2062,6 +2085,7 @@ unsafe fn changing_with(s: &mut State, block: Block, opt_on: bool) -> String {
     let upscaled = upscaled(&s.opts);
     let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
     let scale = draw_scale(&s.opts, opt_on);
+    let speed_blocked = draw_player_chosen(&s.opts) || optimised::farther();
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
@@ -2069,7 +2093,8 @@ unsafe fn changing_with(s: &mut State, block: Block, opt_on: bool) -> String {
         let v = if key == flare_floor::KEY {
             flare_floor::for_engine(o.value(), own, s.output, external).unwrap_or(own)
         } else {
-            o.for_engine(upscaled)
+            let base = o
+                .for_engine(upscaled)
                 .or_else(|| level_bias::in_force(o, own, external))
                 .or_else(|| {
                     let (scale, from_opt) = scale?;
@@ -2082,13 +2107,23 @@ unsafe fn changing_with(s: &mut State, block: Block, opt_on: bool) -> String {
                     at_distance(key, own, scale)
                 })
                 .or_else(|| optimised::held_with(key, o.value(), o.alone, own, opt_on))
-                .or_else(|| crisp_soft_shadows(key, o.value(), o.alone, own, engine::crisp_shadows::enabled()))
-                .unwrap_or(own)
+                .or_else(|| crisp_soft_shadows(key, o.value(), o.alone, own, engine::crisp_shadows::enabled()));
+            world_at_speed::adjust(o, own, base, speed_blocked).unwrap_or(own)
         };
         // SAFETY: by contract.
+        let was = unsafe { block.has(o.def.target) };
+        // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
-        if key == "object_detail_distance" {
+        let differed = was.is_none_or(|prev| (prev - v).abs() > 1e-6);
+        if key == world_at_speed::SMALL_CULL {
+            if differed {
+                world_at_speed::note_commit(Some(v), None);
+            }
+        } else if key == world_at_speed::OBJECT_DETAIL {
             s.applied_lod = Some(v as f32);
+            if differed {
+                world_at_speed::note_commit(None, Some(v));
+            }
         }
         given.push(format!("{key} = {}", o.text(v)));
     }
@@ -2118,14 +2153,35 @@ extern "system" fn asked(manager: usize) -> u64 {
         && by_screen::follow(s)
     {
         s.changed.push(by_screen::ROW);
-        CHANGED.store(true, Release);
+        mark_changed(true);
     }
     if sooner::due()
         && let Some(s) = state().as_mut()
         && sooner::follow(s)
     {
         s.changed.push(sooner::ROW);
-        CHANGED.store(true, Release);
+        mark_changed(true);
+    }
+    let [cull_due, detail_due] = world_at_speed::due();
+    if (cull_due || detail_due)
+        && let Some(s) = state().as_mut()
+        && s.output.is_some()
+        && !draw_player_chosen(&s.opts)
+        && !optimised::farther()
+    {
+        let can_move = |key: &str| s.opts.iter().any(|o| o.def.key == key && o.value().is_none() && !o.alone);
+        let mut pushed = false;
+        if cull_due && can_move(world_at_speed::SMALL_CULL) && !s.changed.contains(&world_at_speed::SMALL_CULL) {
+            s.changed.push(world_at_speed::SMALL_CULL);
+            pushed = true;
+        }
+        if detail_due && can_move(world_at_speed::OBJECT_DETAIL) && !s.changed.contains(&world_at_speed::OBJECT_DETAIL) {
+            s.changed.push(world_at_speed::OBJECT_DETAIL);
+            pushed = true;
+        }
+        if pushed {
+            mark_changed(false);
+        }
     }
     if CHANGED.load(Acquire)
         && crate::render::pictures_given_up() < GIVEN_UP
@@ -2167,10 +2223,11 @@ unsafe fn hand_over(manager: usize, m: &SettingsManager) {
     }
     let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
     let block = copy.as_mut_ptr().cast::<u8>();
-    let given = {
+    let (given, loud) = {
         let mut guard = state();
         let Some(s) = guard.as_mut() else { return };
         CHANGED.store(false, Relaxed);
+        let loud = LOUD_CHANGE.swap(false, AcqRel);
         if PICKED.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
             TAKEN.store(crate::render::frames::now(), Relaxed);
             let together = GATHERED.swap(0, Relaxed);
@@ -2179,10 +2236,11 @@ unsafe fn hand_over(manager: usize, m: &SettingsManager) {
             }
         }
         // SAFETY: as many bytes on both sides; the copy is ours alone.
-        unsafe {
+        let given = unsafe {
             std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE);
             changing(s, Block(block))
-        }
+        };
+        (given, loud)
     };
     if given.is_empty() {
         return;
@@ -2193,7 +2251,11 @@ unsafe fn hand_over(manager: usize, m: &SettingsManager) {
         let take: extern "system" fn(usize, *const u8) -> u8 = std::mem::transmute(((table + m.set_slot) as *const usize).read());
         take(manager, block) & 1 != 0
     };
-    tracing::info!("settings: the engine {}: {given}", if took { "changes" } else { "has already" });
+    if loud {
+        tracing::info!("settings: the engine {}: {given}", if took { "changes" } else { "has already" });
+    } else {
+        tracing::debug!("settings: the engine {}: {given}", if took { "changes" } else { "has already" });
+    }
 }
 
 /// Puts [`applying`] before the engine's own function that makes settings current, and [`asked`] before the one that says whether there are new ones.
@@ -2238,6 +2300,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         }
     }
     engine::cutscene_bars::show(wanted(Target::Ours(Ours::CutsceneBars)) != Some(0.0));
+    world_at_speed::install();
     Ok(())
 }
 
@@ -3601,5 +3664,14 @@ mod tests {
         assert_eq!(meant(def, "on"), Some(1.0));
         assert_eq!(meant(def, "1"), Some(1.0));
         assert_eq!(meant(def, "bogus"), None);
+    }
+
+    #[test]
+    fn draw_player_chosen_detects_explicit_draw_distance_and_own() {
+        assert!(!draw_player_chosen(&opts("")));
+        assert!(!draw_player_chosen(&opts("draw_distance = default\n")));
+        assert!(draw_player_chosen(&opts("draw_distance = 100%\n")));
+        assert!(draw_player_chosen(&opts("draw_distance = 60%\n")));
+        assert!(draw_player_chosen(&opts("draw_distance = own\n")));
     }
 }

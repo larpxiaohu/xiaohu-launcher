@@ -31,6 +31,16 @@ pub(crate) const ROW: &str = "extra_fps";
 pub(super) const BY_ITSELF: bool = true;
 /// The step it has then, as the row's value.
 pub(super) const ITS_STEP: &str = "2";
+/// Whether `slant` stays out of what comes by itself on a PC with [`FEW_THREADS`] usable threads or fewer, where the processor is the limit and
+/// coarser filtering only helps the card: there it blurs roads at a low angle and wins nothing. (A player's i3 with an RTX 4060, 1 January 2027: no processor
+/// free in 97 to 100 % of the long frames.) `true` leaves it out of the switches and of F1's text; a step chosen by hand has it all the same. **`false`: as it was.**
+pub(super) const SLANT_SKIPS_FEW_THREADS: bool = true;
+const FEW_THREADS: usize = 8;
+
+/// Whether `slant` stays out of what comes by itself on a PC with `usable` usable threads.
+fn slant_skipped_for(usable: usize, skips: bool) -> bool {
+    skips && usable <= FEW_THREADS
+}
 /// The line of the menu's own file that says the player has been told.
 const TOLD: &str = "extra_fps_told";
 
@@ -75,14 +85,12 @@ fn is_rtx_50(card: &str) -> bool {
 enum Own {
     /// A line of the menu's own file, whatever it says (one carried over from Classic too).
     Row(&'static str),
-    /// Such a line that says "on".
-    RowOn(&'static str),
     /// An option of `crate::settings`, chosen by whatever way, or left to the engine with `own`.
     Setting(&'static str),
     /// A variable from outside.
     Said(&'static str),
 }
-use Own::{Row, RowOn, Said, Setting};
+use Own::{Row, Said, Setting};
 
 struct Part {
     /// Its word in the log, and in the text that says what one may see: `look.extra_fps.<word>`.
@@ -102,17 +110,24 @@ struct Part {
 /// measured. "Faster" has only what is known to win: the lighter model gives nearly all of it. What nobody has measured or looked at yet is in "Fastest" alone.
 /// Not by itself: `level`. What lights the hits of rays takes glass for solid where its texture is read too coarsely (`render/samplers.rs`), and nobody has
 /// looked at a room behind a window with it. Nor `lamps`: where many lamps meet at night what moves
-/// loses its shadow, and nobody has measured what that gives. `sun` and `slant` never ran on an RTX 50, a Radeon or an Intel card.
+/// loses its shadow, and nobody has measured what that gives. `slant` never ran on an RTX 50, a Radeon or an Intel card.
+///
+/// `slant` has 8 samples and not 4, as 4.3.1 had: with 4 a road is read too coarsely from some four times the camera's height on, 6 to 10 metres away, and the
+/// blur is as many drawn points wide at every size, so the fewer are drawn the larger it is on the screen. A player at 1112x624 wrote of pixelated roads.
+/// With 8 it begins twice as far off. It should keep about half of what 4 saved (reckoned: each halving takes as much off; not measured).
 ///
 /// Never `XIAOHU_NATIVE_PC_SKY_REST`, which was here until 1 January 2027: it leaves out the sky's work by the number of the frame alone, and the title does some
 /// of that work in some frames only. What falls into a frame at rest is never done, and the sky stayed as by day after the clock had gone from 13:00 to 23:00.
+///
+/// Never `XIAOHU_NATIVE_PC_CASCADE_REST` and `_FAST`, which both steps had in 4.3.1: a map of the sun's that rests has each car where it was a frame ago, so the
+/// lit rear of one that drives away from the sun lies behind its own old rear. It is dark in every other frame, from some 11 metres on. A player saw vehicles
+/// blink, and a film of a taxi shows it (1 January 2027).
 #[rustfmt::skip]
 const PARTS: &[Part] = &[
     Part { word: "model", seen: true, says: &[("XIAOHU_NATIVE_DLSS_LIGHTER", ["1", "1"])], yields: &[Setting("dlss_preset")], nvidia: true, by: By::Nvidias },
-    Part { word: "sun", seen: true, says: &[("XIAOHU_NATIVE_PC_CASCADE_REST", ["1", "1"]), ("XIAOHU_NATIVE_PC_CASCADE_REST_FAST", ["", "1"])], yields: &[RowOn("crisp_shadows"), Said("XIAOHU_NATIVE_CRISP_SHADOWS")], nvidia: false, by: By::Older },
     Part { word: "level", seen: true, says: &[("XIAOHU_NATIVE_CALM_MIP", ["", "1"]), ("XIAOHU_NATIVE_CALM_MIP_BY", ["", "0.585"])], yields: &[Setting("mip_bias"), Setting("texture_level_bias")], nvidia: false, by: By::Nobody },
     Part { word: "further", seen: true, says: &[("XIAOHU_NATIVE_OPTIMISED_FURTHER", ["", "1"])], yields: &[Row("optimised"), Said("XIAOHU_NATIVE_OPTIMISED")], nvidia: false, by: By::All },
-    Part { word: "slant", seen: true, says: &[("XIAOHU_NATIVE_ANISO_CAP", ["", "1"]), ("XIAOHU_NATIVE_ANISO_CAP_MAX", ["", "4"])], yields: &[Row("aniso"), Said("XIAOHU_NATIVE_ANISO")], nvidia: false, by: By::Older },
+    Part { word: "slant", seen: true, says: &[("XIAOHU_NATIVE_ANISO_CAP", ["", "1"]), ("XIAOHU_NATIVE_ANISO_CAP_MAX", ["", "8"])], yields: &[Row("aniso"), Said("XIAOHU_NATIVE_ANISO")], nvidia: false, by: By::Older },
     Part { word: "lamps", seen: true, says: &[("XIAOHU_NATIVE_PC_FEWER_LAMP_MAPS", ["", "1"])], yields: &[Setting("local_shadow_quality")], nvidia: false, by: By::Nobody },
 ];
 
@@ -122,8 +137,11 @@ impl Part {
         self.given(step).next().is_some()
     }
 
-    /// Whether a card of this make has it where nobody chose.
-    fn is_by_itself(&self, make: Make) -> bool {
+    /// Whether a card of this make has it where nobody chose. `skip_slant`: a PC with few usable threads where coarser filtering only helps the card.
+    fn is_by_itself(&self, make: Make, skip_slant: bool) -> bool {
+        if self.word == "slant" && skip_slant {
+            return false;
+        }
         match self.by {
             By::Nobody => false,
             By::Older => make == Make::Older,
@@ -173,11 +191,11 @@ pub(super) fn step(settings: &Path) -> usize {
 }
 
 /// The card this run began with, and whether it has the step because nobody chose: for the words of the menu and for the note.
-static MAKE: OnceLock<(Make, bool)> = OnceLock::new();
+static MAKE: OnceLock<(Make, bool, bool)> = OnceLock::new();
 
 /// What the player is told once, at the first start that has it on by itself: over which head, and the words. Writes that down. Once the menu is loaded.
 pub(crate) fn tells_once() -> Option<(String, String)> {
-    if runs() == 0 || !MAKE.get().is_some_and(|(_, itself)| *itself) {
+    if runs() == 0 || !MAKE.get().is_some_and(|(_, itself, _)| *itself) {
         return None;
     }
     let mut guard = super::super::state();
@@ -230,9 +248,9 @@ fn plan(step: usize, nvidia: bool, is_his: impl Fn(Own) -> bool) -> Plan {
 }
 
 /// `itself`: nobody chose, and the card is of this make. `is_his`: whether the player set that himself.
-fn plan_of(step: usize, nvidia: bool, itself: Option<Make>, is_his: impl Fn(Own) -> bool) -> Plan {
+fn plan_of(step: usize, nvidia: bool, itself: Option<(Make, bool)>, is_his: impl Fn(Own) -> bool) -> Plan {
     let mut plan = Plan::default();
-    for part in PARTS.iter().filter(|part| part.is_in(step) && (nvidia || !part.nvidia) && itself.is_none_or(|make| part.is_by_itself(make))) {
+    for part in PARTS.iter().filter(|part| part.is_in(step) && (nvidia || !part.nvidia) && itself.is_none_or(|(make, skip_slant)| part.is_by_itself(make, skip_slant))) {
         let his = |outside: bool| part.yields.iter().any(|&own| matches!(own, Said(_)) == outside && is_his(own));
         let speaks = |voice| match voice {
             Voice::Outside => his(true),
@@ -262,12 +280,12 @@ pub(super) fn at_the_start(settings: &Path) -> Vec<(&'static str, &'static str)>
     let card = crate::settings::before_load(settings, |_| false).card.unwrap_or_default();
     let make = make_of(&card);
     let nvidia = make != Make::Other;
-    let _ = MAKE.set((make, itself));
+    let skip_slant = slant_skipped_for(xiaohu_native_core::processors::usable(), SLANT_SKIPS_FEW_THREADS);
+    let _ = MAKE.set((make, itself, skip_slant));
     // (What "60 fps" holds in this start is what "60 fps" says, whatever the player's files have: see `beside_sixty`.)
     let held = |row: &str| super::sixty_own::variable_of(row).is_some_and(super::begin::of_sixty);
-    let plan = plan_of(step, nvidia, itself.then_some(make), |own| match own {
+    let plan = plan_of(step, nvidia, itself.then_some((make, skip_slant)), |own| match own {
         Row(row) => kept(row).is_some() && !held(row),
-        RowOn(row) => kept(row).is_some_and(|value| value.trim() == "1"),
         Setting(key) => chosen.contains(&key) && !held(key),
         Said(variable) => outside(variable),
     });
@@ -277,15 +295,26 @@ pub(super) fn at_the_start(settings: &Path) -> Vec<(&'static str, &'static str)>
 
 /// What one may see of it with the value at place `step` of the row; `itself`: nobody chose it, so only the parts count that are on then. None: it is off.
 pub(in crate::panels::f1) fn note(step: usize, itself: bool) -> Option<String> {
-    let make = MAKE.get().map_or(Make::Older, |(make, _)| *make);
-    let seen: Vec<&str> = PARTS.iter().filter(|part| part.seen && part.is_in(step) && (!itself || part.is_by_itself(make))).map(|part| i18n::text(text_of(part.word))).collect();
+    let (make, skip_slant) = MAKE.get().map_or_else(
+        || (Make::Older, slant_skipped_for(xiaohu_native_core::processors::usable(), SLANT_SKIPS_FEW_THREADS)),
+        |&(make, _, skip_slant)| (make, skip_slant),
+    );
+    note_of(step, itself, make, skip_slant)
+}
+
+fn note_of(step: usize, itself: bool, make: Make, skip_slant: bool) -> Option<String> {
+    let seen: Vec<&str> = seen_of(step, itself, make, skip_slant).map(|part| i18n::text(text_of(part.word))).collect();
     (!seen.is_empty()).then(|| i18n::format("look.extra_fps.sees", &[&seen.join("; ")]))
+}
+
+/// The parts one may see on a card of this make: what is there for NVIDIA's alone is not on another, whoever chose the step.
+fn seen_of(step: usize, itself: bool, make: Make, skip_slant: bool) -> impl Iterator<Item = &'static Part> {
+    PARTS.iter().filter(move |part| part.seen && part.is_in(step) && (make != Make::Other || !part.nvidia) && (!itself || part.is_by_itself(make, skip_slant)))
 }
 
 fn text_of(word: &str) -> &'static str {
     match word {
         "slant" => "look.extra_fps.slant",
-        "sun" => "look.extra_fps.sun",
         "lamps" => "look.extra_fps.lamps",
         "level" => "look.extra_fps.level",
         "further" => "look.extra_fps.further",
@@ -313,6 +342,17 @@ mod tests {
         assert_eq!(["", "0", "1", "on", "2", "fastest"].map(token), ["0", "0", "1", "1", "2", "2"]);
         assert_eq!(plan(0, true, NOBODY), Plan::default());
         assert!(note(0, false).is_none() && note(3, false).is_none());
+    }
+
+    /// On a Radeon or an Intel card the first step has nothing, and neither step says anything of the lighter model. The row's text says the same there.
+    #[test]
+    fn another_makers_card_is_promised_nothing_of_nvidias() {
+        for step in [1, 2] {
+            let words = |make| seen_of(step, false, make, false).map(|part| part.word).collect::<Vec<_>>();
+            assert!(words(Make::Older).contains(&"model") && !words(Make::Other).contains(&"model"));
+            assert_eq!(words(Make::Other).is_empty(), plan(step, false, NOBODY).gives.is_empty(), "{step}");
+        }
+        assert!(plan(1, false, NOBODY).gives.is_empty(), "the texts extra_fps_other say that the first step does nothing");
     }
 
     /// What the player set himself wins, part by part, and takes nothing else with it.
@@ -352,7 +392,7 @@ mod tests {
         }
         assert_eq!(asked_of(Some("0"), Some("2"), true), (0, false));
         assert_eq!(ITS_STEP, super::super::begin::value_by_itself(ROW));
-        for key in ["look.extra_fps.is_on", "look.extra_fps.default", "look.start.extra_fps_here.about"] {
+        for key in ["look.extra_fps.is_on", "look.extra_fps.default", "look.start.extra_fps_here.about", "look.start.extra_fps_other.about", "look.start.extra_fps_other_here.about"] {
             assert!(i18n::lookup(key).is_some(), "{key}");
         }
     }
@@ -362,20 +402,41 @@ mod tests {
     fn by_itself_it_has_only_what_ran_on_such_a_card() {
         let cards = ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2060", "NVIDIA GeForce RTX 5070", "NVIDIA GeForce GTX 1660 Ti", "AMD Radeon RX 9070 XT", "Intel(R) Arc(TM) B580 Graphics", ""];
         assert_eq!(cards.map(make_of), [Make::Older, Make::Older, Make::Older, Make::Nvidia, Make::Nvidia, Make::Other, Make::Other, Make::Other]);
-        let words = |make: Make| PARTS.iter().filter(|part| part.is_in(2) && part.is_by_itself(make)).map(|part| part.word).collect::<Vec<_>>();
-        assert_eq!(words(Make::Older), ["model", "sun", "further", "slant"]);
+        let words = |make: Make| PARTS.iter().filter(|part| part.is_in(2) && part.is_by_itself(make, false)).map(|part| part.word).collect::<Vec<_>>();
+        assert_eq!(words(Make::Older), ["model", "further", "slant"]);
         assert_eq!(words(Make::Nvidia), ["model", "further"]);
         assert_eq!(words(Make::Other), ["further"]);
         for make in [Make::Older, Make::Nvidia, Make::Other] {
-            let gives = plan_of(2, make != Make::Other, Some(make), NOBODY).gives;
+            let gives = plan_of(2, make != Make::Other, Some((make, false)), NOBODY).gives;
             assert!(gives.iter().all(|(variable, _)| !variable.contains("CALM_MIP") && !variable.contains("FEWER_LAMP_MAPS")), "{make:?}");
             // The player's own rows win here as well: what is left gives way to none.
-            let left = plan_of(2, make != Make::Other, Some(make), |_| true).gives;
+            let left = plan_of(2, make != Make::Other, Some((make, false)), |_| true).gives;
             assert!(left.iter().all(|given| PARTS.iter().any(|part| part.yields.is_empty() && part.given(2).any(|other| other == *given))), "{make:?}");
         }
         for given in [("XIAOHU_NATIVE_CALM_MIP", "1"), ("XIAOHU_NATIVE_PC_FEWER_LAMP_MAPS", "1")] {
             assert!(plan(2, true, NOBODY).gives.contains(&given), "who chooses it has all of it: {given:?}");
         }
+    }
+
+    /// On a PC with 8 usable threads or fewer, `slant` stays out of what comes by itself (and out of F1's text), while a step chosen by hand keeps it.
+    #[test]
+    fn slant_skips_few_threads_by_itself_only() {
+        assert_eq!([4, 8, 9, 12, 16].map(|n| slant_skipped_for(n, true)), [true, true, false, false, false]);
+        assert_eq!([4, 8, 12].map(|n| slant_skipped_for(n, false)), [false, false, false]);
+        let slant = i18n::text("look.extra_fps.slant");
+        // By itself on RTX 20/30/40 with <= 8 usable threads: slant is omitted from switches and F1's text.
+        let skipped = plan_of(2, true, Some((Make::Older, true)), NOBODY);
+        assert!(skipped.gives.iter().all(|(var, _)| !var.contains("ANISO_CAP")));
+        assert!(skipped.gives.iter().any(|(var, _)| *var == "XIAOHU_NATIVE_DLSS_LIGHTER"));
+        assert!(!note_of(2, true, Make::Older, true).unwrap().contains(slant));
+        // With > 8 usable threads: slant stays by itself and in F1's text.
+        let kept = plan_of(2, true, Some((Make::Older, false)), NOBODY);
+        assert!(kept.gives.iter().any(|(var, _)| *var == "XIAOHU_NATIVE_ANISO_CAP"));
+        assert!(note_of(2, true, Make::Older, false).unwrap().contains(slant));
+        // Chosen by hand on <= 8 usable threads: slant stays in both switches and F1's text.
+        let chosen = plan(2, true, NOBODY);
+        assert!(chosen.gives.iter().any(|(var, _)| *var == "XIAOHU_NATIVE_ANISO_CAP"));
+        assert!(note_of(2, false, Make::Older, true).unwrap().contains(slant));
     }
 
     /// Where both are on and ask for the same thing, the one that gives more frames counts, whichever stands first, and nothing is said twice.
@@ -405,12 +466,19 @@ mod tests {
         assert!(PARTS.iter().filter(|part| part.nvidia).flat_map(|part| part.given(2)).all(|given| !others.contains(&given)));
     }
 
-    /// "Faster" is the lighter model and the sun's far maps, nothing nobody has measured; on a card that is not NVIDIA's the maps are left.
+    /// "Faster" is the lighter model and nothing nobody has measured; on a card that is not NVIDIA's nothing is left of it.
     #[test]
     fn faster_has_only_what_is_known_to_win() {
-        let (model, maps) = (("XIAOHU_NATIVE_DLSS_LIGHTER", "1"), ("XIAOHU_NATIVE_PC_CASCADE_REST", "1"));
-        assert_eq!(plan(1, true, NOBODY).gives, vec![model, maps]);
-        assert_eq!(plan(1, false, NOBODY).gives, vec![maps]);
+        assert_eq!(plan(1, true, NOBODY).gives, vec![("XIAOHU_NATIVE_DLSS_LIGHTER", "1")]);
+        assert_eq!(plan(1, false, NOBODY), Plan::default());
+    }
+
+    /// What moves is lit from where it was where a map of the sun's rests, and blinks: no step and no card has that.
+    #[test]
+    fn no_map_of_the_suns_rests() {
+        for variable in ["XIAOHU_NATIVE_PC_CASCADE_REST", "XIAOHU_NATIVE_PC_CASCADE_REST_FAST"] {
+            assert!(!variables().contains(&variable), "{variable}");
+        }
     }
 
     /// Work the title does in some frames only must not be left out by the number of the frame: no step and no card has these.
@@ -427,7 +495,7 @@ mod tests {
         for part in PARTS {
             for own in part.yields {
                 match own {
-                    Row(row) | RowOn(row) => assert!(super::super::super::extra::start(row).is_some(), "{row}"),
+                    Row(row) => assert!(super::super::super::extra::start(row).is_some(), "{row}"),
                     Setting(key) => assert!(xiaohu_native_game::settings::SETTINGS.iter().any(|def| def.key == *key), "{key}"),
                     Said(variable) => assert!(variable.starts_with("XIAOHU_NATIVE_")),
                 }

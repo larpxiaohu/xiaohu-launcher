@@ -66,6 +66,7 @@ extern "system" fn made(reset: usize) {
     if shared != 0 {
         tracing::info!("the engine: {shared} slots of the reflections' second list of tiles got their own objects back");
     }
+    super::refl_rays::sync();
 }
 
 /// The engine gives all of them back: each object once.

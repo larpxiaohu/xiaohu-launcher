@@ -28,6 +28,8 @@ pub(crate) mod cutscene_question;
 mod drawn_steps;
 mod early_flush;
 pub(crate) mod empty_effects;
+pub(crate) mod face_reach;
+pub(crate) mod faces;
 mod fast_shared_pages;
 mod far_beat;
 pub(crate) mod far_detail;
@@ -52,6 +54,7 @@ mod instance_list;
 mod job_wake_graded;
 pub(crate) mod jobs;
 pub(crate) mod lamp_budget;
+pub(crate) mod lamps_hidden;
 pub(crate) mod light_halves;
 pub(crate) mod light_parts;
 mod light_grids;
@@ -60,8 +63,11 @@ mod lock_loop;
 mod many_doors;
 pub mod map_cursor;
 mod mends;
+pub(crate) mod meshlet_cull_lazy;
 pub(crate) mod mirror_rest;
 pub(crate) mod model_detail;
+pub(crate) mod models_by_pixels;
+pub(crate) mod motion_rest;
 mod mpmc_pause;
 pub(crate) mod object_room;
 mod one_shot;
@@ -82,11 +88,13 @@ mod ray_scene;
 mod record_guard;
 mod record_room;
 pub(crate) mod recording_blocks;
+pub(crate) mod refl_rays;
 mod reflection_tiles;
 mod requests;
 pub mod shapes;
 mod save_wait;
 mod shadow_sharpness;
+pub(crate) mod shadow_simpler;
 mod sharp_shadows;
 mod shared_shader;
 pub(crate) mod sky_rest;
@@ -104,17 +112,21 @@ pub(crate) mod title_ends;
 mod tree_change;
 mod tree_keys;
 mod tree_quality;
+pub(crate) mod trees_at_speed;
 mod vehicle_pools;
 mod uploads;
 pub mod view_angle;
+mod view_guards;
 pub(crate) mod beats;
 pub(crate) mod puddle_rest;
 mod wait_events;
 mod warm_wakes;
 mod water_clock;
+pub(crate) mod water_hidden;
 pub(crate) mod water_rest;
 pub(crate) mod wave_rest;
-mod weather;
+pub(crate) mod weather;
+pub(crate) mod weather_told;
 mod weathers;
 pub mod wide_interface;
 mod wide_spare;
@@ -123,6 +135,38 @@ mod world_fade;
 pub(crate) use mends::{over_60, scripts_asked};
 pub use small::leave_out_levels;
 pub(crate) use small::set_auto_coarser;
+
+/// Whether something is looked at closely ([`fast_sim::close`]), for who is no part of the engine's. Where the title's program lies is not known: yes.
+pub(crate) fn is_looked_at_closely() -> bool {
+    let base = crate::scripthook::base();
+    // SAFETY: the title's program of this build lies there, or nothing is asked.
+    base == 0 || unsafe { fast_sim::close(base) }
+}
+
+/// Whether a weapon is aimed (holding through the ~0.38 s zoom-out/DoF transition after trigger release, `aim_range.rs`).
+pub(crate) fn is_aiming() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Release}};
+    const AIM_HOLD_US: u64 = 500_000;
+    static AIM_HOLD_UNTIL_US: AtomicU64 = AtomicU64::new(0);
+
+    let base = crate::scripthook::base();
+    if base == 0 {
+        return true;
+    }
+    let now_us = beats::now_us();
+    // SAFETY: the title's program of this build lies there, or nothing is asked.
+    if unsafe { aim_range::is_aiming(base) } {
+        AIM_HOLD_UNTIL_US.fetch_max(now_us.saturating_add(AIM_HOLD_US), Release);
+        return true;
+    }
+    let until = AIM_HOLD_UNTIL_US.load(Acquire);
+    until != 0 && now_us < until
+}
+
+/// Whether a weapon is aimed or it is raining (`aim_range`, `rain`), so `enlarged_rest` keeps the enlarged depth made.
+pub(crate) fn is_aiming_or_raining() -> bool {
+    is_aiming() || rain::is_raining(crate::scripthook::base())
+}
 
 /// Where the engine has its functions and data.
 pub fn places() -> Result<&'static Hooks, String> {
@@ -225,15 +269,21 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         console_only::install(base);
         body_detail::install(base);
         water_rest::install(base);
+        water_hidden::install(base);
         puddle_rest::install(base);
-        probe_rest::install(base);
         gather_rest::install(base);
         mirror_rest::install(base);
+        refl_rays::install(base);
+        // (Behind `gather_rest` and `mirror_rest`: `drive_watch` checks whether either is in place.)
+        probe_rest::install(base);
         camera_place::install(base);
         wave_rest::install(base);
         fog_rest::install(base);
         cascade_rest::install(base);
         lamp_budget::install(base);
+        lamps_hidden::install(base);
+        meshlet_cull_lazy::install(base);
+        face_reach::install(base);
         sun_form::install(base);
         shadow_sharpness::install(base);
         crisp_shadows::install(base);
@@ -292,20 +342,26 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         tree_change::install(base)?;
         let trees = tree_quality::install(base)?;
         model_detail::install(base, trees)?;
+        models_by_pixels::install(base);
         gradient::install(base)?;
+        shadow_simpler::install(base);
+        trees_at_speed::install(base);
     }
     // SAFETY: all engine sites are still idle. Abort startup on a partial installation.
     unsafe { fast_sim::install(base)? };
     // SAFETY: as above. (Behind that one: its rates may stand at the same call, and then this takes none.)
     unsafe { far_beat::install(base) };
-    // (These two only if they are asked for: `XIAOHU_NATIVE_WEATHER_FIX=1`, `XIAOHU_NATIVE_RAIN_FIX=1` or the setting.)
+    // (The first is there by itself, `XIAOHU_NATIVE_WEATHER_FIX=0`: not; the rain only if it is asked for, `XIAOHU_NATIVE_RAIN_FIX=1` or the setting.)
     weather::install(base);
+    weather_told::install(base);
     rain::install(base, weather::installed());
     let keep_yield = parts::KEEP_YIELD.is_in_place() && !parts::KEEP_YIELD.turns() && std::env::var_os("XIAOHU_NATIVE_PC_KEEP_YIELD").is_none();
     let sound_apart = std::env::var_os("XIAOHU_NATIVE_SOUND_APART").is_none();
     if let Some(line) = few_processors_line(
         xiaohu_native_core::processors::usable(),
+        xiaohu_native_core::processors::fast(),
         xiaohu_native_core::few::on_wine(),
+        xiaohu_native_core::few::by_fast(),
         [
             ("XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL", jobs::sleeps_at_once_by_few()),
             ("XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST", order::short_jobs_by_few()),
@@ -319,13 +375,22 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// One line for the log naming what is on by itself because this process has twelve usable processors or fewer (not on Wine).
-fn few_processors_line(usable: usize, wine: bool, active: [(&str, bool); 4]) -> Option<String> {
-    if !xiaohu_native_core::few::is_twelve_or_fewer(usable, wine) {
+/// One line for the log naming what is on by itself because this process has twelve counted processors or fewer (not on Wine).
+fn few_processors_line(usable: usize, fast: usize, wine: bool, by_fast: bool, active: [(&str, bool); 4]) -> Option<String> {
+    let counted = xiaohu_native_core::few::counted_with(usable, fast, by_fast);
+    if !xiaohu_native_core::few::is_twelve_or_fewer(counted, wine) {
         return None;
     }
     let on: Vec<&str> = active.into_iter().filter_map(|(name, on)| on.then_some(name)).collect();
-    (!on.is_empty()).then(|| format!("processors: {usable} usable (12 or fewer): on by themselves: {} (=0 turns each off)", on.join(", ")))
+    if on.is_empty() {
+        return None;
+    }
+    let count = if by_fast && fast < usable {
+        format!("{fast} fast of {usable} usable (12 or fewer, XIAOHU_NATIVE_FEW_BY_FAST=1)")
+    } else {
+        format!("{usable} usable (12 or fewer)")
+    };
+    Some(format!("processors: {count}: on by themselves: {} (=0 turns each off)", on.join(", ")))
 }
 
 #[cfg(test)]
@@ -341,18 +406,79 @@ mod tests {
             ("XIAOHU_NATIVE_SOUND_APART", true),
         ];
         assert_eq!(
-            few_processors_line(12, false, all).as_deref(),
+            few_processors_line(12, 12, false, false, all).as_deref(),
             Some("processors: 12 usable (12 or fewer): on by themselves: XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL, XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST, XIAOHU_NATIVE_PC_KEEP_YIELD, XIAOHU_NATIVE_SOUND_APART (=0 turns each off)")
         );
         let one_off = [all[0], all[1], ("XIAOHU_NATIVE_PC_KEEP_YIELD", false), all[3]];
         assert_eq!(
-            few_processors_line(8, false, one_off).as_deref(),
+            few_processors_line(8, 8, false, false, one_off).as_deref(),
             Some("processors: 8 usable (12 or fewer): on by themselves: XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL, XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST, XIAOHU_NATIVE_SOUND_APART (=0 turns each off)")
         );
         let none = all.map(|(name, _)| (name, false));
-        assert_eq!(few_processors_line(12, false, none), None);
-        assert_eq!(few_processors_line(13, false, all), None);
-        assert_eq!(few_processors_line(20, false, all), None);
-        assert_eq!(few_processors_line(12, true, all), None);
+        assert_eq!(few_processors_line(12, 12, false, false, none), None);
+        assert_eq!(few_processors_line(13, 13, false, false, all), None);
+        assert_eq!(few_processors_line(20, 20, false, false, all), None);
+        assert_eq!(few_processors_line(12, 12, true, false, all), None);
+    }
+
+    /// Made-up processors: every few-core rule today (by usable) vs with `XIAOHU_NATIVE_FEW_BY_FAST=1` (by fast on hybrids).
+    /// Nothing changes on processors with one kind of core (`fast == usable`).
+    #[test]
+    fn few_by_fast_rules_on_hybrid_and_alike_processors() {
+        use xiaohu_native_core::few;
+        #[derive(Debug, PartialEq, Eq)]
+        struct Rules {
+            sound_apart: bool,
+            recorders: Option<usize>,
+            workers_sleep_at_once: bool,
+            short_jobs_first: bool,
+            keep_yield: bool,
+            has_few_line: bool,
+        }
+        let all = [
+            ("XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL", true),
+            ("XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST", true),
+            ("XIAOHU_NATIVE_PC_KEEP_YIELD", true),
+            ("XIAOHU_NATIVE_SOUND_APART", true),
+        ];
+        let decide = |usable: usize, fast: usize, by_fast: bool| {
+            let counted = few::counted_with(usable, fast, by_fast);
+            Rules {
+                sound_apart: few::on_twelve_with(None, counted, false),
+                recorders: threads::default_workers(8, counted),
+                workers_sleep_at_once: jobs::sleeps_at_once_for(counted, true),
+                short_jobs_first: few::on_twelve_with(None, counted, false),
+                keep_yield: few::is_twelve_or_fewer(counted, false),
+                has_few_line: few_processors_line(usable, fast, false, by_fast, all).is_some(),
+            }
+        };
+        let row = |few_on: bool, recorders: usize| Rules {
+            sound_apart: few_on,
+            recorders: Some(recorders),
+            workers_sleep_at_once: few_on,
+            short_jobs_first: few_on,
+            keep_yield: few_on,
+            has_few_line: few_on,
+        };
+        let cases = [
+            ("6P+8E no-HT (14)", 14, 6, row(false, 7), row(true, 6)),
+            ("8P+16E (24)", 24, 8, row(false, 8), row(true, 6)),
+            ("8P+12E (20)", 20, 8, row(false, 8), row(true, 6)),
+            ("6P-HT+4E (16)", 16, 12, row(false, 8), row(true, 6)),
+            ("Ryzen 16 alike", 16, 16, row(false, 8), row(false, 8)),
+            ("8 alike", 8, 8, row(true, 6), row(true, 6)),
+        ];
+        for (name, usable, fast, today, then) in cases {
+            assert_eq!(decide(usable, fast, false), today, "{name} today");
+            assert_eq!(decide(usable, fast, true), then, "{name} with FEW_BY_FAST=1");
+        }
+        for n in [4, 6, 8, 12, 14, 16, 20, 24, 32] {
+            assert_eq!(decide(n, n, true), decide(n, n, false), "{n} alike rules");
+            assert_eq!(few_processors_line(n, n, false, true, all), few_processors_line(n, n, false, false, all), "{n} alike line");
+        }
+        assert_eq!(
+            few_processors_line(24, 8, false, true, all).as_deref(),
+            Some("processors: 8 fast of 24 usable (12 or fewer, XIAOHU_NATIVE_FEW_BY_FAST=1): on by themselves: XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL, XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST, XIAOHU_NATIVE_PC_KEEP_YIELD, XIAOHU_NATIVE_SOUND_APART (=0 turns each off)")
+        );
     }
 }

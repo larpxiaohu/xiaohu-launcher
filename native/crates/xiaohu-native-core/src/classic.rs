@@ -807,7 +807,7 @@ mod tests {
             let out = translate("", &format!("weather = {word}\n"), "");
             (out.setting("weather").map(str::to_owned), out.variables().map(|(_, value)| value.to_owned()).collect::<String>())
         };
-        assert_eq!(["game", "story", "varied"].map(weather), [("game", "0"), ("game", "1"), ("varied", "0")].map(|(a, b)| (Some(a.to_owned()), b.to_owned())));
+        assert_eq!(["game", "story", "varied"].map(weather), [("game", ""), ("game", "1"), ("varied", "0")].map(|(a, b)| (Some(a.to_owned()), b.to_owned())));
         assert_eq!(translate("", "frame_rate = uncapped\n", "").setting("frame_rate"), Some("unlimited"));
         assert_eq!(translate("", "frame_rate = 90\n", "").setting("frame_rate"), Some("90"));
         assert_eq!(translate("", "frame_rate = 9\n", "").setting("frame_rate"), None);

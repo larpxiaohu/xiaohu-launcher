@@ -1,5 +1,6 @@
 //! Xiaohu Native's settings for the optional native NGX neural pass.
 use crate::panels::f1::base::gpu::dlss::neural::{self as nr, DEFAULTS, Options};
+use crate::panels::f1::base::core::i18n;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -78,7 +79,7 @@ fn idx(k: &str) -> usize {
     ROWS.iter().position(|r| r.0 == k).expect("known NR row")
 }
 pub(super) fn label(k: &str) -> String {
-    ROWS[idx(k)].1.into()
+    i18n::lookup(&format!("look.neural.{k}.label")).unwrap_or_else(|| i18n::said_whole(ROWS[idx(k)].1)).into()
 }
 fn choices(k: &str) -> Vec<String> {
     match k {
@@ -168,6 +169,20 @@ pub(super) struct Row {
     pub help: String,
 }
 pub(super) fn default_index(key:&str)->usize {get(DEFAULTS,key)}
+/// The row as the menu shows it. (The values of [`row`] are the words of `dlss5.ini` and of the player's own profiles, and stay English.)
+pub(super) fn in_words(key: &str) -> Row {
+    let mut of = row(key);
+    for value in &mut of.values {
+        let said = match value.as_str() {
+            "Off" => "menu.choice.off",
+            "On" => "menu.choice.on",
+            "Auto" => "menu.choice.auto",
+            _ => continue,
+        };
+        *value = i18n::text(said).to_owned();
+    }
+    of
+}
 pub(super) fn row(key: &str) -> Row {
     let o = *CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     Row {

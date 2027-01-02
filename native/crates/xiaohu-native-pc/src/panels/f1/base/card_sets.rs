@@ -58,13 +58,15 @@ pub(super) struct May {
     pub(super) wider: bool,
     /// [`NEWEST`].
     pub(super) newest: bool,
+    /// [`WIDEST`]: [`widest_ones`]. No step of the rule brings it: most of them have never run.
+    pub(super) widest: bool,
 }
 
 impl May {
     /// `word`: what somebody says of a way's own switch, if anything.
     fn of(rule: u8, word: impl Fn(&str) -> Option<bool>) -> May {
         let on = |switch| word(switch).unwrap_or(rule >= 1);
-        May { sixty: on(WITH_SIXTY), ten: on(TEN), generated: on(WITH_GENERATED), wider: on(WIDER), newest: rule >= 2 }
+        May { sixty: on(WITH_SIXTY), ten: on(TEN), generated: on(WITH_GENERATED), wider: on(WIDER), newest: rule >= 2, widest: word(WIDEST).unwrap_or(false) }
     }
 
     pub(super) fn here() -> May {
@@ -99,6 +101,8 @@ pub(super) struct Sets {
     pub(super) wider: bool,
     /// [`NEWEST`].
     pub(super) newest: bool,
+    /// [`widest_ones`].
+    pub(super) widest: bool,
 }
 
 /// The rule.
@@ -113,6 +117,7 @@ pub(super) fn sets_for(s: &Situation, may: May) -> Sets {
         small: may.generated && saves_with_generated(s.pack, s.set, s.generates, eight),
         wider: may.wider && saves_wider(s.set, s.card, s.limited),
         newest: may.newest && (eight || ten) && s.pack != Some(false) && s.set != Some(false),
+        widest: may.widest && saves_wider(s.set, s.card, s.limited),
     }
 }
 
@@ -172,6 +177,9 @@ pub(super) fn at_the_start(settings: &Path, sixty: bool) {
     if sets.wider {
         WIDER_ONES.iter().for_each(|&variable| give_once(variable, "1", WIDER_WHY));
     }
+    if sets.widest {
+        widest_ones(s.generates).for_each(|variable| give_once(variable, "1", WIDER_WHY));
+    }
 }
 
 /// The same as [`give`], but nothing where the variable has a value already, whoever gave it: no set says a second time what another one said.
@@ -186,7 +194,7 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
-    const ALL: May = May { sixty: true, ten: true, generated: true, wider: true, newest: false };
+    const ALL: May = May { sixty: true, ten: true, generated: true, wider: true, newest: false, widest: false };
 
     fn here(card: &str, mib: u64) -> Situation<'_> {
         Situation { card: Some(card), limited: mib * MIB, sixty: false, generates: false, fills: false, pack: None, set: None }
@@ -252,6 +260,24 @@ mod tests {
         assert!(!against.newest && !against.wider);
         // Two that take far textures' detail for one shortage are never on together.
         assert!(NEWEST.contains(&("XIAOHU_NATIVE_VRAM_PRESSURE_STEADY", "1")) && NEWEST.contains(&("XIAOHU_NATIVE_CARD_LINE", "0")));
+    }
+
+    #[test]
+    fn the_widest_savings_come_by_their_own_word_alone() {
+        let asked = May::of(0, |switch| (switch == WIDEST).then_some(true));
+        assert_eq!(asked, May { widest: true, ..May::default() });
+        assert!((0..=2).all(|rule| !May::of(rule, |_| None).widest), "no step of the rule brings what has not run");
+        let twelve = here("NVIDIA GeForce RTX 4070", 12_010);
+        let has = |s: Situation| sets_for(&s, asked).widest;
+        for (sixty, generates) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert!(has(Situation { sixty, generates, ..twelve }));
+        }
+        assert!(!has(Situation { set: Some(false), ..twelve }));
+        assert!([here("NVIDIA GeForce RTX 5080", 16_303), here("AMD Radeon RX 7600", 8_176)].into_iter().all(|s| !has(s)));
+        // Two pictures of the window's go into one only where nobody makes pictures between them.
+        let in_one = "XIAOHU_NATIVE_SHOWN_IN_ONE";
+        assert!(widest_ones(false).any(|one| one == in_one) && !widest_ones(true).any(|one| one == in_one));
+        assert_eq!(widest_ones(true).count() + 1, widest_ones(false).count());
     }
 
     #[test]

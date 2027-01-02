@@ -971,7 +971,7 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// translators and trims added-slot thunk/setter-replay work from 3 threads
 /// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
 /// switch remains unchanged unless the user explicitly asks for `5`.
-fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
+pub(super) fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     if most <= BUILT {
         return None;
     }
@@ -1108,7 +1108,7 @@ pub fn recording_threads(base: usize) {
         }
     }
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked(asked_env.as_deref(), logical, (BUILT + s.added.len().min(xiaohu_native_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked(asked_env.as_deref(), xiaohu_native_core::few::counted(), (BUILT + s.added.len().min(xiaohu_native_loader::MAX_ADDED)).min(8)) else { return };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = xiaohu_native_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");

@@ -17,13 +17,13 @@
 //!
 //! The function and its place are Classic's (`crates/xiaohu-game/src/puddle_map.rs`, `XIAOHU_PUDDLE_MAP_HOLD`), of the same build; the rule for dry ground is
 //! new here.
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use xiaohu_native_game::hooks::Function;
 
-use super::parts::PUDDLE_REST;
+use super::parts::{PUDDLE_AT_SPEED, PUDDLE_REST};
 
 /// `record(phase, number)`: all of render phase 42 (push r15; push r14; push r12; push rsi; push rdi).
 const RECORD: Function = Function { rva: 0x122_D9D0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57], rip_relative: &[] };
@@ -63,11 +63,21 @@ const DRY_RISE: f32 = 0.5;
 const ELSEWHERE: f32 = 6.0;
 /// So many runs on end until the answer is one for the new place.
 const SETTLES: u32 = 5;
+/// At driving speed ([`FAST_SPEED_MPS`] and above), [`PUDDLE_AT_SPEED`] widens the dry step to [`FAST_DRY_STEP`] m
+/// (still strictly inside the 7.5 m map half-width even two steps old at 70 m/s = 250 km/h) and caps wet refreshes to 20 Hz ([`FAST_WET_US`]).
+const FAST_SPEED_MPS: f32 = 10.0;
+const FAST_DRY_STEP: f32 = 2.5;
+const FAST_WET_US: u64 = 50_000;
+const SPEED_ALPHA: f32 = 0.15;
+const SPEED_MAX_DT_US: u64 = 250_000;
 
 /// What the last runs drew and what came back.
 #[derive(Debug)]
 struct Rest {
     place: Option<[f32; 3]>,
+    /// Last seen position and timestamp (every frame, for horizontal speed estimation).
+    last_seen: Option<([f32; 3], u64)>,
+    speed_mps: f32,
     /// Runs still to come on end.
     settles: u32,
     /// Frames since the last run.
@@ -80,16 +90,37 @@ struct Rest {
 
 impl Rest {
     const fn new() -> Rest {
-        Rest { place: None, settles: 0, frames: 0, ran_us: 0, unread: false, dry: false }
+        Rest { place: None, last_seen: None, speed_mps: 0.0, settles: 0, frames: 0, ran_us: 0, unread: false, dry: false }
+    }
+
+    fn track_speed(&mut self, place: [f32; 3], now_us: u64) {
+        if let Some((was, was_us)) = self.last_seen {
+            let dt_us = now_us.saturating_sub(was_us);
+            let dist = (place[0] - was[0]).hypot(place[1] - was[1]);
+            if dt_us > SPEED_MAX_DT_US || dist >= ELSEWHERE || !dist.is_finite() {
+                self.speed_mps = 0.0;
+            } else if dt_us >= 1_000 {
+                let inst = (dist / (dt_us as f32 * 1e-6)).min(80.0);
+                self.speed_mps = if self.speed_mps == 0.0 { inst } else { self.speed_mps + (inst - self.speed_mps) * SPEED_ALPHA };
+            }
+        }
+        self.last_seen = Some((place, now_us));
     }
 
     /// Whether the phase runs in this frame, with its camera at `place`. When in doubt, it does.
+    #[cfg(test)]
     fn runs(&mut self, place: [f32; 3], now_us: u64) -> bool {
+        self.runs_with(place, now_us, true, false).0
+    }
+
+    /// Like [`Self::runs`], returning `(due, skipped_by_speed)` for live-toggleable `rest_on` ([`PUDDLE_REST`]) and `speed_on` ([`PUDDLE_AT_SPEED`]).
+    fn runs_with(&mut self, place: [f32; 3], now_us: u64, rest_on: bool, speed_on: bool) -> (bool, bool) {
         let sound = place.iter().all(|v| v.is_finite());
         let Some(was) = self.place.filter(|_| sound) else {
-            *self = Rest { place: sound.then_some(place), settles: SETTLES - 1, ran_us: now_us, ..Rest::new() };
-            return true;
+            *self = Rest { place: sound.then_some(place), last_seen: sound.then_some((place, now_us)), settles: SETTLES - 1, ran_us: now_us, ..Rest::new() };
+            return (true, false);
         };
+        self.track_speed(place, now_us);
         let (far, rise) = ((place[0] - was[0]).hypot(place[1] - was[1]), (place[2] - was[2]).abs());
         let new = far > 0.0 || rise >= RISE;
         self.frames = self.frames.saturating_add(1);
@@ -97,15 +128,28 @@ impl Rest {
             self.settles = SETTLES;
             self.dry = false;
         }
-        let asked_for = if self.dry { far >= DRY_STEP || rise >= DRY_RISE } else { new || (self.unread && self.frames >= READ_AFTER) };
-        if self.settles == 0 && !asked_for && now_us.saturating_sub(self.ran_us) < REFRESH_US {
-            return false;
+        let elapsed = now_us.saturating_sub(self.ran_us);
+        let due_base = !rest_on
+            || self.settles > 0
+            || elapsed >= REFRESH_US
+            || if self.dry { far >= DRY_STEP || rise >= DRY_RISE } else { new || (self.unread && self.frames >= READ_AFTER) };
+        let fast = speed_on && self.speed_mps >= FAST_SPEED_MPS;
+        let due_fast = self.settles > 0
+            || elapsed >= REFRESH_US
+            || if self.dry {
+                far >= FAST_DRY_STEP || rise >= DRY_RISE
+            } else {
+                elapsed >= FAST_WET_US && (new || (self.unread && self.frames >= READ_AFTER))
+            };
+        let due = if fast { due_fast } else { due_base };
+        if !due {
+            return (false, fast && due_base);
         }
         self.settles = self.settles.saturating_sub(1);
         // (A run soon after another one at the same place fetches nothing yet.)
         self.unread = new || (self.unread && self.frames < READ_AFTER);
         (self.place, self.frames, self.ran_us) = (Some(place), 0, now_us);
-        true
+        (true, false)
     }
 
     /// A run is over, and this is what the answer in hand says: whether there is no water in it. Until a new place has settled none is believed.
@@ -120,10 +164,12 @@ impl Rest {
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static REST: Mutex<Rest> = Mutex::new(Rest::new());
-/// Frames since the last line: run, left out, and how many of both had a dry answer in hand.
+/// Frames since the last line: run, left out, how many of both had a dry answer in hand, and extra skips by [`PUDDLE_AT_SPEED`].
 static RAN: AtomicU64 = AtomicU64::new(0);
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 static DRY: AtomicU64 = AtomicU64::new(0);
+static SPEED_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static SPEED_MPS_X10: AtomicU32 = AtomicU32::new(0);
 
 fn rest() -> MutexGuard<'static, Rest> {
     REST.lock().unwrap_or_else(PoisonError::into_inner)
@@ -142,14 +188,20 @@ unsafe extern "system" fn record(phase: usize, number: usize) -> u64 {
     let now_us = BEGAN.get_or_init(Instant::now).elapsed().as_micros() as u64;
     // SAFETY: the phase's object, whose view the function is about to read itself; the title copies it there before the frame is recorded.
     let place = unsafe { ((phase + VIEW + PLACE) as *const [f32; 3]).read_unaligned() };
-    let due = {
+    let rest_on = PUDDLE_REST.is_in_place() && PUDDLE_REST.works();
+    let speed_on = PUDDLE_AT_SPEED.is_in_place() && PUDDLE_AT_SPEED.works();
+    let (due, by_speed) = {
         let mut rest = rest();
-        let due = rest.runs(place, now_us);
+        let out = rest.runs_with(place, now_us, rest_on, speed_on);
         DRY.fetch_add(u64::from(rest.dry), Relaxed);
-        due
+        SPEED_MPS_X10.store((rest.speed_mps * 10.0).round().clamp(0.0, 9999.0) as u32, Relaxed);
+        out
     };
-    if !due && PUDDLE_REST.works() {
+    if !due {
         LEFT_OUT.fetch_add(1, Relaxed);
+        if by_speed {
+            SPEED_SKIPPED.fetch_add(1, Relaxed);
+        }
         return 0;
     }
     RAN.fetch_add(1, Relaxed);
@@ -161,27 +213,56 @@ unsafe extern "system" fn record(phase: usize, number: usize) -> u64 {
 
 /// For the log: in how many frames since the last time the map was made and left out, and how often no puddle was near.
 pub(crate) fn line() -> Option<String> {
-    let [ran, left_out, dry] = [&RAN, &LEFT_OUT, &DRY].map(|n| n.swap(0, Relaxed));
-    (ran + left_out > 0).then(|| format!("the puddles: their map was made in {ran} frames and left out of {left_out}; no puddle was near in {dry}"))
+    let [ran, left_out, dry, by_speed] = [&RAN, &LEFT_OUT, &DRY, &SPEED_SKIPPED].map(|n| n.swap(0, Relaxed));
+    (ran + left_out > 0).then(|| {
+        let speed = if PUDDLE_AT_SPEED.is_in_place() {
+            format!("; at speed: left out {by_speed} more ({:.1} m/s; XIAOHU_NATIVE_PC_PUDDLE_AT_SPEED=0: not)", SPEED_MPS_X10.load(Relaxed) as f32 / 10.0)
+        } else {
+            String::new()
+        };
+        format!("the puddles: their map was made in {ran} frames and left out of {left_out}; no puddle was near in {dry}{speed}")
+    })
 }
 
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) {
-    if !PUDDLE_REST.wanted() {
+    let want_rest = PUDDLE_REST.wanted();
+    let want_speed = PUDDLE_AT_SPEED.wanted();
+    if !want_rest && !want_speed {
         return;
     }
     // SAFETY: code of the program mapped at `base`, by contract.
     let other = READ_BY.iter().find(|(at, code)| unsafe { std::slice::from_raw_parts((base + at) as *const u8, code.len()) } != *code);
     if let Some((at, _)) = other {
-        PUDDLE_REST.is_not(&format!("+{at:#x} is not the code expected"));
+        let why = format!("+{at:#x} is not the code expected");
+        if want_rest {
+            PUDDLE_REST.is_not(&why);
+        }
+        if want_speed {
+            PUDDLE_AT_SPEED.is_not(&why);
+        }
         return;
     }
     BASE.store(base, Release);
     // SAFETY: by contract; the bytes are compared, and ours takes and gives what the engine's does.
     match unsafe { super::before(base, &RECORD, record as *const () as usize, &ORIGINAL, "the puddles") } {
-        Ok(()) => PUDDLE_REST.is_there("the map of the puddles is made where something new can come of it"),
-        Err(e) => PUDDLE_REST.is_not(&e),
+        Ok(()) => {
+            if want_rest {
+                PUDDLE_REST.is_there("the map of the puddles is made where something new can come of it");
+            }
+            if want_speed {
+                PUDDLE_AT_SPEED.is_there("at driving speed the map of the puddles refreshes at 20 Hz when wet and every 3 m when dry");
+            }
+        }
+        Err(e) => {
+            if want_rest {
+                PUDDLE_REST.is_not(&e);
+            }
+            if want_speed {
+                PUDDLE_AT_SPEED.is_not(&e);
+            }
+        }
     }
 }
 
@@ -296,5 +377,39 @@ mod tests {
         assert_eq!(reached(2), 0x328_EF50);
         let last = |piece: usize| u32::from_le_bytes(*READ_BY[piece].1.last_chunk().unwrap()) as usize;
         assert_eq!([last(0), last(1), last(3)], [VIEW, VIEW, ANSWER_LEN]);
+    }
+
+    #[test]
+    fn at_driving_speed_wet_caps_at_20hz_and_dry_widens_safely() {
+        // Two fast dry steps plus one frame at 250 km/h (70 m/s) stay within the 7.5 m half-width.
+        const { assert!(2.0 * (FAST_DRY_STEP + 70.0 / 60.0) < 7.5) };
+        let run_speed = |speed: f32, wet: bool, rest_on: bool, speed_on: bool| {
+            let mut r = Rest::new();
+            let (mut ran, mut by_speed) = (0usize, 0usize);
+            for n in 0..600u64 {
+                let x = (n as f32 * speed / FPS as f32 / POINT).floor() * POINT;
+                let (due, extra) = r.runs_with([x, 20.0, 3.0], n * 1_000_000 / FPS, rest_on, speed_on);
+                if due {
+                    ran += 1;
+                    r.came_back(!wet);
+                }
+                if extra {
+                    by_speed += 1;
+                }
+            }
+            (ran, by_speed)
+        };
+        // Walking at 1.5 m/s with puddle_at_speed alone leaves (nearly) every frame untouched: the place comes in whole points, and a step looks fast for a frame.
+        let (walked, left) = run_speed(1.5, true, false, true);
+        assert!(walked >= 597 && walked + left == 600, "walked={walked}, left={left}");
+        // Driving at 25 m/s on wet roads: puddle_rest runs all 600 frames; puddle_at_speed cuts it to ~20 Hz (~200/600).
+        let (wet_base, _) = run_speed(25.0, true, true, false);
+        let (wet_fast, wet_extra) = run_speed(25.0, true, true, true);
+        assert_eq!(wet_base, 600);
+        assert!(wet_fast <= 220 && wet_extra >= 380, "wet_fast={wet_fast}, wet_extra={wet_extra}");
+        // Driving at 25 m/s on dry roads: fewer runs than puddle_rest alone.
+        let (dry_base, _) = run_speed(25.0, false, true, false);
+        let (dry_fast, dry_extra) = run_speed(25.0, false, true, true);
+        assert!(dry_fast < dry_base && dry_extra > 0, "dry_base={dry_base}, dry_fast={dry_fast}, dry_extra={dry_extra}");
     }
 }

@@ -10,6 +10,9 @@
 //! anyway (`x86-64-v3`). The samples must stay the same to the bit, so a multiplication and an addition are not made one: MSVC is told so at the head of
 //! each file (`#pragma fp_contract(off)`, by `/FI`), the others get no FMA at all. The test `the_samples_are_the_same_to_the_bit...` in `src/lib.rs` says
 //! whether they did.
+//!
+//! On x86-64 `celt_decoder.c` is compiled with another name for the library's inverse transform, routed through plain-flag `src/choose.c` to the library's own
+//! until it is told to call AVX2+FMA `src/inverse.c`. No source of the library is changed for it.
 
 use std::path::{Path, PathBuf};
 
@@ -119,31 +122,69 @@ fn main() {
             b.flag("-msse4.1").files(&sse41).compile("xiaohu_native_opus_sse41");
         }
     }
-    if !avx2.is_empty() {
-        let mut b = cc::Build::new();
-        setup(&mut b);
+    let with_avx2 = |b: &mut cc::Build| {
+        setup(b);
         if msvc {
             b.flag("/arch:AVX2");
         } else {
             b.flag("-mavx2").flag("-mfma").flag("-mavx");
         }
+    };
+    if !avx2.is_empty() {
+        let mut b = cc::Build::new();
+        with_avx2(&mut b);
         b.files(&avx2).compile("xiaohu_native_opus_avx2");
+    }
+    println!("cargo:rerun-if-env-changed={FOR_AVX2}");
+    let for_avx2 = x86 && std::env::var(FOR_AVX2).is_ok_and(|said| said.trim() == "1");
+    let exact_head = for_avx2.then(|| {
+        let head = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("xiaohu_native_opus_exact.h");
+        if msvc {
+            std::fs::write(&head, "#pragma fp_contract(off)\n").unwrap_or_else(|e| panic!("libopus: {}: {e}", head.display()));
+        }
+        head
+    });
+    let apply_for_avx2 = |b: &mut cc::Build| {
+        if let Some(head) = &exact_head {
+            if msvc {
+                b.flag("/arch:AVX2").flag(&format!("/FI{}", head.display()));
+                if b.get_compiler().is_like_clang_cl() {
+                    b.flag("/clang:-ffp-contract=off");
+                }
+            } else {
+                b.flag("-mavx2").flag("-mavx").flag("-ffp-contract=off");
+            }
+        }
+    };
+    // (Objects of the one library below, for each of them needs something of the other.)
+    let mut objects: Vec<PathBuf> = Vec::new();
+    if x86 {
+        println!("cargo:rerun-if-changed=src/choose.c");
+        println!("cargo:rerun-if-changed=src/inverse.c");
+        let decoder = root.join("celt").join("celt_decoder.c");
+        let before = common.len();
+        common.retain(|file| *file != decoder);
+        assert_eq!(common.len() + 1, before, "libopus: its list of sources has celt_decoder.c once");
+        let mut b = cc::Build::new();
+        setup(&mut b);
+        apply_for_avx2(&mut b);
+        b.define("clt_mdct_backward_c", "xiaohu_mdct_backward").file(&decoder);
+        objects.extend(b.compile_intermediates());
+        // Plain flags (no AVX2): called on every decode even with XIAOHU_NATIVE_OPUS_FAST=0.
+        let mut b = cc::Build::new();
+        setup(&mut b);
+        b.file("src/choose.c");
+        objects.extend(b.compile_intermediates());
+        let mut b = cc::Build::new();
+        with_avx2(&mut b);
+        b.file("src/inverse.c");
+        objects.extend(b.compile_intermediates());
     }
     let mut b = cc::Build::new();
     setup(&mut b);
-    println!("cargo:rerun-if-env-changed={FOR_AVX2}");
-    if x86 && std::env::var(FOR_AVX2).is_ok_and(|said| said.trim() == "1") {
-        if msvc {
-            let head = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("xiaohu_native_opus_exact.h");
-            std::fs::write(&head, "#pragma fp_contract(off)\n").unwrap_or_else(|e| panic!("libopus: {}: {e}", head.display()));
-            b.flag("/arch:AVX2").flag(&format!("/FI{}", head.display()));
-            if b.get_compiler().is_like_clang_cl() {
-                b.flag("/clang:-ffp-contract=off");
-            }
-        } else {
-            b.flag("-mavx2").flag("-mavx").flag("-ffp-contract=off");
-        }
+    apply_for_avx2(&mut b);
+    if for_avx2 {
         println!("cargo:warning=libopus: its common files are compiled for AVX2 ({FOR_AVX2}=1)");
     }
-    b.files(&common).compile("xiaohu_native_opus");
+    b.files(&common).objects(&objects).compile("xiaohu_native_opus");
 }

@@ -147,6 +147,62 @@ const PARTS_AGAIN: Duration = Duration::from_secs(1);
 /// Windows takes ~0.25 ms/MiB to release heaps and blocks card-memory operations meanwhile; freeing one at a time
 /// with a short pause avoids long hitches after fast driving when dozens of heaps empty at once.
 const PACED_FREE_BETWEEN: std::time::Duration = std::time::Duration::from_millis(4);
+/// With the same switch: so many heaps leave the books in a frame at the most ([`Space::heaps_go_but`]), at its end and under their lock. Five seconds after a street with
+/// much in it hundreds were due in one frame. (As a rule 8 MiB: at 60 frames a second half a gigabyte in a second.)
+const PACED_IN_A_FRAME: usize = 8;
+
+/// `XIAOHU_NATIVE_SPACE_HEAPS_OUTSIDE=1` (off until a drive held to few processors has shown it): where a buffer needs heaps nobody made ahead, they are made
+/// before the books are locked ([`Space::heaps_before`]). A heap takes a millisecond or two, and on a full PC with four cores many more; whoever records or
+/// ends a frame stood behind that lock for all of them.
+fn heaps_outside() -> bool {
+    #[cfg(test)]
+    if tests::HEAPS_OUTSIDE_ON.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_SPACE_HEAPS_OUTSIDE");
+        if on {
+            tracing::info!("PC renderer: heaps for buffers that are needed at once are made before the books are locked (XIAOHU_NATIVE_SPACE_HEAPS_OUTSIDE=1)");
+        }
+        on
+    })
+}
+
+/// `XIAOHU_NATIVE_SPACE_FILL_FIRST=1` (off by itself): `pc-memory` fills the free-tile reserve back to [`low`] before releasing empty heaps in `gone`,
+/// and end-of-frame retirement holds empty heaps while retiring one would drop free tiles below [`low`]; ignored when [`promise::is_in_doubt`].
+fn fill_first() -> bool {
+    #[cfg(test)]
+    if tests::FILL_FIRST_ON.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_SPACE_FILL_FIRST");
+        if on {
+            tracing::info!("PC renderer: buffer heaps are filled up before empty ones go back (XIAOHU_NATIVE_SPACE_FILL_FIRST=1)");
+        }
+        on
+    })
+}
+
+/// Minimum free bytes under Windows' (or the player's) card-memory budget for `XIAOHU_NATIVE_SPACE_FILL_FIRST=1` to hold back frees.
+const FILL_FIRST_ROOM: u64 = 256 << 20;
+
+/// Whether the card has enough headroom under Windows' budget for fill-first to hold empty heaps back.
+fn fill_first_has_room(free: Option<u64>) -> bool {
+    free.is_some_and(|bytes| bytes >= FILL_FIRST_ROOM)
+}
+
+/// Whether `Space::round` may release ready `gone` heaps now, or must refill first.
+fn round_may_free(free_tiles: usize, low_tiles: usize, in_doubt: bool, has_room: bool, fill: bool) -> bool {
+    !(fill && has_room && free_tiles < low_tiles && !in_doubt)
+}
+
+/// Whether `Space::heaps_go_but` may retire an empty heap of `heap_tiles` tiles without leaving free tiles below `low_tiles`.
+fn retire_may_go(free_tiles: usize, low_tiles: usize, heap_tiles: usize, in_doubt: bool, has_room: bool, fill: bool) -> bool {
+    !(fill && has_room && !in_doubt && free_tiles < low_tiles.saturating_add(heap_tiles))
+}
 
 fn paced_free() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -258,6 +314,8 @@ const UNSEEN: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
 };
 /// In [`Part::granules`]: there is such memory.
 const NO_ADDRESS: usize = 1;
+/// In [`Part::granules`]: unmapped on purpose ([`Space::hollow`]); reads as noughts and drops writes.
+const HOLLOW: usize = 2;
 
 /// Memory of the card that the processor writes in place.
 const UPLOAD: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
@@ -604,7 +662,7 @@ struct Part {
     /// goes: the next one's is shown there too.
     in_earlier: Box<[AtomicU8]>,
     /// The processor's address of the memory behind each granule (0: none yet, or not yet mapped in the granule's own window; [`NO_ADDRESS`]: memory it
-    /// does not see).
+    /// does not see; [`HOLLOW`]: unmapped on purpose).
     granules: Box<[AtomicUsize]>,
     /// Whether the window before the granule's own has it too (in its second half: something that crosses the seam lies there).
     also_before: Box<[AtomicBool]>,
@@ -738,6 +796,8 @@ pub(crate) struct Counts {
     /// Heaps made ahead, and by whoever needed one at once.
     pub(crate) ahead: AtomicU64,
     pub(crate) at_once: AtomicU64,
+    /// Rounds of `pc-memory` that held back ready frees while refilling (`XIAOHU_NATIVE_SPACE_FILL_FIRST=1`).
+    pub(crate) fill_first_waits: AtomicU64,
     pub(crate) mappings: AtomicU64,
     pub(crate) mapping_us: AtomicU64,
     /// Granules a second window has too.
@@ -1944,6 +2004,7 @@ impl Space {
         if self.backed(address, len) {
             return Ok(());
         }
+        self.heaps_before(address, len);
         // (The books are free while somebody else gives memory back: [`Self::frame`] and [`Self::work`] need them for that.)
         promise::again_in_words(|| self.back_locked(&mut self.lock(), address, len, false), || ())
     }
@@ -1952,6 +2013,7 @@ impl Space {
     /// is let go. `Ok(true)`: some of them were the title's own memory shown in place, and are the card's now, elsewhere: whatever names them by the
     /// card's address has to be told. (Also when they became that with a neighbour in the same 64 KiB, of whose bytes alone was told then.)
     pub(crate) fn hold(&self, address: u64, len: u64) -> Result<bool, String> {
+        self.heaps_before(address, len);
         // (Nothing of it is in the books before there is memory.)
         promise::again_in_words(|| self.hold_once(address, len), || ())
     }
@@ -2040,6 +2102,7 @@ impl Space {
             self.let_go(address, len);
             return done;
         }
+        self.heaps_before(address, len);
         // (Nothing of it is in the books before there is memory: where Windows refuses some it is asked again.)
         let back = || {
             let (mut b, mut ours) = (self.lock(), Vec::new());
@@ -2092,7 +2155,8 @@ impl Space {
     ///
     /// Lists on their way may have been led to the tiles: those are nobody's until as many frames have ended as for any buffer that goes.
     pub(crate) fn hollow(&self, address: u64, len: u64) -> u64 {
-        if !Self::holds(address, len) || self.in_arena(address) {
+        // (Without ReBAR the tiles lie in card-only memory that the processor cannot zero before handing them to another buffer.)
+        if self.copies || !Self::holds(address, len) || self.in_arena(address) {
             return 0;
         }
         let step = address / STEP;
@@ -2122,7 +2186,7 @@ impl Space {
                 b.hollowed.push_back((frame, tile));
             }
             b.hollow.insert(g);
-            self.set_granule(g, NO_ADDRESS);
+            self.set_granule(g, HOLLOW);
         }
         those.len() as u64 * GRANULE
     }
@@ -2137,17 +2201,30 @@ impl Space {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         look_at_reserve(now);
         let mut b = self.lock();
+        // (4 MiB a frame: whoever needs memory waits for these books meanwhile, and there are 128 MiB at once. The rest stay nobody's for some frames more.)
+        const AT_ONCE: usize = 64;
+        let mut zeroed = 0;
         while let Some(&(since, tile)) = b.hollowed.front()
             && since + FRAMES <= now
+            && zeroed < AT_ONCE
         {
             b.hollowed.pop_front();
             let heap = &mut b.heaps[tile.0 as usize];
+            let cpu = heap.there().cpu;
+            if cpu != 0 {
+                // SAFETY: the tile was unmapped `FRAMES` frames ago and is not in `b.free` yet, so nothing uses it.
+                unsafe { std::ptr::write_bytes((cpu + tile.1 as usize * GRANULE as usize) as *mut u8, 0, GRANULE as usize) };
+                zeroed += 1;
+            }
             heap.used -= 1;
             if heap.used == 0 {
                 b.empty.push_back((now, tile.0, Instant::now()));
             }
             b.free.insert(tile);
             self.counts.given_back.fetch_add(GRANULE, Relaxed);
+        }
+        if zeroed > 0 {
+            super::cached::wc_fence();
         }
         while let Some(g) = b.over(now) {
             self.set_copied(&mut b, g, false);
@@ -2204,11 +2281,23 @@ impl Space {
 
     /// One round of that; `wait`: until there is something to do. Whether there was.
     fn round(&self, wait: bool) -> Result<bool, String> {
-        let paced = paced_free();
+        // (Where the card has refused somebody memory nobody waits between two: asked anew after each sleep.)
+        let paced = || paced_free() && !promise::is_in_doubt();
+        let fill = fill_first();
         let (gone, more) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b, past_limit(paced)), b.free.len() < low());
+                let (free, want) = (b.free.len(), low());
+                let more = free < want;
+                let has_room = fill_first_has_room(card::budget_free());
+                let gone = if round_may_free(free, want, promise::is_in_doubt(), has_room, fill) {
+                    self.past(&mut b, past_limit(paced()))
+                } else {
+                    if b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done()) {
+                        self.counts.fill_first_waits.fetch_add(1, Relaxed);
+                    }
+                    Vec::new()
+                };
                 if more || !gone.is_empty() {
                     break (gone, more);
                 }
@@ -2218,13 +2307,23 @@ impl Space {
                 b = self.called.wait(b).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let rests = paced && wait && !more && !gone.is_empty();
+        let rests = paced() && wait && !more && !gone.is_empty();
         self.let_heaps_go(gone);
         if rests {
             std::thread::sleep(PACED_FREE_BETWEEN);
         }
         if more {
-            let heap = promise::again_in_words(|| self.heap_to_deal(), || ())?;
+            // (If the card refuses a new heap, release any deferred `gone` heaps before retrying.)
+            let release = || {
+                if fill {
+                    let gone = {
+                        let mut b = self.lock();
+                        self.past(&mut b, usize::MAX)
+                    };
+                    self.let_heaps_go(gone);
+                }
+            };
+            let heap = promise::again_in_words(|| self.heap_to_deal(), release)?;
             self.counts.ahead.fetch_add(1, Relaxed);
             let mut b = self.lock();
             let n = self.deal(&mut b, heap);
@@ -2280,7 +2379,13 @@ impl Space {
         let small = small_rooms() && !keeps_heaps();
         let kept_frames = if tight { KEPT_TIGHT } else { KEPT };
         let mut holes = 0;
-        while let Some(&(since, n, at)) = b.empty.front()
+        let in_doubt = promise::is_in_doubt();
+        let has_room = fill_first_has_room(card::budget_free());
+        let (fill, low_tiles, heap_tiles) = (fill_first(), low(), (self.dealt / GRANULE) as usize);
+        // (Not where the card has refused somebody memory: then all that is over with goes at once. Those that are left stand at the front in the next frame.)
+        let paced = if paced_free() && !in_doubt { PACED_IN_A_FRAME } else { usize::MAX };
+        while going.len() < paced
+            && let Some(&(since, n, at)) = b.empty.front()
             && (since + kept_frames <= now || most != 0 && card::is_done_with(at))
         {
             b.empty.pop_front();
@@ -2303,6 +2408,10 @@ impl Space {
             if excess == 0 || going.len() >= most {
                 spared.push((now, n, Instant::now()));
                 continue;
+            }
+            if !retire_may_go(b.free.len(), low_tiles, heap_tiles, in_doubt, has_room, fill) {
+                b.empty.push_front((since, n, at));
+                break;
             }
             if tight {
                 let baseline = if small { excess_beside(*empty, self.dealt, holes) } else { excess_heaps(*empty, self.dealt) };
@@ -2338,6 +2447,30 @@ impl Space {
             self.mapper.map(&window.resource, None, &rows);
         }
         Some(heap)
+    }
+
+    /// Heaps for what [`Self::back_locked`] is about to need, made while the books are free for others ([`heaps_outside`]). Nothing is promised: if others take
+    /// the tiles meanwhile, or the card has no more, that finds it out under the lock as ever, and says so.
+    fn heaps_before(&self, address: u64, len: u64) {
+        if !heaps_outside() || !Self::holds(address, len) || len > STEP {
+            return;
+        }
+        let tiles = Self::touched(address, len).filter(|&(g, _)| self.granule(g) == 0 && self.shown_at(g) == 0).count();
+        // (No more than it takes with none free, however fast others take them.)
+        for _ in 0..(tiles as u64 * GRANULE).div_ceil(self.dealt) {
+            if self.lock().free.len() >= tiles {
+                return;
+            }
+            let hurry = Instant::now();
+            let Ok(heap) = self.heap_to_deal() else { return };
+            let mut b = self.lock();
+            let n = self.deal(&mut b, heap);
+            // (In the row of the empty ones from the start, as in [`Self::round`]: if the next is refused, or others were quicker, it goes back when nobody takes of it.)
+            b.empty.push_back((self.frame.load(Relaxed), n, Instant::now()));
+            drop(b);
+            self.counts.at_once.fetch_add(1, Relaxed);
+            slow::spent(On::Heaps, hurry.elapsed());
+        }
     }
 
     /// Makes heaps until so many tiles are free. If the card has no more, those just made go again at once: somebody else needs the memory now.
@@ -3062,6 +3195,10 @@ impl Space {
         if tests::none_left() {
             return Err("the card has no memory left for this test".into());
         }
+        #[cfg(test)]
+        if self.backing.try_lock().is_err() {
+            tests::MADE_LOCKED.set(tests::MADE_LOCKED.get() + 1);
+        }
         self.heap_of(self.dealt, if self.copies { UNSEEN } else { UPLOAD }, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)
     }
 
@@ -3107,6 +3244,12 @@ impl Space {
         self.copies && self.granule(address / GRANULE) == NO_ADDRESS && self.shown(address).is_none()
     }
 
+    /// The title address has no memory behind it on purpose ([`Self::hollow`]): reads are noughts and writes are dropped.
+    #[inline]
+    fn is_hollow(&self, address: u64) -> bool {
+        self.granule(address / GRANULE) == HOLLOW && self.shown(address).is_none()
+    }
+
     /// Where the processor finds the byte at a title address (as far as its granule goes). `None`: there is no memory, or none it sees.
     #[inline]
     pub(crate) fn pointer(&self, address: u64) -> Option<*mut u8> {
@@ -3117,7 +3260,7 @@ impl Space {
             return Some(address as *mut u8);
         }
         let base = self.granule(address / GRANULE);
-        (base > NO_ADDRESS).then(|| (base + (address % GRANULE) as usize) as *mut u8)
+        (base > HOLLOW).then(|| (base + (address % GRANULE) as usize) as *mut u8)
     }
 
     /// Whether the card has memory of its own behind all of the bytes, and the processor writes it in place: not the title's own, shown where it lies, not the
@@ -3127,7 +3270,7 @@ impl Space {
             && len != 0
             && Self::holds(address, len)
             && !self.in_arena(address)
-            && Self::touched(address, len).all(|(g, _)| self.shown_at(g) & BLOCK == 0 && self.granule(g) > NO_ADDRESS)
+            && Self::touched(address, len).all(|(g, _)| self.shown_at(g) & BLOCK == 0 && self.granule(g) > HOLLOW)
     }
 
     /// Where the processor finds all of the bytes in one piece, if [`Self::written_in_place`] holds for them. (Whoever writes there says so: [`Self::was_written`].)
@@ -3139,6 +3282,30 @@ impl Space {
         let from = self.granule(first);
         let in_a_row = Self::touched(address, len).all(|(g, _)| self.granule(g) == from + ((g - first) * GRANULE) as usize);
         in_a_row.then(|| from + (address % GRANULE) as usize)
+    }
+
+    /// What lies in these parts of granules ([address, length], each inside one) that got their memory just now and that nobody uses yet: at up to 16 of them, four
+    /// places each, whether it is nought. How many places could be looked at, and how many held something. `clean`: all of them are nought from now on.
+    /// (Where the processor does not see the card's memory there is nothing to look at, and they stay as they are. To read there is slow: so few places.)
+    pub(crate) fn as_it_was(&self, parts: &[[u64; 2]], clean: bool) -> [u64; 2] {
+        const MOST: usize = 16;
+        let (every, mut looked, mut held) = (parts.len().div_ceil(MOST).max(1), 0, 0);
+        for (n, &[at, len]) in parts.iter().enumerate() {
+            let Some(there) = self.pointer(at) else { continue };
+            if n.is_multiple_of(every) {
+                for place in [0, len / 4, len / 2, len / 4 * 3].map(|place| place & !7).into_iter().filter(|place| place + 8 <= len) {
+                    // SAFETY: inside the part, which has memory the processor sees.
+                    let word = unsafe { there.add(place as usize).cast::<u64>().read_unaligned() };
+                    (looked, held) = (looked + 1, held + u64::from(word != 0));
+                }
+            }
+            if clean {
+                // SAFETY: as above; nobody uses these bytes yet.
+                unsafe { there.write_bytes(0, len as usize) };
+                self.was_written(at, len);
+            }
+        }
+        [looked, held]
     }
 
     /// Somebody wrote the bytes where [`Self::one_piece`] said, and is through.
@@ -3165,6 +3332,13 @@ impl Space {
             let at = address + done;
             let n = (GRANULE - at % GRANULE).min(len - done);
             let Some(from) = self.pointer(at) else {
+                if self.is_hollow(at) {
+                    // (Hollowed granules read as noughts on the card too, by D3D12 Tier 2.)
+                    // SAFETY: the caller's room.
+                    unsafe { std::ptr::write_bytes(to.add(done as usize), 0, n as usize) };
+                    done += n;
+                    continue;
+                }
                 // (The engine writes its buffers in its own memory, from where they were copied.)
                 // SAFETY: the caller's room.
                 if !self.unseen(at) || !files::copied(at, unsafe { std::slice::from_raw_parts_mut(to.add(done as usize), n as usize) }) {
@@ -3192,6 +3366,11 @@ impl Space {
             let mut n = (GRANULE - at % GRANULE).min(len - done);
             // SAFETY: `n` bytes stay in the granule; the source is the caller's.
             let from = unsafe { from.add(done as usize) };
+            if self.is_hollow(at) {
+                // (Hollowed granules drop writes on the card too, by D3D12 Tier 2.)
+                done += n;
+                continue;
+            }
             if self.pointer(at).is_none() && !self.unseen(at) {
                 // (It begins in the title's memory, and nobody asked for the rest of it there.)
                 self.back(at, n)?;
@@ -3328,6 +3507,14 @@ impl Space {
                 format!(
                     "; tight buffer heaps: {empty} empty kept, {} MiB returned sooner (XIAOHU_NATIVE_SPACE_TIGHT_HEAPS=1)",
                     c.tight_saved.load(Relaxed) >> 20
+                )
+            } else {
+                String::new()
+            }
+            + &if fill_first() {
+                format!(
+                    "; fill first: {} frees held back while refilling (XIAOHU_NATIVE_SPACE_FILL_FIRST=1)",
+                    c.fill_first_waits.load(Relaxed)
                 )
             } else {
                 String::new()
@@ -3608,10 +3795,23 @@ mod tests {
         space.hold(beside, 256).expect("held");
         // SAFETY: our own vector.
         unsafe { space.write(beside, bytes.as_ptr(), 256) }.expect("written");
+        // SAFETY: our own array.
+        unsafe { space.write(at, [0x5au8; 256].as_ptr(), 256) }.expect("dirty before hollow");
         let used = |space: &Space| space.lock().heaps.iter().map(|heap| heap.used).sum::<u32>();
         assert_eq!(used(&space), 10);
+        if space.copies {
+            assert_eq!(space.hollow(at, len), 0, "no-ReBAR cannot zero recycled tiles");
+            return;
+        }
         assert_eq!((space.hollow(at, len), space.hollow(at, len)), (9 * GRANULE, 0), "once");
         assert!(space.backed(at, len), "nobody looks for other memory there");
+        assert!(!space.unseen(at) && space.pointer(at).is_none() && !space.written_in_place(at, 256));
+        // SAFETY: our own vector.
+        unsafe { space.write(at, bytes.as_ptr(), 256) }.expect("writes to hollow drop cleanly");
+        let mut got = [0xaau8; 256];
+        // SAFETY: our own array.
+        assert!(unsafe { space.read(at, got.as_mut_ptr(), 256) });
+        assert_eq!(got, [0; 256], "reads from hollow are noughts");
         // Lists on their way may still write into what it had.
         assert_eq!(used(&space), 10);
         (0..FRAMES + 1).for_each(|_| space.frame());
@@ -3625,6 +3825,10 @@ mod tests {
         space.let_go(at, len);
         space.hold(at, len).expect("held");
         assert_eq!(used(&space), 10);
+        let mut fresh = [0xaau8; 256];
+        // SAFETY: our own array.
+        assert!(unsafe { space.read(at, fresh.as_mut_ptr(), 256) });
+        assert_eq!(fresh, [0; 256], "recycled hollowed tiles are zeroed");
         // SAFETY: our own vector.
         unsafe { space.write(at, bytes.as_ptr(), 256) }.expect("written");
         let (window, from) = space.place(at).expect("a window");
@@ -5226,6 +5430,14 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 0));
     }
 
+    #[test]
+    fn hollow_sentinel_is_distinct_from_unseen_and_cpu_pointers() {
+        assert_ne!(NO_ADDRESS, 0);
+        assert_ne!(HOLLOW, 0);
+        assert_ne!(HOLLOW, NO_ADDRESS);
+        assert!(HOLLOW < GRANULE as usize);
+    }
+
     thread_local! {
         pub(super) static AHEAD_GO_BACK_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -5363,6 +5575,82 @@ mod tests {
         assert!(said.contains("4 of the copy's 4 parts of 1 MiB have memory, 0 were never needed"), "{said}");
         assert!(said.contains("(4 parts got memory late, 1 of them beside the card; the card was to write 1 times where there was none yet; 0 times none"), "{said}");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    thread_local! {
+        pub(super) static HEAPS_OUTSIDE_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// So many heaps this thread made while somebody had the books.
+        pub(super) static MADE_LOCKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// With the switch the heaps a buffer needs at once are made while the books are free, as many as without it, and the memory behind the buffer is the same.
+    #[test]
+    fn heaps_that_are_needed_at_once_are_made_before_the_books_are_locked() {
+        if std::env::var_os("XIAOHU_NATIVE_SPACE_HEAPS_OUTSIDE").is_none() {
+            assert!(!heaps_outside());
+        }
+        let Some(gpu) = Gpu::get() else { return };
+        let (address, len) = (5u64 << 34, 3 * HEAP + GRANULE);
+        let run = |on: bool| {
+            let space = Space::new(&gpu.device).expect("the space");
+            let was = HEAPS_OUTSIDE_ON.replace(on);
+            MADE_LOCKED.set(0);
+            let held = space.hold(address, len);
+            // (A second one beside it: what is free already is taken first.)
+            let more = space.hold(address + len, GRANULE);
+            HEAPS_OUTSIDE_ON.set(was);
+            assert!(held.is_ok() && more.is_ok() && space.backed(address, len + GRANULE));
+            (space.counts.at_once.load(Relaxed), MADE_LOCKED.get())
+        };
+        let (off, on) = (run(false), run(true));
+        assert!(off.0 > 0 && off == (off.0, off.0), "{off:?}");
+        assert_eq!(on, (off.0, 0));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// The card has no heap left: it is said as ever, and nothing is in the books.
+    #[test]
+    fn heaps_before_the_lock_leave_a_refusal_to_those_who_say_it() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let was = HEAPS_OUTSIDE_ON.replace(true);
+        LEFT.set(Some(0));
+        space.heaps_before(5 << 34, HEAP);
+        LEFT.set(None);
+        HEAPS_OUTSIDE_ON.set(was);
+        assert!(!space.backed(5 << 34, HEAP) && space.lock().places.is_empty() && space.counts.at_once.load(Relaxed) == 0);
+    }
+
+    thread_local! {
+        pub(super) static FILL_FIRST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn fill_first_is_off_by_default_and_holds_frees_while_below_low() {
+        if std::env::var_os("XIAOHU_NATIVE_SPACE_FILL_FIRST").is_none() {
+            assert!(!fill_first());
+        }
+        // Budget room gate: needs at least 256 MiB free under Windows' budget.
+        assert!(!fill_first_has_room(None));
+        assert!(!fill_first_has_room(Some(FILL_FIRST_ROOM - 1)));
+        assert!(fill_first_has_room(Some(FILL_FIRST_ROOM)));
+        // Off: always allows freeing and retiring.
+        assert!(round_may_free(0, LOW, false, true, false));
+        assert!(retire_may_go(0, LOW, 16, false, true, false));
+        // On: pc-memory refills before freeing `gone`, except when the card is short (<256 MiB) or refused memory (`in_doubt`).
+        assert!(!round_may_free(LOW - 1, LOW, false, true, true));
+        assert!(round_may_free(LOW, LOW, false, true, true));
+        assert!(round_may_free(0, LOW, false, false, true));
+        assert!(round_may_free(0, LOW, true, true, true));
+        // On: end-of-frame retirement never drops free tiles below `low` (e.g. `LOW_TIGHT = 256` with 1 MiB = 16 tiles), except under <256 MiB or `in_doubt`.
+        assert!(!retire_may_go(LOW_TIGHT, LOW_TIGHT, 16, false, true, true));
+        assert!(!retire_may_go(LOW_TIGHT + 15, LOW_TIGHT, 16, false, true, true));
+        assert!(retire_may_go(LOW_TIGHT + 16, LOW_TIGHT, 16, false, true, true));
+        assert!(retire_may_go(0, LOW_TIGHT, 16, false, false, true));
+        assert!(retire_may_go(0, LOW_TIGHT, 16, true, true, true));
+        let prev = FILL_FIRST_ON.replace(true);
+        assert!(fill_first());
+        FILL_FIRST_ON.set(prev);
     }
 
     thread_local! {

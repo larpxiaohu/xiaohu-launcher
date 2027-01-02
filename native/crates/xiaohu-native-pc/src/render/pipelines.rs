@@ -133,6 +133,8 @@ struct State {
     born: Instant,
     /// Made ahead of time (no draw waited for it when it was compiled).
     ahead: bool,
+    /// Made speculatively beside a draw or by place (`BESIDE` urgency, not demanded directly by a draw).
+    beside: bool,
     /// How often lists had it set, while somebody wants to know ([`slow::begins`]).
     sets: AtomicU32,
 }
@@ -212,15 +214,116 @@ pub(crate) fn kept_here() -> usize {
 pub(crate) fn much_memory() -> bool {
     crate::system::ram::now().is_some_and(|ram| ram.all >> 30 >= 20 && ram.free.min(ram.promise) >> 30 >= 10)
 }
+
+/// `XIAOHU_NATIVE_PC_STATES_BY_ROOM=1` (off by default): on a PC with 14 to 20 GB where more than [`KEPT`] states stay, the cap drops to [`KEPT`]
+/// while less than 2 GiB of memory are free, and rises back once more than 4 GiB have been free for 60 s.
+fn states_by_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_STATES_BY_ROOM"))
+}
+
+const SHRINK_FREE: u64 = 2 << 30;
+const GROW_FREE: u64 = 4 << 30;
+const GROW_HOLD: Duration = Duration::from_secs(60);
+const ROOM_ASK: Duration = Duration::from_secs(1);
+
+/// Dynamic state cap for `XIAOHU_NATIVE_PC_STATES_BY_ROOM=1` on 14..20 GB PCs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StatesByRoom {
+    base: usize,
+    shrunk: bool,
+    roomy_since: Option<Instant>,
+    asked: Option<Instant>,
+}
+
+impl StatesByRoom {
+    fn new(base: usize) -> Self {
+        Self { base, shrunk: false, roomy_since: None, asked: None }
+    }
+
+    /// Whether `now` is at least [`ROOM_ASK`] after the last memory query.
+    fn may_ask(&self, now: Instant) -> bool {
+        self.asked.is_none_or(|last| now.saturating_duration_since(last) >= ROOM_ASK)
+    }
+
+    /// Pure step: given total and free PC memory at `now`, returns the active cap and `Some(new_most)` when it changed.
+    /// Only PCs in `14..20` GiB with `base > KEPT` change; all others stay at `base`.
+    fn step(&mut self, memory: u64, free: u64, now: Instant) -> (usize, Option<usize>) {
+        self.asked = Some(now);
+        if !(14..20).contains(&(memory >> 30)) || self.base <= KEPT {
+            return (self.base, None);
+        }
+        if !self.shrunk {
+            if free < SHRINK_FREE {
+                self.shrunk = true;
+                self.roomy_since = None;
+                return (KEPT, Some(KEPT));
+            }
+            return (self.base, None);
+        }
+        if free > GROW_FREE {
+            let since = *self.roomy_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= GROW_HOLD {
+                self.shrunk = false;
+                self.roomy_since = None;
+                return (self.base, Some(self.base));
+            }
+        } else {
+            self.roomy_since = None;
+        }
+        (KEPT, None)
+    }
+}
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
 
+/// Whether `calm_pipelines` (`XIAOHU_NATIVE_PC_CALM_PIPELINES=1`, off by default) is active right now.
+#[inline]
+pub(super) fn calm_pipelines() -> bool {
+    crate::engine::parts::CALM_PIPELINES.on()
+}
+
 /// So long one made on demand that no draw has wanted yet counts as new: it may have been made because a thing that is about to be drawn came.
 const FRESH: Duration = Duration::from_secs(60);
+/// With `calm_pipelines`: speculative `BESIDE` prefetches stay fresh only this long before yielding eviction slots back to startup preloads.
+const BESIDE_FRESH: Duration = Duration::from_secs(15);
 
 /// Preloaded states (`ahead`) never count as new: they are ranked by their place in the preload list alone.
+/// With `calm`, speculative `BESIDE` prefetches only stay fresh for [`BESIDE_FRESH`] (15 s) instead of [`FRESH`] (60 s).
+fn is_fresh_for(ahead: bool, beside: bool, age: Duration, calm: bool) -> bool {
+    if ahead {
+        return false;
+    }
+    let limit = if calm && beside { BESIDE_FRESH } else { FRESH };
+    age < limit
+}
+
+#[cfg(test)]
 fn is_fresh(ahead: bool, age: Duration) -> bool {
-    !ahead && age < FRESH
+    is_fresh_for(ahead, false, age, false)
+}
+
+/// Removes `went` (distinct valid indices) from `items`. When `preserve_order` is true (`calm_pipelines`), compacts in place
+/// so preload indices in `there` stay monotonic for [`goes`]; otherwise matches stock `swap_remove` from highest index down.
+fn remove_indices<T>(items: &mut Vec<T>, went: &mut [usize], preserve_order: bool) {
+    if went.is_empty() {
+        return;
+    }
+    if !preserve_order {
+        went.sort_unstable();
+        went.iter().rev().for_each(|&i| drop(items.swap_remove(i)));
+        return;
+    }
+    let mut dropped = vec![false; items.len()];
+    for &i in went.iter() {
+        dropped[i] = true;
+    }
+    let mut i = 0;
+    items.retain(|_| {
+        let keep = !dropped[i];
+        i += 1;
+        keep
+    });
 }
 
 /// By what the states nobody wants go, the first first: when a draw last wanted it, whether it is new, and its place among all. Those no draw ever wanted go
@@ -235,6 +338,27 @@ fn goes((last, fresh, place): (u32, bool, usize)) -> (u32, bool, usize) {
 fn goes_with(protect: bool, last: u32, fresh: bool, place: usize) -> (bool, u32, bool, usize) {
     let (last, fresh, place) = goes((last, fresh, place));
     (protect, last, fresh, place)
+}
+
+/// Eviction rank for [`Pipelines::turn`]:
+/// - With `defer_mode` on, non-deferrable (`must_stand`) pipelines stay ahead of deferrable ones (matching [`goes_with`]).
+/// - With `calm` on and `defer_mode` off, never-used (`last == 0`) pipelines always evict before drawn (`last > 0`) pipelines
+///   so unused startup `must_stand` preloads never evict recently drawn graphics pipelines; within `last == 0`, `must_stand`
+///   stays protected behind unused guesses/graphics.
+fn goes_calm(defer_mode: bool, calm: bool, must_stand: bool, last: u32, fresh: bool, place: usize) -> (bool, bool, u32, bool, usize) {
+    if defer_mode {
+        let (p, l, f, pl) = goes_with(must_stand, last, fresh, place);
+        return (p, false, l, f, pl);
+    }
+    if !calm {
+        let (l, f, pl) = goes((last, fresh, place));
+        return (false, false, l, f, pl);
+    }
+    if last == 0 {
+        (false, must_stand, 0, fresh, usize::MAX - place)
+    } else {
+        (true, false, last, must_stand, place)
+    }
 }
 
 /// Whether a worker thread may pick up a background `Turn::Ahead` pipeline right now.
@@ -395,11 +519,16 @@ impl Made {
 
     /// For whoever began to make it.
     fn finish(&self, result: Result<ID3D12PipelineState, String>, ahead: bool) {
+        self.finish_as(result, ahead, false);
+    }
+
+    /// As [`Self::finish`], recording whether this state came from a speculative `BESIDE` prefetch.
+    fn finish_as(&self, result: Result<ID3D12PipelineState, String>, ahead: bool, beside: bool) {
         let mut done = lock(&self.done);
         self.since.store(0, Ordering::Release);
         match result {
             Ok(state) => {
-                let state = State { state, used: OnceLock::new(), born: Instant::now(), ahead, sets: AtomicU32::new(0) };
+                let state = State { state, used: OnceLock::new(), born: Instant::now(), ahead, beside, sets: AtomicU32::new(0) };
                 self.state.store(Box::into_raw(Box::new(state)), Ordering::SeqCst);
             }
             Err(why) => drop(self.failed.set(why)),
@@ -520,7 +649,9 @@ pub struct Pipelines {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
     /// So many states stay ([`KEPT`]).
-    most: usize,
+    most: AtomicUsize,
+    /// Dynamic cap state for `XIAOHU_NATIVE_PC_STATES_BY_ROOM=1`.
+    room: Mutex<StatesByRoom>,
 }
 
 struct Shared {
@@ -546,6 +677,9 @@ struct Shared {
     /// Whether what is made ahead makes way for a draw that stands, as with `defer_mode`, though nothing is ever left out ([`Pipelines::yielding`]). It is
     /// asked each time, for it can be held off. None: it never does.
     yields: OnceLock<fn() -> bool>,
+    /// When `Shared` was created, and the last time (ms + 1 since `began`, 0 = never) a draw asked for a `NOW` pipeline that was not ready.
+    began: Instant,
+    last_stood_ms: AtomicU64,
     formats: Formats,
     /// By [`key`].
     all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
@@ -580,7 +714,7 @@ struct Queues {
     now: VecDeque<Arc<Made>>,
     /// What draws are left out for.
     left_out: VecDeque<Arc<Made>>,
-    ahead: VecDeque<Arc<Made>>,
+    ahead: Background<Arc<Made>>,
     /// Threads that make something of each queue now.
     at_now: usize,
     at_left_out: usize,
@@ -606,6 +740,115 @@ const REST_LOOK: Duration = Duration::from_millis(100);
 /// A lock whose holder panicked is as good as before: nothing here is left half changed.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `XIAOHU_NATIVE_BESIDE_FIRST=1` (off by default): place and neighbour prefetches (`BESIDE`) drain in FIFO order
+/// ahead of cold startup `AHEAD` work, and `by_place` pauses for 2 s after any foreground pipeline wait and paces
+/// its asks to the background workers active in play.
+pub(super) fn beside_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_BESIDE_FIRST");
+        if on {
+            tracing::info!("PC renderer: beside/place pipelines go ahead of startup ahead work and pace to workers in play (XIAOHU_NATIVE_BESIDE_FIRST=1)");
+        }
+        on
+    })
+}
+
+fn workers_in_play(yields: bool, most_ahead: usize, threads: usize) -> usize {
+    if yields {
+        1
+    } else {
+        most_ahead.min(threads.max(1))
+    }
+}
+
+/// Background pipeline queues: place/neighbour prefetches (`beside`) and cold startup preload (`ahead`).
+/// With `beside_first`, `beside` drains in FIFO order before `ahead`, while each keeps its own order.
+struct Background<T> {
+    beside: VecDeque<T>,
+    ahead: VecDeque<T>,
+}
+
+impl<T> Default for Background<T> {
+    fn default() -> Self {
+        Self { beside: VecDeque::new(), ahead: VecDeque::new() }
+    }
+}
+
+impl<T> Background<T> {
+    fn push(&mut self, item: T, is_beside: bool, beside_first: bool) {
+        if beside_first && is_beside {
+            self.beside.push_back(item);
+        } else {
+            self.ahead.push_back(item);
+        }
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        self.beside.pop_front().or_else(|| self.ahead.pop_front())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.beside.is_empty() && self.ahead.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.beside.len() + self.ahead.len()
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.beside.drain(..).chain(self.ahead.drain(..))
+    }
+}
+
+/// `XIAOHU_NATIVE_ROOTSIG_UNLOCKED=1` (off by default): creates missing root signatures outside `Shared::signatures`
+/// so concurrent shader/pipeline lookups do not stall behind `CreateRootSignature`.
+fn rootsig_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_ROOTSIG_UNLOCKED");
+        if on {
+            tracing::info!("PC renderer: root signatures are created outside the signatures lock (XIAOHU_NATIVE_ROOTSIG_UNLOCKED=1)");
+        }
+        on
+    })
+}
+
+fn plan_in<P: PartialEq>(plans: &mut Vec<Arc<P>>, plan: P) -> Arc<P> {
+    plans.iter().find(|p| ***p == plan).cloned().unwrap_or_else(|| {
+        plans.push(Arc::new(plan));
+        plans[plans.len() - 1].clone()
+    })
+}
+
+/// Looks up `key` under `map`, runs `make` outside `map` on a miss, inserts the canonical entry, and drops any raced duplicate outside `map`.
+fn get_or_insert_outside<K, V, P, E>(
+    map: &Mutex<HashMap<K, (V, Vec<Arc<P>>)>>,
+    key: K,
+    plan: P,
+    make: impl FnOnce(&K) -> Result<V, E>,
+) -> Result<(V, Arc<P>), E>
+where
+    K: Eq + std::hash::Hash,
+    V: Clone,
+    P: PartialEq,
+{
+    {
+        let mut all = lock(map);
+        if let Some((value, plans)) = all.get_mut(&key) {
+            return Ok((value.clone(), plan_in(plans, plan)));
+        }
+    }
+    let mut made = Some(make(&key)?);
+    let out = {
+        let mut all = lock(map);
+        let (value, plans) = all.entry(key).or_insert_with(|| (made.take().expect("made above"), Vec::new()));
+        (value.clone(), plan_in(plans, plan))
+    };
+    drop(made);
+    Ok(out)
 }
 
 impl Pipelines {
@@ -652,6 +895,8 @@ impl Pipelines {
             defer_mode: AtomicBool::new(false),
             in_play: OnceLock::new(),
             yields: OnceLock::new(),
+            began: Instant::now(),
+            last_stood_ms: AtomicU64::new(0),
             formats: Formats::of(device),
             all: Mutex::default(),
             signatures: Mutex::default(),
@@ -676,7 +921,7 @@ impl Pipelines {
             std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
         };
         let threads = (0..threads).map(start).collect::<Result<_, _>>()?;
-        Ok(Self { shared, threads, most: KEPT })
+        Ok(Self { shared, threads, most: AtomicUsize::new(KEPT), room: Mutex::new(StatesByRoom::new(KEPT)) })
     }
 
     /// From now on what counts as kept ([`Self::keep`]) has its other half with Windows, too; what `finished` does not know is made for that.
@@ -733,13 +978,41 @@ impl Pipelines {
     }
 
     /// Keeps so many states instead of [`KEPT`].
-    pub(crate) fn at_most(mut self, most: usize) -> Self {
-        self.most = most;
+    pub(crate) fn at_most(self, most: usize) -> Self {
+        self.most.store(most, Ordering::Relaxed);
+        lock(&self.room).base = most;
         self
     }
 
     pub(crate) fn most(&self) -> usize {
-        self.most
+        self.most.load(Ordering::Relaxed)
+    }
+
+    /// Active state cap for [`Self::turn`], adjusting by free PC memory at most once a second when `XIAOHU_NATIVE_PC_STATES_BY_ROOM=1`.
+    fn effective_most(&self) -> usize {
+        if !states_by_room() {
+            return self.most.load(Ordering::Relaxed);
+        }
+        let mut room = lock(&self.room);
+        let now = Instant::now();
+        if !room.may_ask(now) {
+            return self.most.load(Ordering::Relaxed);
+        }
+        let Some(ram) = crate::system::ram::now() else {
+            room.asked = Some(now);
+            return self.most.load(Ordering::Relaxed);
+        };
+        // (As [`kept_here`] counts it: what Windows can still promise may be less than what is free.)
+        let free = ram.free.min(ram.promise);
+        let (most, changed) = room.step(ram.all, free, now);
+        if let Some(new_most) = changed {
+            self.most.store(new_most, Ordering::Relaxed);
+            tracing::info!(
+                "PC renderer: {} MiB of memory free: up to {new_most} pipeline states stay (XIAOHU_NATIVE_PC_STATES_BY_ROOM=1)",
+                free >> 20
+            );
+        }
+        most
     }
 
     /// While no draw wanted this one, it goes behind the others of those from now on ([`goes`]), if it was ever asked for. Whether it was.
@@ -797,9 +1070,64 @@ impl Pipelines {
         self.prepare_kept_as(of, quad, AHEAD)
     }
 
+    /// Whether a draw stood for a missing pipeline within `within`.
+    pub(super) fn stood_within(&self, within: Duration) -> bool {
+        let last = self.shared.last_stood_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = self.shared.began.elapsed().as_millis() as u64 + 1;
+        now.saturating_sub(last) < within.as_millis() as u64
+    }
+
+    /// How many background workers take ahead/beside pipelines during play right now.
+    pub(super) fn ahead_workers_in_play(&self) -> usize {
+        workers_in_play(self.shared.yields(), self.shared.most_ahead, self.threads.len())
+    }
+
     /// As [`Self::prepare_kept`], for a mid-play neighbour prefetch: stays on the background queue but counts as fresh for [`FRESH`] so eviction does not drop it at once.
     pub(super) fn prepare_beside(&self, of: &Pipeline, quad: bool) -> bool {
         self.prepare_kept_as(of, quad, BESIDE)
+    }
+
+    /// Requests a pipeline whose other form is already drawing in its place (`relative()`), without taking `NOW` priority
+    /// or foreground wait counters: builds `Made` at most once and queues at the front of the background queue (`q.beside`)
+    /// so active on-screen stand-ins (e.g. `StandsIn::Whole` fades) do not stall behind bulk `AHEAD` preloads.
+    pub(super) fn prepare_stand_in(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
+        let s = &*self.shared;
+        let quad = quad && of.compute.is_none();
+        let key = key(of, quad);
+        let known = lock(&s.all).get(&key).cloned();
+        let made = known.unwrap_or_else(|| {
+            let name = compiled::name(NAMELESS, &key);
+            let fresh = Arc::new(s.describe(of, quad, name).unwrap_or_else(|why| Made::refused(why, name)));
+            lock(&s.all).entry(key).or_insert(fresh).clone()
+        });
+        let kept = matches!(
+            (&made.recipe, &s.compiled),
+            (Some(recipe), Some(compiled))
+                if recipe.code(&s.pack, s.broken.get()).is_ok_and(|(_, _, name, _)| recipe.missing(name, compiled, s.finished.get(), s.broken.get()) == Missing::Nothing)
+        );
+        let urgency = if kept { BESIDE } else { AHEAD };
+        let before = {
+            let _whole = lock(&made.done);
+            made.asked.fetch_max(urgency, Ordering::AcqRel)
+        };
+        if before < urgency {
+            if before == NOT_ASKED {
+                s.asked.fetch_add(1, Ordering::AcqRel);
+                if made.failed().is_some() {
+                    s.failed.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            if made.failed().is_none() {
+                let mut q = lock(&s.queues);
+                q.ahead.push(made.clone(), true, true);
+                drop(q);
+                s.work.notify_one();
+            }
+        }
+        made
     }
 
     fn prepare_kept_as(&self, of: &Pipeline, quad: bool, urgency: u8) -> bool {
@@ -807,7 +1135,8 @@ impl Pipelines {
         let quad = quad && of.compute.is_none();
         let key = key(of, quad);
         let known = lock(&s.all).get(&key).cloned();
-        if known.as_ref().is_some_and(|made| made.asked.load(Ordering::Acquire) != NOT_ASKED) {
+        let already = |asked: u8| if beside_first() && urgency == BESIDE { asked >= urgency } else { asked != NOT_ASKED };
+        if known.as_ref().is_some_and(|made| already(made.asked.load(Ordering::Acquire))) {
             return false;
         }
         let made = match known {
@@ -948,26 +1277,27 @@ impl Pipelines {
             going.drain(..count).collect()
         };
         drop(free);
+        let most = self.effective_most();
         let count = lock(&s.there).len();
-        if count <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
+        if count <= most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
             return now;
         }
-        let over = too_many(count, self.most, ahead_stays());
+        let over = too_many(count, most, ahead_stays());
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
-        let protect = s.defer_mode.load(Ordering::Relaxed);
-        let behind = |m: &Made| m.late.load(Ordering::Relaxed) || m.there().is_some_and(|s| is_fresh(s.ahead, s.born.elapsed()));
-        let of = |(i, m): (usize, &Arc<Made>)| (protect && m.must_stand, m.last.load(Ordering::Relaxed), behind(m), i);
+        let calm = calm_pipelines();
+        let defer_mode = s.defer_mode.load(Ordering::Relaxed);
+        let behind = |m: &Made| m.late.load(Ordering::Relaxed) || m.there().is_some_and(|s| is_fresh_for(s.ahead, s.beside, s.born.elapsed(), calm));
+        let of = |(i, m): (usize, &Arc<Made>)| (m.must_stand, m.last.load(Ordering::Relaxed), behind(m), i);
         let mut idle: Vec<(bool, u32, bool, usize)> = there.iter().enumerate().map(of).filter(|(_, last, ..)| *last <= until).collect();
-        idle.sort_unstable_by_key(|&(must_stand, last, fresh, place)| goes_with(must_stand, last, fresh, place));
+        idle.sort_unstable_by_key(|&(must_stand, last, fresh, place)| goes_calm(defer_mode, calm, must_stand, last, fresh, place));
         let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(.., i)| Some((i, there[i].take(until)?))).unzip();
         if ahead_stays() && !went.is_empty() {
             let late = |i: usize| there[i].late.load(Ordering::Relaxed);
             let [gone, all] = [went.iter().filter(|&&i| late(i)).count(), (0..there.len()).filter(|&i| late(i)).count()];
             tracing::info!("PC renderer: {} pipelines went, {gone} of them of the {all} for mirrors", went.len());
         }
-        went.sort_unstable();
-        went.iter().rev().for_each(|&i| drop(there.swap_remove(i)));
+        remove_indices(&mut there, &mut went, calm);
         lock(&s.there).append(&mut there);
         if !states.is_empty() {
             s.gone.fetch_add(states.len() as u64, Ordering::AcqRel);
@@ -1004,7 +1334,7 @@ impl Drop for Pipelines {
             let mut q = lock(&self.shared.queues);
             q.over = true;
             let Queues { now, left_out, ahead, .. } = &mut *q;
-            now.drain(..).chain(left_out.drain(..)).chain(ahead.drain(..)).collect()
+            now.drain(..).chain(left_out.drain(..)).chain(ahead.drain()).collect()
         };
         self.shared.work.notify_all();
         for t in self.threads.drain(..) {
@@ -1047,6 +1377,9 @@ impl Shared {
             let _whole = lock(&made.done);
             made.asked.fetch_max(urgency, Ordering::AcqRel)
         };
+        if beside_first() && urgency == NOW && made.failed().is_none() && (before < BEGUN || made.state.load(Ordering::Acquire).is_null()) {
+            self.last_stood_ms.store(self.began.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+        }
         if before == BEGUN && urgency == NOW && self.yields() {
             let tid = made.worker.load(Ordering::Acquire);
             if tid != 0 && boost_thread_priority(tid) {
@@ -1069,7 +1402,7 @@ impl Shared {
                         self.left_out.fetch_add(1, Ordering::Relaxed);
                         q.left_out.push_back(made.clone());
                     }
-                    _ => q.ahead.push_back(made.clone()),
+                    _ => q.ahead.push(made.clone(), urgency == BESIDE, beside_first()),
                 }
                 drop(q);
                 self.work.notify_one();
@@ -1171,6 +1504,12 @@ impl Shared {
 
     /// The one object of a root signature, and of a plan over it.
     fn signature(&self, bytes: Vec<u8>, plan: Plan) -> Result<(ID3D12RootSignature, Arc<Plan>), String> {
+        if rootsig_unlocked() {
+            return get_or_insert_outside(&self.signatures, bytes, plan, |bytes| {
+                // SAFETY: a root signature D3D12 wrote itself.
+                unsafe { self.device.CreateRootSignature(0, bytes) }.map_err(|e| format!("the card refuses a root signature: {e}"))
+            });
+        }
         let mut all = lock(&self.signatures);
         if !all.contains_key(&bytes) {
             // SAFETY: a root signature D3D12 wrote itself.
@@ -1178,10 +1517,7 @@ impl Shared {
             all.insert(bytes.clone(), (made, Vec::new()));
         }
         let (signature, plans) = all.get_mut(&bytes).expect("put in above");
-        let plan = plans.iter().find(|p| ***p == plan).cloned().unwrap_or_else(|| {
-            plans.push(Arc::new(plan));
-            plans[plans.len() - 1].clone()
-        });
+        let plan = plan_in(plans, plan);
         Ok((signature.clone(), plan))
     }
 
@@ -1266,7 +1602,7 @@ impl Shared {
             if !q.ahead.is_empty() && can_take_ahead(defer_mode, in_play, q.at_now, q.at_left_out, q.at_ahead, self.most_ahead, !q.left_out.is_empty()) {
                 if !self.rests(&mut q) {
                     q.at_ahead += 1;
-                    return q.ahead.pop_front().map(|made| (made, Turn::Ahead));
+                    return q.ahead.pop().map(|made| (made, Turn::Ahead));
                 }
                 q = self.work.wait_timeout(q, REST_LOOK).unwrap_or_else(PoisonError::into_inner).0;
                 continue;
@@ -1353,7 +1689,7 @@ impl Shared {
         }
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
-        made.finish(result, was == AHEAD);
+        made.finish_as(result, was == AHEAD, was == BESIDE);
         if there {
             lock(&self.there).push(made.clone());
         }
@@ -1463,7 +1799,14 @@ struct Programs {
 
 /// The pass that notes where breakable glass is see-through, before it is drawn. On AMD's cards it brings the driver down or stops the card for good: seen
 /// on RX 6000 and 9000. Our classic engine leaves it out on RX 7000 too. Car windows may look darker without. (From NOTICE#04, GPL-3.0-or-later: VGLALALA.)
+/// An RX 9060 XT's driver (32.0.32031.5009) makes all of its pipelines without a complaint now, but nobody has seen it draw one: `XIAOHU_NATIVE_RADEON_GLASS=1`
+/// (off by default) draws it on an RX 9000.
 const GLASS: u64 = 0xcad3_ecfd_cdcf_2a7d;
+
+fn draws_glass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_GLASS"))
+}
 
 /// A pixel program drawn when glass breaks. An RTX 50 can stop for good at it (0x887a0006), when a car crashes or a window is shot: another project's
 /// finding on two RTX 5080 (`native/NOTICE.md`), not seen by us. In five players' records it comes in the same frame as two more programs for sprites with
@@ -1487,10 +1830,38 @@ fn leaves_glass_out(arch: super::arch::Arch, wine: bool, asked: bool) -> bool {
     asked && !wine && arch == super::arch::Arch::Blackwell
 }
 
-/// The same pass for the glass of car lamps. With it the lamps sparkle on Radeons; the glass itself is drawn by other programs and stays.
+/// The same pass for the glass of car lamps. With it the lamps sparkle on Radeons; the glass itself is drawn by other programs and stays. On an RX 9000 that
+/// was the compiler, which lost half of the movement of all glass on its way to the upscaler (`emit/bitcode/opt/halves.rs`): without that fault they are
+/// still, and with the pass they have their reflections and their frosted plastic.
 const LAMP_GLASS: u64 = 0x3f1c_61d9_54b4_6f31;
-/// A mesh program over which RX 9000 cards were lost. (These two as in our classic engine.)
+/// A mesh program over which RX 9000 cards were lost. (These two as in our classic engine.) Why is not known: neither it nor the three pixel programs drawn
+/// with it have a computed row (`emit/lower/radeon.rs`, `row_within`), and its own code is the same with the cures. An RX 9060 XT has drawn it in a few runs.
 const LOSES_RX_9000: u64 = 0x06a8_af4c_9121_76a2;
+
+/// Whether an RX 9000 goes without `hash`, [`LAMP_GLASS`] or [`LOSES_RX_9000`]. By itself an RX 9060 XT draws the former, the one card on which it has been
+/// seen without its fault; the others leave it out as before, and all leave out the latter. `XIAOHU_NATIVE_RADEON_LEAVE_OUT=0` draws both on any RX 9000 (for
+/// a test), `1` leaves both out on an RX 9060 XT too. Where the programs are made without the cures (`XIAOHU_NATIVE_RADEON_CURES=0`) both are left out
+/// whatever it says.
+fn leave_out_more(hash: u64) -> bool {
+    static WORDS: std::sync::OnceLock<(Option<bool>, bool)> = std::sync::OnceLock::new();
+    let (said, cures) = *WORDS.get_or_init(|| {
+        let said = std::env::var_os("XIAOHU_NATIVE_RADEON_LEAVE_OUT").map(|_| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_LEAVE_OUT"));
+        (said, xiaohu_native_core::switch::default_on("XIAOHU_NATIVE_RADEON_CURES"))
+    });
+    leaves_out_more(hash, said, card::is_rx_9060(), cures)
+}
+
+/// One line for the log, on an RX 9000 under Windows: so a tester's log says which of the two it was.
+pub(super) fn say_what_an_rx_9000_draws() {
+    if card::rx_9000() && !crate::panels::on_wine() {
+        let [lamps, mesh] = [LAMP_GLASS, LOSES_RX_9000].map(|hash| if leave_out_more(hash) { "left out" } else { "drawn" });
+        tracing::info!("PC renderer: an RX 9000: the glass of lamps (3f1c61d954b46f31) is {lamps}, the mesh program 06a8af4c912176a2 is {mesh} (XIAOHU_NATIVE_RADEON_LEAVE_OUT=0: both drawn, 1: both left out)");
+    }
+}
+
+fn leaves_out_more(hash: u64, said: Option<bool>, rx_9060: bool, cures: bool) -> bool {
+    !cures || said.unwrap_or(!(rx_9060 && hash == LAMP_GLASS))
+}
 
 /// The mesh program of cables. The engine asks for conservative rasterization in one of its pipelines, and RX 6000 and RX 7000 cards are lost in its draws.
 const CABLES: u64 = 0x38ad_582f_523f_d7cf;
@@ -1532,15 +1903,16 @@ fn not_conservative_with(mesh: Option<u64>, card: Option<Radeon>, wine: bool, as
 /// Whether the renderer's card goes without the program `hash`. `rx_9000`: it is one of those for sure. (Under Windows AMD's own driver has trouble with
 /// all three; under Wine there is another, and there the glass alone, which RX 7000 cards draw.)
 fn left_out(hash: u64, card: Option<Radeon>, rx_9000: bool, wine: bool) -> bool {
-    left_out_with(hash, card, rx_9000, wine, false)
+    left_out_with(hash, card, rx_9000, wine, false, false)
 }
 
-/// As [`left_out`], with `seats` (`XIAOHU_NATIVE_RADEON_SKIP_SEATS`) leaving out [`STADIUM_SEATS`] on RX 7000 under Windows.
-fn left_out_with(hash: u64, card: Option<Radeon>, rx_9000: bool, wine: bool, seats: bool) -> bool {
+/// As [`left_out`], with `seats` (`XIAOHU_NATIVE_RADEON_SKIP_SEATS`) leaving out [`STADIUM_SEATS`] on RX 7000 under Windows,
+/// and `more` ([`leave_out_more`]) the two programs an RX 9000 can draw since its compiler's faults are cured.
+fn left_out_with(hash: u64, card: Option<Radeon>, rx_9000: bool, wine: bool, seats: bool, more: bool) -> bool {
     match hash {
         GLASS => card.is_some() && (!wine || card != Some(Radeon::Rdna3)),
-        LAMP_GLASS => card.is_some() && !wine,
-        LOSES_RX_9000 => rx_9000 && !wine,
+        LAMP_GLASS => card.is_some() && (!rx_9000 || more) && !wine,
+        LOSES_RX_9000 => rx_9000 && more && !wine,
         STADIUM_SEATS => seats && card == Some(Radeon::Rdna3) && !wine,
         _ => false,
     }
@@ -1839,7 +2211,10 @@ impl Recipe {
     /// See [`left_out`].
     fn is_left_out(&self) -> bool {
         let goes_without = |hash| {
-            left_out_with(hash, card::radeon(), card::rx_9000(), crate::panels::on_wine(), skip_seats()) || hash == BREAKING_GLASS && goes_without_breaking_glass()
+            if hash == GLASS && card::rx_9000() && !crate::panels::on_wine() && draws_glass() {
+                return false;
+            }
+            left_out_with(hash, card::radeon(), card::rx_9000(), crate::panels::on_wine(), skip_seats(), leave_out_more(hash)) || hash == BREAKING_GLASS && goes_without_breaking_glass()
         };
         goes_without(self.programs.first.hash) || matches!(&self.programs.pixel, Pixel::Of(p) if goes_without(p.hash))
     }
@@ -2267,6 +2642,43 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn states_by_room_shrinks_under_pressure_without_oscillating() {
+        const GIB: u64 = 1 << 30;
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        if std::env::var_os("XIAOHU_NATIVE_PC_STATES_BY_ROOM").is_none() {
+            assert!(!states_by_room());
+        }
+        // Outside 14..20 GB or already at KEPT: never changes.
+        for (gb, base) in [(12, 2 * KEPT), (32, 2 * KEPT), (64, 4 * KEPT), (16, KEPT)] {
+            let mut r = StatesByRoom::new(base);
+            assert_eq!(r.step((gb << 30) - (900 << 20), 0, at(0)), (base, None));
+        }
+        // 16 GB PC (Windows reports ~15.1 GiB) with 8,192 cap.
+        let ram16 = (16 << 30) - (900 << 20);
+        let mut r = StatesByRoom::new(2 * KEPT);
+        assert!(r.may_ask(t0));
+        assert_eq!(r.step(ram16, 3 * GIB, t0), (2 * KEPT, None));
+        assert!(!r.may_ask(t0 + Duration::from_millis(500)) && r.may_ask(at(1)));
+        assert_eq!(r.step(ram16, 2 * GIB, at(1)), (2 * KEPT, None));
+        // Drops below 2 GiB free -> shrinks to KEPT.
+        assert_eq!(r.step(ram16, 2 * GIB - 1, at(2)), (KEPT, Some(KEPT)));
+        // Stays shrunk in the 2..=4 GiB deadband.
+        for (sec, free) in [(3, 2 * GIB), (4, 3 * GIB), (5, 4 * GIB)] {
+            assert_eq!(r.step(ram16, free, at(sec)), (KEPT, None));
+        }
+        // Above 4 GiB must hold continuously for 60 s; any dip resets the timer.
+        assert_eq!(r.step(ram16, 4 * GIB + 1, at(10)), (KEPT, None));
+        assert_eq!(r.step(ram16, 5 * GIB, at(69)), (KEPT, None));
+        assert_eq!(r.step(ram16, 4 * GIB, at(70)), (KEPT, None));
+        assert_eq!(r.step(ram16, 5 * GIB, at(71)), (KEPT, None));
+        assert_eq!(r.step(ram16, 5 * GIB, at(130)), (KEPT, None));
+        assert_eq!(r.step(ram16, 5 * GIB, at(131)), (2 * KEPT, Some(2 * KEPT)));
+        // Eviction remains bounded to no more per turn than today.
+        assert_eq!(too_many(8192, KEPT, false), 256);
+    }
+
     /// Those of mirrors are made last. When there are too many they stay all the same, and the others go from the end of the list.
     #[test]
     fn what_goes_late_stays_while_others_nobody_wanted_go() {
@@ -2305,6 +2717,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn beside_first_drains_beside_fifo_before_ahead_fifo_and_preserves_order_when_off() {
+        let mut q = Background::default();
+        q.push(1, false, true);
+        q.push(2, false, true);
+        q.push(10, true, true);
+        q.push(11, true, true);
+        q.push(3, false, true);
+        q.push(12, true, true);
+        assert_eq!(q.len(), 6);
+        let got: Vec<u32> = std::iter::from_fn(|| q.pop()).collect();
+        assert_eq!(got, [10, 11, 12, 1, 2, 3]);
+        assert!(q.is_empty());
+        // With BESIDE_FIRST off, all background items keep one arrival-order FIFO.
+        let mut off = Background::default();
+        for (v, is_beside) in [(1, false), (10, true), (2, false), (11, true)] {
+            off.push(v, is_beside, false);
+        }
+        let got_off: Vec<u32> = off.drain().collect();
+        assert_eq!(got_off, [1, 10, 2, 11]);
+    }
+
+    #[test]
+    fn beside_first_switch_defaults_off_and_workers_in_play_tracks_yields() {
+        if std::env::var_os("XIAOHU_NATIVE_BESIDE_FIRST").is_none() {
+            assert!(!beside_first());
+        }
+        assert_eq!(workers_in_play(true, 6, 8), 1);
+        assert_eq!(workers_in_play(false, 2, 4), 2);
+        assert_eq!(workers_in_play(false, 6, 8), 6);
+    }
+
+    #[test]
     fn an_rtx_50_alone_goes_without_the_program_for_breaking_glass() {
         use crate::render::arch::Arch;
         assert_eq!([Arch::Blackwell, Arch::Ada, Arch::AmpereTuring, Arch::Other].map(|arch| leaves_glass_out(arch, false, true)), [true, false, false, false]);
@@ -2315,7 +2759,15 @@ pub(crate) mod tests {
     fn some_of_amds_cards_go_without_the_pass_for_glass() {
         let of = |hash| [Some(Radeon::Rdna2), Some(Radeon::Later), Some(Radeon::Rdna3), None].map(|card| left_out(hash, card, false, false));
         assert_eq!((of(GLASS), of(LAMP_GLASS), of(GLASS + 1)), ([true, true, true, false], [true, true, true, false], [false; 4]));
-        assert_eq!([false, true].map(|rx_9000| left_out(LOSES_RX_9000, Some(Radeon::Later), rx_9000, false)), [false, true]);
+        let rx_9000 = |hash, more| left_out_with(hash, Some(Radeon::Later), true, false, false, more);
+        assert_eq!([GLASS, LAMP_GLASS, LOSES_RX_9000].map(|hash| [false, true].map(|more| rx_9000(hash, more))), [[true, true], [false, true], [false, true]]);
+        assert!(!left_out_with(LOSES_RX_9000, Some(Radeon::Later), false, false, false, true));
+        // By itself the lamps' glass alone, on the card it was seen on alone; with a word both on any; without the cures none.
+        let words = [None, Some(false), Some(true)];
+        let on = |rx_9060, cures| [LAMP_GLASS, LOSES_RX_9000].map(|hash| words.map(|said| leaves_out_more(hash, said, rx_9060, cures)));
+        assert_eq!(on(true, true), [[false, false, true], [true, false, true]], "an RX 9060 XT");
+        assert_eq!(on(false, true), [[true, false, true]; 2], "an RX 9070 XT");
+        assert_eq!([on(false, false), on(true, false)], [[[true; 3]; 2]; 2], "without the cures");
         assert_eq!([GLASS, LAMP_GLASS, LOSES_RX_9000].map(|hash| left_out(hash, Some(Radeon::Later), true, true)), [true, false, false]);
         assert_eq!([Some(Radeon::Rdna2), Some(Radeon::Rdna3), None].map(|card| left_out(GLASS, card, false, true)), [true, false, false]);
     }
@@ -2336,9 +2788,9 @@ pub(crate) mod tests {
         assert_eq!(cards.map(|c| not_conservative_with(Some(CABLES_SHADOW), c, false, true, false)), [false; 4]);
         assert!(!not_conservative_with(Some(CABLES_SHADOW), Some(Radeon::Rdna2), true, true, true));
         assert!(!not_conservative_with(Some(CABLES_SHADOW), Some(Radeon::Rdna3), false, false, true));
-        assert_eq!(cards.map(|c| left_out_with(STADIUM_SEATS, c, false, false, true)), [false, true, false, false]);
-        assert!(!left_out_with(STADIUM_SEATS, Some(Radeon::Rdna3), false, false, false));
-        assert!(!left_out_with(STADIUM_SEATS, Some(Radeon::Rdna3), false, true, true));
+        assert_eq!(cards.map(|c| left_out_with(STADIUM_SEATS, c, false, false, true, false)), [false, true, false, false]);
+        assert!(!left_out_with(STADIUM_SEATS, Some(Radeon::Rdna3), false, false, false, false));
+        assert!(!left_out_with(STADIUM_SEATS, Some(Radeon::Rdna3), false, true, true, false));
     }
 
     #[test]
@@ -4095,5 +4547,118 @@ pub(crate) mod tests {
         drop(kept);
         let kept = Compiled::open(&at, [7; compiled::HEAD]).expect("the files");
         assert_eq!((kept.len(), kept.get(1).as_deref()), (1, Some(MADE)));
+    }
+
+    #[test]
+    fn rootsig_unlocked_matches_locked_and_creates_outside_lock() {
+        if std::env::var_os("XIAOHU_NATIVE_ROOTSIG_UNLOCKED").is_none() {
+            assert!(!rootsig_unlocked());
+        }
+        let locked_map: Mutex<HashMap<Vec<u8>, (u64, Vec<Arc<u32>>)>> = Mutex::new(HashMap::new());
+        let unlocked_map: Mutex<HashMap<Vec<u8>, (u64, Vec<Arc<u32>>)>> = Mutex::new(HashMap::new());
+        let mut seed: u64 = 0x7007_5160_1234_abcd;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let rows: Vec<(Vec<u8>, u32)> = (0..3_000usize)
+            .map(|_| {
+                let k = (next() % 400) as u32;
+                let p = (next() % 6) as u32;
+                (k.to_le_bytes().to_vec(), p)
+            })
+            .collect();
+        let mut old_out = Vec::with_capacity(rows.len());
+        let mut new_out = Vec::with_capacity(rows.len());
+        for (bytes, plan) in &rows {
+            let old = {
+                let mut all = lock(&locked_map);
+                if !all.contains_key(bytes) {
+                    let made = u64::from(u32::from_le_bytes(bytes.as_slice().try_into().unwrap())) * 7 + 1;
+                    all.insert(bytes.clone(), (made, Vec::new()));
+                }
+                let (v, plans) = all.get_mut(bytes).unwrap();
+                (*v, *plan_in(plans, *plan))
+            };
+            let new = get_or_insert_outside(&unlocked_map, bytes.clone(), *plan, |b| -> Result<u64, ()> {
+                assert!(unlocked_map.try_lock().is_ok(), "root signature must be created outside lock");
+                Ok(u64::from(u32::from_le_bytes(b.as_slice().try_into().unwrap())) * 7 + 1)
+            })
+            .unwrap();
+            old_out.push(old);
+            new_out.push((new.0, *new.1));
+        }
+        assert_eq!(new_out, old_out);
+        assert_eq!(lock(&unlocked_map).len(), lock(&locked_map).len());
+
+        // Concurrent miss on the same key: both create outside the lock, both receive the canonical entry, duplicate drops outside lock.
+        #[derive(Clone)]
+        struct Guarded(Arc<(u64, std::sync::Weak<Mutex<HashMap<Vec<u8>, (Guarded, Vec<Arc<u32>>)>>>)>);
+        impl Drop for Guarded {
+            fn drop(&mut self) {
+                if Arc::strong_count(&self.0) == 1
+                    && let Some(m) = self.0.1.upgrade()
+                {
+                    assert!(m.try_lock().is_ok(), "duplicate must drop outside lock");
+                }
+            }
+        }
+        let shared = Arc::new(Mutex::new(HashMap::<Vec<u8>, (Guarded, Vec<Arc<u32>>)>::new()));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2u64)
+            .map(|id| {
+                let shared = shared.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    get_or_insert_outside(&shared, vec![1, 2, 3, 4], 99u32, |_| -> Result<Guarded, ()> {
+                        assert!(shared.try_lock().is_ok(), "must not hold lock across creation");
+                        barrier.wait();
+                        Ok(Guarded(Arc::new((id, Arc::downgrade(&shared)))))
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        let res: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(res[0].0.0.0, res[1].0.0.0, "both threads must get the single canonical signature");
+        assert!(Arc::ptr_eq(&res[0].1, &res[1].1), "both threads must share the canonical Plan");
+    }
+
+    #[test]
+    fn calm_pipelines_shortens_beside_freshness_and_preserves_preload_order() {
+        // OFF matches stock 60 s freshness for BESIDE; ON caps BESIDE to 15 s while keeping NOW at 60 s and AHEAD never fresh.
+        let mid = Duration::from_secs(20);
+        assert!(!is_fresh_for(true, false, Duration::ZERO, true));
+        assert!(is_fresh_for(false, true, Duration::from_secs(10), true));
+        assert!(!is_fresh_for(false, true, BESIDE_FRESH, true));
+        assert!(!is_fresh_for(false, true, mid, true));
+        assert!(is_fresh_for(false, true, mid, false));
+        assert!(is_fresh_for(false, false, mid, true));
+        assert!(!is_fresh_for(false, false, FRESH, true));
+
+        // Preserving order keeps preload indices monotonic so later speculative entries sit at the highest `place` and evict first once stale.
+        let mut preserved = vec![10, 20, 30, 40, 50, 60];
+        let mut went_a = vec![4, 1];
+        remove_indices(&mut preserved, &mut went_a, true);
+        assert_eq!(preserved, vec![10, 30, 40, 60]);
+
+        // Stock path matches `swap_remove` from highest index down.
+        let mut swapped = vec![10, 20, 30, 40, 50, 60];
+        let mut went_b = vec![4, 1];
+        remove_indices(&mut swapped, &mut went_b, false);
+        assert_eq!(swapped, vec![10, 60, 30, 40]);
+
+        // Without defer_mode, calm_pipelines evicts unused guesses/graphics first, then unused must_stand, and never evicts drawn graphics before unused must_stand.
+        let unused_guess = goes_calm(false, true, false, 0, true, 50);
+        let unused_must = goes_calm(false, true, true, 0, false, 5);
+        let drawn_gfx = goes_calm(false, true, false, 120, false, 10);
+        let drawn_must = goes_calm(false, true, true, 120, false, 10);
+        assert!(unused_guess < unused_must && unused_must < drawn_gfx && drawn_gfx < drawn_must);
+        // With defer_mode on, deferrable drawn graphics still evict before unused must_stand (matching goes_with).
+        assert!(goes_calm(true, true, false, 120, false, 10) < goes_calm(true, true, true, 0, false, 5));
+        // With calm off and defer_mode off, must_stand has no effect (matching stock).
+        assert_eq!(goes_calm(false, false, true, 120, false, 10), goes_calm(false, false, false, 120, false, 10));
     }
 }

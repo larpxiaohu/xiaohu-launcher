@@ -19,12 +19,19 @@ pub(super) fn active_version() -> Option<String> {
 
 use super::super::dlssg::For;
 use super::super::generate::{self, Copies, Inputs, Said, View};
+use super::super::mvfg::shots;
 use super::super::passes::{self, Is, Pass};
 use super::*;
 
+/// `XIAOHU_NATIVE_FSR_SHOTS=<n>`: writes a set of PNGs (`fsr-<frame>-0-real.png`, `fsr-<frame>-1-made-of-1.png`, `fsr-<frame>-2-real.png`)
+/// every `n` frames (four sets at the most) into `XIAOHU_NATIVE_CAPTURE`. Off by default (zero cost).
+const FSR_SHOTS_SWITCH: &str = "XIAOHU_NATIVE_FSR_SHOTS";
+/// Lists that may be on their way at once, and one more: the window has eight at the most (`screen.rs`), and waits for the oldest of them.
+const SHOTS_RUNS: u32 = 9;
+
 /// How many it makes to a frame.
 pub(super) const MOST: u32 = 1;
-pub(super) const PART: &str = "amd_fidelityfx_framegeneration_dx12.dll";
+pub(in super::super) const PART: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 
 pub(super) const CREATE: u64 = 0x2_0001;
 const CONFIGURE: u64 = 0x2_0002;
@@ -200,6 +207,79 @@ pub(in super::super) struct Generation {
     /// The next frame's number.
     next: AtomicU64,
     distances: Mutex<Distances>,
+    /// `XIAOHU_NATIVE_FSR_SHOTS=<n>`: pictures of what FSR makes, as PNG files; `None` when off (zero cost).
+    shots: Option<Mutex<FsrShots>>,
+}
+
+/// Captures `[before, generated, picture]` sets for FSR when [`FSR_SHOTS_SWITCH`] is set. Never allocated when off.
+struct FsrShots {
+    shots: shots::Shots,
+    /// The engine's picture of the frame before, kept only on the frame before a set is wanted.
+    before: Option<ID3D12Resource>,
+    /// Whether `before` holds the immediately preceding frame's picture.
+    there: bool,
+}
+
+impl FsrShots {
+    fn new(shots: shots::Shots) -> FsrShots {
+        FsrShots { shots, before: None, there: false }
+    }
+
+    /// Records readback copies after `Generation::record` finishes and keeps `picture` only when the next frame wants a set.
+    ///
+    /// # Safety
+    /// `list` is open; `picture` and `into` are at home (`D3D12_RESOURCE_STATE_COMMON`) and live until the list has run.
+    unsafe fn record(&mut self, list: &ID3D12GraphicsCommandList7, picture: &ID3D12Resource, into: &[ID3D12Resource], reset: bool, runs: u32) {
+        let wanted = self.shots.goes_on();
+        let there = std::mem::replace(&mut self.there, false);
+        let into = &into[..into.len().min(4)];
+        let need_take = wanted && there && !reset && !into.is_empty();
+        if !need_take && !self.shots.next_wanted() {
+            return;
+        }
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a plain question about a live texture.
+        if let Err(e) = unsafe { picture.GetDevice(&mut device) } {
+            tracing::warn!("FSR: a set of pictures is not taken: {}", crate::d3d::err("the card of a texture")(e));
+            return;
+        }
+        let Some(device) = device else { return };
+        let (home, src, dst) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        if need_take && let Some(before) = &self.before {
+            let all: Vec<_> = std::iter::once(before).chain(into).chain([picture]).collect();
+            // SAFETY: `list` is open; every texture in `all` is in `COMMON` and lives until the list has run.
+            unsafe {
+                old(list, &all, home, src);
+                self.shots.take(&device, list, &all, runs);
+                old(list, &all, src, home);
+            }
+        }
+        if self.shots.next_wanted() {
+            // SAFETY: a plain question about a live texture.
+            let desc = unsafe { picture.GetDesc() };
+            let size = [desc.Width as u32, desc.Height];
+            if self.before.is_none() {
+                match generate::texture(&device, &generate::plain(size, desc.Format, D3D12_RESOURCE_FLAG_NONE)) {
+                    Ok(tex) => self.before = Some(tex),
+                    Err(why) => {
+                        tracing::warn!("FSR: a set of pictures is not taken: {why}");
+                        return;
+                    }
+                }
+            }
+            if let Some(before) = &self.before {
+                // SAFETY: `list` is open; both textures are in `COMMON`, alike, and live until the list has run.
+                unsafe {
+                    old(list, &[picture], home, src);
+                    old(list, &[before], home, dst);
+                    list.CopyResource(before, picture);
+                    old(list, &[before], dst, home);
+                    old(list, &[picture], src, home);
+                }
+                self.there = true;
+            }
+        }
+    }
 }
 
 struct DepthPair {
@@ -499,7 +579,7 @@ impl Generation {
         Generation::of(FSR.get().ok_or("AMD's library is not there")?, device, of, marks)
     }
 
-    pub(super) fn of(library: &'static Library, device: &ID3D12Device, of: For, marks: u32) -> Result<Generation, String> {
+    pub(in super::super) fn of(library: &'static Library, device: &ID3D12Device, of: For, marks: u32) -> Result<Generation, String> {
         let said = std::env::var("XIAOHU_NATIVE_FSR_FG_VERSION").ok();
         let default_card = fsr31_default();
         let all = if said.is_some() || default_card { versions(library, device, CREATE) } else { Vec::new() };
@@ -532,7 +612,8 @@ impl Generation {
             return Err(format!("FSR refuses {of:?}, marks {marks:#x} ({said})"));
         }
         let distances = Mutex::new(Distances { by_night: night_shadows(), wide: wide_shadows(), ..Distances::default() });
-        let made = Generation { library, context: context as usize, format: of.format, size: of.size, next: AtomicU64::new(0), distances };
+        let shots = shots::Shots::wanted_for(FSR_SHOTS_SWITCH, "fsr", "FSR").map(|shots| Mutex::new(FsrShots::new(shots)));
+        let made = Generation { library, context: context as usize, format: of.format, size: of.size, next: AtomicU64::new(0), distances, shots };
         let (mut provider, mut bytes) = (Provider { header: alone(PROVIDER), id: 0, name: std::ptr::null() }, [0u64; 2]);
         let mut memory = Memory { header: alone(MEMORY), bytes: &mut bytes };
         // SAFETY: the context just made, and places for the answers.
@@ -593,6 +674,14 @@ impl Generation {
             let done = self.calls(list, work, depth, vectors, hudless);
             old(list, &writes, written, home);
             old(list, &reads, read, home);
+            if let Some(shots) = &self.shots {
+                let mut shots = shots.lock().unwrap_or_else(|e| e.into_inner());
+                if done.is_ok() {
+                    shots.record(list, work.picture, work.into, work.reset, SHOTS_RUNS);
+                } else {
+                    shots.there = false;
+                }
+            }
             done
         }
     }
@@ -690,6 +779,21 @@ impl Generation {
         };
         // SAFETY: as above.
         well("a picture", unsafe { (self.library.dispatch)(&mut context, &generate.header) })
+    }
+}
+
+#[cfg(test)]
+pub(in super::super) fn has_wide() -> bool {
+    !EARLIER_DEPTH_WIDE.is_empty()
+}
+
+#[cfg(test)]
+impl Generation {
+    /// Switches [`Distances::wide`] for a test context without touching the process environment.
+    pub(in super::super) fn with_wide(&self, wide: bool) {
+        let mut distances = self.distances.lock().unwrap_or_else(|e| e.into_inner());
+        distances.wide = wide;
+        distances.pass = None;
     }
 }
 

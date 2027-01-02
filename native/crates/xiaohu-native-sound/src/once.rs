@@ -385,4 +385,99 @@ mod tests {
             assert!(first.place.is_none() && second.stands != first.stands);
         }
     }
+
+    #[test]
+    fn once_switch_is_off_by_default() {
+        if std::env::var_os(SWITCH).is_none() {
+            assert!(!xiaohu_native_core::switch::on(SWITCH));
+        }
+    }
+
+    #[test]
+    fn twin_streams_that_diverge_decode_independently_and_stay_bit_exact() {
+        let (once, counts) = (Once::new(true, true), Counts::default());
+        let (head, tail_a, tail_b) = (packets(3, 2, 11), packets(3, 2, 17), packets(3, 2, 29));
+        let (mut a, mut b, mut alone_a, mut alone_b) = (decoder(), decoder(), decoder(), decoder());
+        let (mut out_a, mut out_b, mut ref_a, mut ref_b) = (vec![0.0f32; 1920], vec![0.0f32; 1920], vec![0.0f32; 1920], vec![0.0f32; 1920]);
+        let (mut stood_a, mut stood_b) = (begun(2), begun(2));
+        for pkt in &head {
+            let pkt = &pkt[2..];
+            let Taken::Decode(t) = once.take(stood_a, pkt, &mut a, &mut out_a, false, &counts) else { panic!() };
+            assert_eq!(a.decode(pkt, 960, &mut out_a), Ok(960));
+            stood_a = once.keep(t, &a, &out_a);
+            assert_eq!(once.take(stood_b, pkt, &mut b, &mut out_b, false, &counts), Taken::Had(960, stood_a));
+            stood_b = stood_a;
+            assert_eq!(alone_a.decode(pkt, 960, &mut ref_a), Ok(960));
+            assert_eq!(alone_b.decode(pkt, 960, &mut ref_b), Ok(960));
+        }
+        assert_eq!(stood_a, stood_b);
+        for (pa, pb) in tail_a.iter().zip(&tail_b) {
+            let (pa, pb) = (&pa[2..], &pb[2..]);
+            assert_ne!(pa, pb);
+            let Taken::Decode(ta) = once.take(stood_a, pa, &mut a, &mut out_a, false, &counts) else { panic!() };
+            assert_eq!(a.decode(pa, 960, &mut out_a), Ok(960));
+            stood_a = once.keep(ta, &a, &out_a);
+            let Taken::Decode(tb) = once.take(stood_b, pb, &mut b, &mut out_b, false, &counts) else { panic!() };
+            assert_eq!(b.decode(pb, 960, &mut out_b), Ok(960));
+            stood_b = once.keep(tb, &b, &out_b);
+            assert_ne!(stood_a, stood_b);
+            assert_eq!(alone_a.decode(pa, 960, &mut ref_a), Ok(960));
+            assert_eq!(alone_b.decode(pb, 960, &mut ref_b), Ok(960));
+            assert!(out_a == ref_a && out_b == ref_b && a.state() == alone_a.state() && b.state() == alone_b.state());
+        }
+        // Same stand and same packet length, different bytes: must never falsely hit.
+        let (p1, p2) = ([0xFCu8, 1, 2, 3], [0xFCu8, 1, 2, 4]);
+        let Taken::Decode(t1) = once.take(begun(2), &p1, &mut a, &mut out_a, false, &counts) else { panic!() };
+        once.keep(t1, &a, &out_a);
+        let Taken::Decode(t2) = once.take(begun(2), &p2, &mut b, &mut out_b, false, &counts) else { panic!() };
+        assert_ne!(t1.stands, t2.stands);
+    }
+
+    #[test]
+    fn evicted_place_ticket_does_not_clobber_new_owner_or_serve_stale_kept() {
+        let (once, counts) = (Once::new(true, true), Counts::default());
+        let (mut dec, mut other, mut samples) = (decoder(), decoder(), vec![0.0f32; 1920]);
+        let make = |n: u32| [0xFCu8].into_iter().chain(n.to_le_bytes()).collect::<Vec<u8>>();
+        let first_pkt = make(0);
+        let Taken::Decode(stale) = once.take(begun(2), &first_pkt, &mut dec, &mut samples, false, &counts) else {
+            panic!("first packet should be decoded");
+        };
+        assert_eq!(stale.place, Some(0));
+        // Wrap the ring completely so slot 0 belongs to a newer packet.
+        let mut fresh = stale;
+        let last_pkt = make(PLACES as u32);
+        for n in 1..=PLACES as u32 {
+            let pkt = make(n);
+            let Taken::Decode(ticket) = once.take(begun(2), &pkt, &mut dec, &mut samples, false, &counts) else {
+                panic!("unique packet {n} should be decoded");
+            };
+            once.keep(ticket, &dec, &samples);
+            fresh = ticket;
+        }
+        assert_eq!(fresh.place, Some(0));
+        assert_ne!(fresh.stands, stale.stands);
+        // Late `leave` for the evicted ticket must not disturb the new occupant of slot 0.
+        once.leave(stale);
+        assert_eq!(once.take(begun(2), &last_pkt, &mut other, &mut samples, false, &counts), Taken::Had(960, fresh.stands));
+        // Asking for the evicted packet again must decode anew, never reuse slot 0's `Kept`.
+        let Taken::Decode(reborn) = once.take(begun(2), &first_pkt, &mut other, &mut samples, false, &counts) else {
+            panic!("evicted packet must not hit");
+        };
+        assert!(reborn.stands != stale.stands && reborn.stands != fresh.stands);
+        // Even a late `keep` for the stale ticket cannot serve wrong bytes to `fresh`: `kept.stands != fresh.stands` falls back to Decode.
+        once.keep(stale, &dec, &samples);
+        assert_eq!(once.take(begun(2), &last_pkt, &mut other, &mut samples, false, &counts), Taken::Decode(fresh));
+    }
+
+    #[test]
+    fn short_sample_buffer_falls_back_to_decode_without_sparing() {
+        let (once, counts) = (Once::new(true, true), Counts::default());
+        let (mut first, mut second) = (decoder(), decoder());
+        let (mut full, mut short) = (vec![0.0f32; 1920], vec![0.0f32; 100]);
+        let pkt = [0xFCu8, 9, 8, 7];
+        let Taken::Decode(ticket) = once.take(begun(2), &pkt, &mut first, &mut full, false, &counts) else { panic!() };
+        once.keep(ticket, &first, &full);
+        assert_eq!(once.take(begun(2), &pkt, &mut second, &mut short, false, &counts), Taken::Decode(ticket));
+        assert_eq!(of(&counts.spared), 0);
+    }
 }

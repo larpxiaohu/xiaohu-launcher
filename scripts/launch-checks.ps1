@@ -172,6 +172,18 @@ function Get-LauncherText([string]$Name, [string]$English, [object[]]$With = @()
     return $text
 }
 
+# The same from a table in a script (language -> key -> text, ASCII with \uXXXX): for words that are in no file of locales\, as victory.exe is built
+# from those. $Language as above; '' is the one of Windows.
+function Get-TableText([hashtable]$Table, [string]$Key, [object[]]$With = @(), [string]$Language = '') {
+    $tag = "$Language".Trim() -replace '_', '-'
+    if ($tag -in '', 'auto', 'system', 'default') { $tag = [Globalization.CultureInfo]::CurrentUICulture.Name }
+    $tag = if ($tag -match '^zh-(tw|hk|mo|hant)') { 'zh-TW' } elseif ($tag -match '^zh') { 'zh-CN' } elseif ($tag -match '^pt') { 'pt-BR' } else { ($tag -split '-')[0] }
+    $words = if ($Table.ContainsKey($tag)) { $Table[$tag] } else { $Table['en'] }
+    $text = [regex]::Unescape([string]$words[$Key])
+    for ($i = 0; $i -lt $With.Count; $i++) { $text = $text.Replace("{$i}", "$($With[$i])") }
+    return $text
+}
+
 # Whether this folder is an unpacked release (its victory.exe came along) and no source tree that builds one.
 function Test-ReleaseFolder([string]$Repo) {
     return [bool]($Repo -and (Test-Path -LiteralPath (Join-Path $Repo 'RELEASE\MANIFEST.txt') -PathType Leaf))
@@ -4076,7 +4088,11 @@ function Get-GameExeHealth([string]$Dir) {
             try {
                 $file = New-Object IO.FileStream($exe, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete), 16)
                 try { $bytes = [int64]$file.Length } finally { $file.Dispose() }
-            } catch { return @{ State = 'ok'; Bytes = $bytes; Path = $exe } }
+            } catch {
+                $geErr = $_.Exception.GetBaseException()
+                if ($geErr -is [IO.FileNotFoundException] -or $geErr -is [IO.DirectoryNotFoundException]) { return @{ State = 'missing'; Bytes = [int64]0; Path = $exe } }
+                return @{ State = 'ok'; Bytes = $bytes; Path = $exe }
+            }
         }
         if ($bytes -lt 1MB) {
             return @{ State = 'incomplete'; Bytes = $bytes; Path = $exe }

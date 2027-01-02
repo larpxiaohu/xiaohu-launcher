@@ -48,6 +48,21 @@ const MOST_OF_A_CELL: usize = 256;
 const MOST_CELLS: usize = 4096;
 /// So many are asked for in a turn. (From disk one takes 2 to 7 ms of a thread, and each takes the place of a state nobody wanted for long.)
 const MOST_ASKED: usize = 48;
+/// With `XIAOHU_NATIVE_BESIDE_FIRST=1`, each background worker active in play gets at most this many asks per turn (1 worker -> 8/s).
+const ASK_PER_WORKER: usize = 8;
+/// With `XIAOHU_NATIVE_BESIDE_FIRST=1`, nothing is asked for this long after a draw stood for a pipeline.
+pub(super) const COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Maximum place prefetches allowed in this turn.
+pub(super) fn ask_limit(beside_first: bool, workers_in_play: usize, cooling: bool) -> usize {
+    if !beside_first {
+        return MOST_ASKED;
+    }
+    if cooling {
+        return 0;
+    }
+    workers_in_play.max(1).saturating_mul(ASK_PER_WORKER).min(MOST_ASKED)
+}
 /// So many wait to be asked for at the most; what comes behind that is met when it is drawn with, as without this.
 const MOST_WAITING: usize = 1024;
 /// So many seconds ahead of the camera, by how it moved in the last turn, squares count as near.
@@ -164,6 +179,13 @@ impl Places {
     }
 }
 
+/// One queued place prefetch, with the square it came from and whether it has already been counted as held back.
+struct Queued {
+    cell: Cell,
+    name: Name,
+    held: bool,
+}
+
 /// What a run knows of its turns before.
 #[derive(Default)]
 struct Walk {
@@ -174,20 +196,21 @@ struct Walk {
     /// The squares that were near at the look before.
     near: HashSet<Cell>,
     /// To be asked for, when a turn had more than it may ask.
-    waiting: VecDeque<Name>,
+    waiting: VecDeque<Queued>,
 }
 
-/// What a turn came to: how many names were new to their square, and what is to be asked for.
+/// What a turn came to: how many names were new to their square, what is to be asked for, and how many were held back.
 #[derive(Debug, Default, PartialEq)]
 struct Turned {
     learnt: usize,
     ask: Vec<Name>,
+    held_back: usize,
 }
 
 impl Walk {
     /// A turn is over. `at`: where the camera is, if anybody knows and the world is drawn. `wanted`: what draws wanted since the look before (more is
-    /// no harm). `asks`: whether anything is to be asked for (not while the part is held off).
-    fn turn(&mut self, places: &mut Places, turn: u32, at: Option<[f32; 3]>, wanted: &[Name], asks: bool) -> Turned {
+    /// no harm). `asks`: whether anything is to be asked for (not while the part is held off). `limit`: cap for this turn (`0` during cooldown).
+    fn turn(&mut self, places: &mut Places, turn: u32, at: Option<[f32; 3]>, wanted: &[Name], asks: bool, limit: usize) -> Turned {
         let came: Vec<Name> = wanted.iter().copied().filter(|name| self.seen.get(name).is_none_or(|&last| turn.saturating_sub(last) > APART)).collect();
         wanted.iter().for_each(|&name| _ = self.seen.insert(name, turn));
         let before = self.last.take();
@@ -215,25 +238,36 @@ impl Walk {
         if !asks {
             self.near.clear();
             self.waiting.clear();
-            return Turned { learnt, ask: Vec::new() };
+            return Turned { learnt, ask: Vec::new(), held_back: 0 };
         }
         let ahead = moved.and_then(|(_, by)| cell_of([at[0] + by[0] * LEAD, at[1] + by[1] * LEAD, at[2]]));
         let mut near = HashSet::new();
+        let cells: Vec<Cell> = ahead.into_iter().chain([cell]).flat_map(around).filter(|&c| near.insert(c)).collect();
+        // Drop held-back prefetches whose square is no longer near or that a draw already wanted.
+        self.waiting.retain(|w| near.contains(&w.cell) && self.seen.get(&w.name).is_none_or(|&last| turn.saturating_sub(last) > APART));
         // (Where it is going first: that is what comes soonest.)
-        for cell in ahead.into_iter().chain([cell]).flat_map(around) {
-            if !near.insert(cell) || self.near.contains(&cell) {
+        for cell in cells {
+            if self.near.contains(&cell) {
                 continue;
             }
             for &name in places.names(cell) {
                 let there = self.seen.get(&name).is_some_and(|&last| turn.saturating_sub(last) <= APART);
-                if !there && self.waiting.len() < MOST_WAITING && !self.waiting.contains(&name) {
-                    self.waiting.push_back(name);
+                if !there && self.waiting.len() < MOST_WAITING && !self.waiting.iter().any(|w| w.name == name) {
+                    self.waiting.push_back(Queued { cell, name, held: false });
                 }
             }
         }
         self.near = near;
-        let count = self.waiting.len().min(MOST_ASKED);
-        Turned { learnt, ask: self.waiting.drain(..count).collect() }
+        let count = self.waiting.len().min(limit);
+        let ask = self.waiting.drain(..count).map(|q| q.name).collect();
+        let mut held_back = 0;
+        for item in &mut self.waiting {
+            if !item.held {
+                item.held = true;
+                held_back += 1;
+            }
+        }
+        Turned { learnt, ask, held_back }
     }
 }
 
@@ -251,6 +285,8 @@ pub(super) struct Hands<'a> {
     pub(super) ask: &'a dyn Fn(&Pipeline, bool) -> bool,
     /// Whether the part is not held off just now.
     pub(super) works: &'a dyn Fn() -> bool,
+    /// Maximum pipelines to ask for in this turn (`0` during cooldown behind a draw wait).
+    pub(super) limit: &'a dyn Fn() -> usize,
 }
 
 /// How much there was since the log's last line.
@@ -260,6 +296,7 @@ struct Counts {
     asked: usize,
     made: usize,
     unknown: usize,
+    held_back: usize,
 }
 
 /// A run's places and its walk through them.
@@ -291,9 +328,10 @@ impl Run {
         // (Without a place nothing is learnt: then nobody is asked what was wanted either. When there is one again, all of it comes at once, which is no place.)
         let wanted = if at.is_some() { (hands.wanted_since)(self.turn) } else { Vec::new() };
         self.turn = now;
-        let turned = self.walk.turn(&mut self.places, now, at, &wanted, (hands.works)());
+        let turned = self.walk.turn(&mut self.places, now, at, &wanted, (hands.works)(), (hands.limit)());
         self.new |= turned.learnt > 0;
         self.counts.learnt += turned.learnt;
+        self.counts.held_back += turned.held_back;
         if turned.ask.is_empty() || !(hands.room)() {
             return;
         }
@@ -308,12 +346,12 @@ impl Run {
 
     /// For the log, if there was anything since the last time.
     fn line(&mut self) -> Option<String> {
-        let Counts { learnt, asked, made, unknown } = std::mem::take(&mut self.counts);
+        let Counts { learnt, asked, made, unknown, held_back } = std::mem::take(&mut self.counts);
         let (cells, names) = self.places.size();
-        (learnt + asked > 0).then(|| {
+        (learnt + asked + held_back > 0).then(|| {
             format!(
                 "pipelines by place: {cells} squares of the map with {names} pipelines that came to be wanted there; since the last line {learnt} more, and {asked} \
-                 asked for ahead of the camera: {made} were not there and are made from disk, {unknown} this PC's list has only from the next start on"
+                 asked for ahead of the camera: {made} were not there and are made from disk, {unknown} this PC's list has only from the next start on, {held_back} held back"
             )
         })
     }
@@ -383,7 +421,7 @@ mod tests {
             if x >= corner {
                 wanted.extend(more);
             }
-            let turned = walk.turn(places, turn, at(x), &wanted, asks);
+            let turned = walk.turn(places, turn, at(x), &wanted, asks, MOST_ASKED);
             learnt += turned.learnt;
             asked.push((x, turned.ask));
         }
@@ -415,17 +453,17 @@ mod tests {
         let mut walk = Walk::default();
         // More at once than a place brings.
         let many: Vec<Name> = (1..=MOST_AT_ONCE as Name + 1).collect();
-        assert_eq!(walk.turn(&mut places, 1, at(0.0), &[], true), Turned::default());
-        assert_eq!(walk.turn(&mut places, 2, at(PACE), &many, true).learnt, 0);
+        assert_eq!(walk.turn(&mut places, 1, at(0.0), &[], true, MOST_ASKED), Turned::default());
+        assert_eq!(walk.turn(&mut places, 2, at(PACE), &many, true, MOST_ASKED).learnt, 0);
         // Somewhere else all at once, and what comes there.
-        assert_eq!(walk.turn(&mut places, 3, at(5000.0), &[9001, 9002], true).learnt, 0);
+        assert_eq!(walk.turn(&mut places, 3, at(5000.0), &[9001, 9002], true, MOST_ASKED).learnt, 0);
         // From there on it is a place again.
-        assert_eq!(walk.turn(&mut places, 4, at(5000.0 + PACE), &[9003], true).learnt, 1);
+        assert_eq!(walk.turn(&mut places, 4, at(5000.0 + PACE), &[9003], true, MOST_ASKED).learnt, 1);
         // Nobody knows where the camera is: nothing is learnt, and nothing in the turn behind that either.
-        assert_eq!(walk.turn(&mut places, 5, None, &[9004], true), Turned::default());
-        assert_eq!(walk.turn(&mut places, 6, at(5000.0 + 2.0 * PACE), &[9005], true).learnt, 0);
+        assert_eq!(walk.turn(&mut places, 5, None, &[9004], true, MOST_ASKED), Turned::default());
+        assert_eq!(walk.turn(&mut places, 6, at(5000.0 + 2.0 * PACE), &[9005], true, MOST_ASKED).learnt, 0);
         // After a long while without a look, too.
-        assert_eq!(walk.turn(&mut places, 6 + GAP + 1, at(5000.0 + 3.0 * PACE), &[9006], true).learnt, 0);
+        assert_eq!(walk.turn(&mut places, 6 + GAP + 1, at(5000.0 + 3.0 * PACE), &[9006], true, MOST_ASKED).learnt, 0);
         assert_eq!(places.size(), (1, 1));
         // No number is a place, nor one off the map.
         assert_eq!(cell_of([f32::NAN, 0.0, 0.0]), None);
@@ -439,17 +477,17 @@ mod tests {
         let mut places = Places::default();
         let mut walk = Walk::default();
         let here = |turn: u32| at(PACE * turn as f32);
-        walk.turn(&mut places, 1, here(1), &[], true);
-        assert_eq!(walk.turn(&mut places, 2, here(2), &[7], true).learnt, 1);
+        walk.turn(&mut places, 1, here(1), &[], true, MOST_ASKED);
+        assert_eq!(walk.turn(&mut places, 2, here(2), &[7], true, MOST_ASKED).learnt, 1);
         // Wanted in every turn, and once more after a pause that no state goes in.
-        assert!((3..40).all(|turn| walk.turn(&mut places, turn, here(turn), &[7], true).learnt == 0));
+        assert!((3..40).all(|turn| walk.turn(&mut places, turn, here(turn), &[7], true, MOST_ASKED).learnt == 0));
         let turn = 40 + APART - 1;
-        (40..turn).for_each(|turn| _ = walk.turn(&mut places, turn, here(turn), &[], true));
-        assert_eq!(walk.turn(&mut places, turn, here(turn), &[7], true).learnt, 0);
+        (40..turn).for_each(|turn| _ = walk.turn(&mut places, turn, here(turn), &[], true, MOST_ASKED));
+        assert_eq!(walk.turn(&mut places, turn, here(turn), &[7], true, MOST_ASKED).learnt, 0);
         // Away for longer than states stay: it came again, at another place.
         let back = turn + APART + 1;
-        (turn + 1..back).for_each(|turn| _ = walk.turn(&mut places, turn, here(turn), &[], true));
-        assert_eq!(walk.turn(&mut places, back, here(back), &[7], true).learnt, 1);
+        (turn + 1..back).for_each(|turn| _ = walk.turn(&mut places, turn, here(turn), &[], true, MOST_ASKED));
+        assert_eq!(walk.turn(&mut places, back, here(back), &[7], true, MOST_ASKED).learnt, 1);
         assert_eq!(places.size(), (2, 2));
     }
 
@@ -471,8 +509,8 @@ mod tests {
         assert!(asked.iter().all(|(_, ask)| ask.is_empty()));
         // Let go in the middle of the square, what is near counts as new: it is asked for then.
         let mut walk = Walk::default();
-        assert!(walk.turn(&mut places, 1, at(480.0), &[], false).ask.is_empty());
-        assert_eq!(walk.turn(&mut places, 2, at(481.0), &[], true).ask, corner);
+        assert!(walk.turn(&mut places, 1, at(480.0), &[], false, MOST_ASKED).ask.is_empty());
+        assert_eq!(walk.turn(&mut places, 2, at(481.0), &[], true, MOST_ASKED).ask, corner);
     }
 
     #[test]
@@ -482,16 +520,16 @@ mod tests {
         places.came((0, 0), &many);
         let mut walk = Walk::default();
         // The first ten were wanted a turn ago: they are there.
-        walk.turn(&mut places, 1, None, &many[..10], true);
-        let first = walk.turn(&mut places, 2, at(1.0), &[], true).ask;
-        let second = walk.turn(&mut places, 3, at(2.0), &[], true).ask;
-        let third = walk.turn(&mut places, 4, at(3.0), &[], true).ask;
+        walk.turn(&mut places, 1, None, &many[..10], true, MOST_ASKED);
+        let first = walk.turn(&mut places, 2, at(1.0), &[], true, MOST_ASKED).ask;
+        let second = walk.turn(&mut places, 3, at(2.0), &[], true, MOST_ASKED).ask;
+        let third = walk.turn(&mut places, 4, at(3.0), &[], true, MOST_ASKED).ask;
         assert_eq!([first.len(), second.len(), third.len()], [MOST_ASKED, MOST_ASKED, 0]);
         assert_eq!([first, second].concat(), many[10..]);
         // Gone from the camera, what still waits is given up.
         let mut walk = Walk::default();
-        assert_eq!(walk.turn(&mut places, 2, at(1.0), &[], true).ask.len(), MOST_ASKED);
-        assert!(walk.turn(&mut places, 3, None, &[], true).ask.is_empty() && walk.waiting.is_empty());
+        assert_eq!(walk.turn(&mut places, 2, at(1.0), &[], true, MOST_ASKED).ask.len(), MOST_ASKED);
+        assert!(walk.turn(&mut places, 3, None, &[], true, MOST_ASKED).ask.is_empty() && walk.waiting.is_empty());
     }
 
     #[test]
@@ -548,6 +586,7 @@ mod tests {
                 of.compute == Some(1)
             },
             works: &|| true,
+            limit: &|| MOST_ASKED,
         };
         let mut run = Run::new(Places::of(&places.bytes()), before, 1);
         // The pipelines' turn has not gone on: no look.
@@ -562,9 +601,36 @@ mod tests {
         room.set(true);
         run.look(&hands);
         assert_eq!(*asked.borrow(), [(Some(1), false), (Some(2), false)]);
-        assert_eq!(run.counts, Counts { learnt: 0, asked: 3, made: 1, unknown: 1 });
+        assert_eq!(run.counts, Counts { learnt: 0, asked: 3, made: 1, unknown: 1, held_back: 0 });
         let line = run.line().unwrap();
-        assert!(line.contains("3 asked for ahead of the camera: 1 were not there") && line.contains("1 squares"), "{line}");
+        assert!(line.contains("3 asked for ahead of the camera: 1 were not there") && line.contains("1 squares") && line.contains("0 held back"), "{line}");
         assert!(run.line().is_none());
+    }
+
+    #[test]
+    fn beside_first_pauses_paces_reasks_and_drops_left_squares() {
+        assert_eq!(ask_limit(false, 1, true), MOST_ASKED);
+        assert_eq!(ask_limit(true, 1, true), 0);
+        assert_eq!(ask_limit(true, 1, false), 8);
+        assert_eq!(ask_limit(true, 2, false), 16);
+        assert_eq!(ask_limit(true, 8, false), MOST_ASKED);
+        let mut places = Places::default();
+        let items: Vec<Name> = (1..=12).collect();
+        places.came((0, 0), &items);
+        let mut walk = Walk::default();
+        // 2 s cooldown: nothing asked, all 12 held back once (not double-counted on turn 2).
+        let t1 = walk.turn(&mut places, 1, at(1.0), &[], true, 0);
+        assert_eq!((t1.ask.len(), t1.held_back), (0, 12));
+        let t2 = walk.turn(&mut places, 2, at(2.0), &[], true, 0);
+        assert_eq!((t2.ask.len(), t2.held_back), (0, 0));
+        // Cooldown over with 1 worker (8/s): place still counts -> asks 8, then 4.
+        let t3 = walk.turn(&mut places, 3, at(3.0), &[], true, 8);
+        let t4 = walk.turn(&mut places, 4, at(4.0), &[], true, 8);
+        assert_eq!((t3.ask, t4.ask), (items[..8].to_vec(), items[8..].to_vec()));
+        // If the camera leaves the square during cooldown, held-back items are dropped.
+        let mut walk2 = Walk::default();
+        assert_eq!(walk2.turn(&mut places, 1, at(1.0), &[], true, 0).held_back, 12);
+        let far = walk2.turn(&mut places, 2, at(500.0), &[], true, 8);
+        assert!(far.ask.is_empty() && walk2.waiting.is_empty());
     }
 }

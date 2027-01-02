@@ -2,26 +2,27 @@
 //! idle DLSS-G flip-tracker spinner ("nv.sl.dlss_g.thread.flip-tracker") off the game's active cores
 //! when frame generation is not generating.
 //!
-//! Off by default (`XIAOHU_NATIVE_DRIVER_THREADS_ASIDE=1` turns it on).
+//! Off by default (`XIAOHU_NATIVE_DRIVER_THREADS_ASIDE=1` turns both on; `XIAOHU_NATIVE_FLIP_TRACKER_ASIDE=1`
+//! lowers only the idle Streamline flip-tracker's priority, leaving D3D background threads and affinity untouched).
 //! - `"D3D Background Thread*"` threads are moved to the process's last core (highest two logical
 //!   processors when at least 8 are available) at `THREAD_PRIORITY_LOWEST`.
 //! - `"nv.sl.dlss_g.thread.flip-tracker"` spins even when DLSS frame generation is off; while
-//!   [`quiet`] is true it is moved to `THREAD_PRIORITY_IDLE` on the last core, and restored to its
-//!   original priority and affinity mask as soon as Streamline begins generating frames.
+//!   [`quiet`] is true it is moved to `THREAD_PRIORITY_IDLE` (and last core only with `DRIVER_THREADS_ASIDE`),
+//!   and restored before Streamline is asked to generate frames.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetProcessAffinityMask, GetThreadDescription, GetThreadPriority,
-    OpenThread, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST,
-    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+    GetThreadTimes, OpenThread, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_IDLE,
+    THREAD_PRIORITY_LOWEST, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
 };
 
 /// D3D12 runtime background PSO recompile threads.
@@ -35,15 +36,51 @@ static SPINNERS: Mutex<Vec<(usize, i32, usize)>> = Mutex::new(Vec::new());
 /// True while Streamline is not actively generating frames (initial state: FG starts off).
 static QUIET: AtomicBool = AtomicBool::new(true);
 
-fn enabled() -> bool {
+fn bg_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_DRIVER_THREADS_ASIDE"))
 }
 
+fn flip_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| bg_enabled() || xiaohu_native_core::switch::on("XIAOHU_NATIVE_FLIP_TRACKER_ASIDE"))
+}
+
+fn filetime_u64(t: FILETIME) -> u64 {
+    (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+}
+
+fn cpu_delta_ms(before_100ns: u64, after_100ns: u64) -> f64 {
+    after_100ns.saturating_sub(before_100ns) as f64 / 10_000.0
+}
+
+/// Total user + kernel CPU time of `thread` in 100-ns ticks, or `None` on failure.
+unsafe fn thread_cpu_100ns(thread: usize) -> Option<u64> {
+    // SAFETY: valid thread handle with `THREAD_QUERY_LIMITED_INFORMATION`.
+    unsafe {
+        let [mut created, mut exited, mut kernel, mut user]: [FILETIME; 4] = std::mem::zeroed();
+        if GetThreadTimes(thread as _, &mut created, &mut exited, &mut kernel, &mut user) == 0 {
+            return None;
+        }
+        Some(filetime_u64(kernel).saturating_add(filetime_u64(user)))
+    }
+}
+
+/// Newly found flip-tracker thread awaiting its one-time 2 s CPU sample before parking.
+struct Pending {
+    id: u32,
+    thread: usize,
+    priority: i32,
+    processors: usize,
+    before_100ns: Option<u64>,
+    quiet_at_start: bool,
+    found_at: Instant,
+}
+
 /// Moves Streamline's flip-tracker thread aside while `aside` is true (FG off), or restores its
-/// original priority and affinity mask while `aside` is false (FG actively generating).
+/// original priority (and affinity mask when `DRIVER_THREADS_ASIDE` is set) while `aside` is false.
 pub(super) fn quiet(aside: bool) {
-    if QUIET.swap(aside, Ordering::Relaxed) != aside && enabled() {
+    if QUIET.swap(aside, Ordering::Relaxed) != aside && flip_enabled() {
         place();
     }
 }
@@ -51,35 +88,87 @@ pub(super) fn quiet(aside: bool) {
 /// Puts them where [`QUIET`] says, which is read with the list in hand: whoever comes last does what counts by then, also where the scanner finds the thread
 /// in the moment generating begins.
 fn place() {
-    let mask = last_core();
+    let set_affinity = bg_enabled();
+    let mask = if set_affinity { last_core() } else { 0 };
     let spinners = SPINNERS.lock().unwrap_or_else(|e| e.into_inner());
     let aside = QUIET.load(Ordering::Relaxed);
     for &(thread, priority, processors) in spinners.iter() {
         // SAFETY: handle opened by `look` with `THREAD_SET_INFORMATION` and kept for the process lifetime.
         unsafe {
             SetThreadPriority(thread as _, if aside { THREAD_PRIORITY_IDLE } else { priority });
-            if mask != 0 && processors != 0 {
+            if set_affinity && mask != 0 && processors != 0 {
                 SetThreadAffinityMask(thread as _, if aside { mask } else { processors });
             }
         }
     }
 }
 
-/// Starts the background scanner thread if `XIAOHU_NATIVE_DRIVER_THREADS_ASIDE=1` is set.
+/// Finishes any pending 2 s CPU measurements, logs them once, and moves those threads into [`SPINNERS`].
+fn settle_pending(pending: &mut Vec<Pending>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut added = false;
+    for item in pending.drain(..) {
+        let elapsed_ms = item.found_at.elapsed().as_millis() as u64;
+        // SAFETY: handle opened by `look` with `THREAD_QUERY_LIMITED_INFORMATION`.
+        let after = unsafe { thread_cpu_100ns(item.thread) };
+        match (item.before_100ns, after) {
+            (Some(b), Some(a)) => {
+                let cpu_ms = cpu_delta_ms(b, a);
+                let state = match (item.quiet_at_start, QUIET.load(Ordering::Relaxed)) {
+                    (true, true) => "FG off, before parking",
+                    (false, false) => "FG on",
+                    _ => "FG changed during sample",
+                };
+                tracing::info!(
+                    id = item.id,
+                    cpu_ms = format_args!("{cpu_ms:.1}"),
+                    elapsed_ms,
+                    "driver threads: Streamline flip-tracker thread found ({cpu_ms:.1} ms of processor time in {elapsed_ms} ms, {state})"
+                );
+            }
+            _ => {
+                tracing::info!(id = item.id, "driver threads: Streamline flip-tracker thread found (GetThreadTimes unavailable)");
+            }
+        }
+        SPINNERS.lock().unwrap_or_else(|e| e.into_inner()).push((
+            item.thread,
+            item.priority,
+            item.processors,
+        ));
+        added = true;
+    }
+    if added {
+        place();
+    }
+}
+
+/// Starts the background scanner thread if `XIAOHU_NATIVE_DRIVER_THREADS_ASIDE=1` or `XIAOHU_NATIVE_FLIP_TRACKER_ASIDE=1` is set.
 /// Scans every 2 s for the first two minutes, then every 15 s.
 /// (Not where pipelines are made before play: there the driver's threads are the work somebody waits for.)
 pub(super) fn keep_aside() {
-    if !enabled() || super::only_compiles().is_some() {
+    let bg = bg_enabled();
+    let flip = flip_enabled();
+    if (!bg && !flip) || super::only_compiles().is_some() {
         return;
     }
-    tracing::info!(
-        "PC renderer: D3D background threads and idle Streamline flip-tracker threads will be parked on the last core (XIAOHU_NATIVE_DRIVER_THREADS_ASIDE=1)"
-    );
-    let started = std::thread::Builder::new().name("xiaohu-driver-threads".into()).spawn(|| {
-        let mask = last_core();
+    if bg {
+        tracing::info!(
+            "PC renderer: D3D background threads and idle Streamline flip-tracker threads will be parked on the last core (XIAOHU_NATIVE_DRIVER_THREADS_ASIDE=1)"
+        );
+    } else {
+        tracing::info!(
+            "PC renderer: idle Streamline flip-tracker threads will be lowered to idle priority (XIAOHU_NATIVE_FLIP_TRACKER_ASIDE=1)"
+        );
+    }
+    let started = std::thread::Builder::new().name("xiaohu-driver-threads".into()).spawn(move || {
+        let mask = if bg { last_core() } else { 0 };
         let mut done: HashSet<u32> = HashSet::new();
+        let mut pending: Vec<Pending> = Vec::new();
         for round in 0u32.. {
-            let found = look(mask, &mut done);
+            settle_pending(&mut pending);
+            let found = look(mask, bg, &mut done, &mut pending);
             if found > 0 {
                 tracing::info!(
                     found,
@@ -88,7 +177,8 @@ pub(super) fn keep_aside() {
                     "driver threads: D3D background threads kept on the last core at lowest priority"
                 );
             }
-            std::thread::sleep(Duration::from_secs(if round < 60 { 2 } else { 15 }));
+            let wait_secs = if !pending.is_empty() || round < 60 { 2 } else { 15 };
+            std::thread::sleep(Duration::from_secs(wait_secs));
         }
     });
     if let Err(e) = started {
@@ -117,7 +207,7 @@ fn last_core() -> usize {
 }
 
 /// Scans this process's threads for newly created D3D background or Streamline flip-tracker threads.
-fn look(mask: usize, done: &mut HashSet<u32>) -> usize {
+fn look(mask: usize, park_bg: bool, done: &mut HashSet<u32>, pending: &mut Vec<Pending>) -> usize {
     let mut found = 0;
     // SAFETY: snapshot of our own process threads; every non-null handle is closed unless retained in `SPINNERS`.
     unsafe {
@@ -139,7 +229,7 @@ fn look(mask: usize, done: &mut HashSet<u32>) -> usize {
                         let len = (0..).take_while(|&i| *text.add(i) != 0).count();
                         let name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
                         LocalFree(text.cast());
-                        if name.starts_with(D3D_BG_PREFIX) {
+                        if park_bg && name.starts_with(D3D_BG_PREFIX) {
                             if mask != 0 {
                                 SetThreadAffinityMask(thread, mask);
                             }
@@ -147,18 +237,29 @@ fn look(mask: usize, done: &mut HashSet<u32>) -> usize {
                             done.insert(id);
                             found += 1;
                         } else if name == FLIP_TRACKER {
-                            done.insert(id);
-                            let (mut process, mut system) = (0usize, 0usize);
-                            GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system);
-                            SPINNERS.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                thread as usize,
-                                GetThreadPriority(thread),
-                                process,
-                            ));
-                            tracing::info!(id, "driver threads: Streamline flip-tracker thread found");
-                            place();
-                            more = Thread32Next(snapshot, &mut entry) != 0;
-                            continue;
+                            // `THREAD_PRIORITY_ERROR_RETURN` (`0x7fffffff`): thread exited or query failed; close handle rather than parking with an invalid restore priority.
+                            let priority = GetThreadPriority(thread);
+                            if priority != i32::MAX {
+                                done.insert(id);
+                                let process = if park_bg {
+                                    let (mut process, mut system) = (0usize, 0usize);
+                                    GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system);
+                                    process
+                                } else {
+                                    0
+                                };
+                                pending.push(Pending {
+                                    id,
+                                    thread: thread as usize,
+                                    priority,
+                                    processors: process,
+                                    before_100ns: thread_cpu_100ns(thread as usize),
+                                    quiet_at_start: QUIET.load(Ordering::Relaxed),
+                                    found_at: Instant::now(),
+                                });
+                                more = Thread32Next(snapshot, &mut entry) != 0;
+                                continue;
+                            }
                         }
                     }
                     CloseHandle(thread);
@@ -178,8 +279,20 @@ mod tests {
     #[test]
     fn driver_threads_aside_switch_defaults_off() {
         if std::env::var_os("XIAOHU_NATIVE_DRIVER_THREADS_ASIDE").is_none() {
-            assert!(!enabled());
+            assert!(!bg_enabled());
+            if std::env::var_os("XIAOHU_NATIVE_FLIP_TRACKER_ASIDE").is_none() {
+                assert!(!flip_enabled());
+            }
         }
+    }
+
+    #[test]
+    fn cpu_delta_ms_converts_100ns_ticks() {
+        assert_eq!(cpu_delta_ms(100_000, 100_000), 0.0);
+        assert!((cpu_delta_ms(100_000, 2_600_000) - 250.0).abs() < 1e-6);
+        assert_eq!(cpu_delta_ms(500, 100), 0.0);
+        let ft = FILETIME { dwLowDateTime: 0x1234_5678, dwHighDateTime: 0x9ABC_DEF0 };
+        assert_eq!(filetime_u64(ft), 0x9ABC_DEF0_1234_5678);
     }
 
     #[test]

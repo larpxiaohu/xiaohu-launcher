@@ -257,10 +257,15 @@ fn ready(place: &Place) -> Result<Ready> {
         println!("native         no Resizable BAR ({why}): what the processor writes goes to the card by copies, which is slower");
     }
     // (Its programs are made for one kind of card, and again when another is put in.)
-    let made_for = format!("{build} {}", card::kind(&card));
-    let faster_rays = card::kind(&card).starts_with("nvidia-") && faster_rays(&place.settings, |var| std::env::var(var).ok());
-    let leaner_objects = card::kind(&card).starts_with("nvidia-") && leaner_objects(&place.settings, |var| std::env::var(var).ok());
-    let job = prepare::Job { program: program.clone(), threads, log: place.log("pipelines"), card, cache: config.cache_dir.clone(), faster_rays, leaner_objects };
+    let kind = card::kind(&card);
+    let made_for = format!("{build} {kind}");
+    let nvidia = kind.starts_with("nvidia-");
+    let rtx = nvidia && !kind.ends_with("-without-rays");
+    let env = |var: &str| std::env::var(var).ok();
+    let faster_rays = nvidia && faster_rays(&place.settings, env);
+    let leaner_objects = nvidia && leaner_objects(&place.settings, env);
+    let without_rays = rtx && without_rays(&place.settings, &card, env);
+    let job = prepare::Job { program: program.clone(), threads, log: place.log("pipelines"), card, cache: config.cache_dir.clone(), faster_rays, leaner_objects, without_rays };
     list(folder, game, &place.lists());
 
     making::of_this_archive(game, folder);
@@ -562,6 +567,49 @@ fn faster_rays(settings: &Path, asked: impl Fn(&str) -> Option<String>) -> bool 
 fn leaner_objects(settings: &Path, asked: impl Fn(&str) -> Option<String>) -> bool {
     let row = crate::host::setting(&settings.with_file_name("menu_style.ini"), "leaner_objects");
     is_on(asked("XIAOHU_NATIVE_LEANER_OBJECTS").as_deref(), row.as_deref())
+}
+
+/// Whether ray tracing is off for this run on an NVIDIA RTX card (where 4.3.2 `SAVINGS` turns on rayless programs): explicitly off, left to the card
+/// (`BY_RAYS`) on a card that is not an RTX 50 (`settings/classic.rs`, `rays`), or taken off by "60 fps" on an RTX 20/30 (`panels/f1/base/begin.rs`,
+/// `sixty_takes_the_rays`).
+fn without_rays(settings: &Path, card: &str, asked: impl Fn(&str) -> Option<String>) -> bool {
+    let kept = |key: &str| crate::host::setting(settings, key);
+    if !rays_on(&asked, kept) {
+        return true;
+    }
+    let name = card.split(',').next().unwrap_or(card).to_ascii_uppercase();
+    let held_on = asked("XIAOHU_NATIVE_RAY_TRACING")
+        .as_deref()
+        .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "default"));
+    if !held_on && kept("ray_tracing").as_deref() == Some(xiaohu_native_core::classic::BY_RAYS) {
+        let older_50 = ["QUADRO", "RTX 5000"].iter().any(|w| name.contains(w))
+            || name.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ADA");
+        let rtx_50 = name.contains("BLACKWELL") || ((name.contains("RTX 50") || name.contains("RTX(TM) 50")) && !older_50);
+        if !rtx_50 {
+            return true;
+        }
+    }
+    if !held_on {
+        let clever_raw = asked("XIAOHU_NATIVE_FPS60_CLEVER");
+        let clever_word = clever_raw.as_deref().map(|v| v.trim().to_ascii_lowercase());
+        let sharp = is_on(asked("XIAOHU_NATIVE_FPS60_SHARP").as_deref(), None);
+        let clever = match clever_word.as_deref() {
+            Some("0" | "off" | "false" | "no") => false,
+            Some("1" | "on" | "true" | "yes" | "small") => true,
+            _ => !sharp,
+        };
+        let menu = settings.with_file_name("menu_style.ini");
+        let menu_fps60 = crate::host::setting(&menu, "fps60").or_else(|| xiaohu_native_core::classic::carried().menu("fps60").map(str::to_owned));
+        let sixty = clever && is_on(asked("XIAOHU_NATIVE_FPS60").as_deref(), menu_fps60.as_deref());
+        let mine = crate::host::setting(&menu, "fps60_mine").unwrap_or_default();
+        let rays_mine = mine.split(|c: char| matches!(c, ',' | ';' | ' ')).any(|w| w.eq_ignore_ascii_case("rays") || w.eq_ignore_ascii_case("ray_tracing"));
+        let laptop = ["LAPTOP", "MOBILE", "MAX-Q"].iter().any(|w| name.contains(w));
+        let older_rtx = ["RTX 20", "RTX 30", "RTX(TM) 20", "RTX(TM) 30"].iter().any(|w| name.contains(w)) && (laptop || (!name.contains("3080") && !name.contains("3090")));
+        if sixty && !rays_mine && older_rtx {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the native program will take the raw forms of the programs behind the reflections: ray tracing is on, and Ray Reconstruction and raw reflections
@@ -882,6 +930,35 @@ mod tests {
         assert!(wants("", "", &[("XIAOHU_NATIVE_LEANER_OBJECTS", "1")]) && !wants("leaner_objects = 1\n", "", &[("XIAOHU_NATIVE_LEANER_OBJECTS", "0")]));
         // Works with ray tracing off as well.
         assert!(wants("leaner_objects = 1\n", "ray_tracing = off\n", &[]));
+    }
+
+    #[test]
+    fn without_rays_matches_the_games_rules() {
+        let at = Scratch::new("without-rays");
+        let settings = at.0.join("settings.ini");
+        let off = |card: &str, menu: &str, text: &str, set: &'static [(&str, &str)]| {
+            std::fs::write(at.0.join("menu_style.ini"), menu).unwrap();
+            std::fs::write(&settings, text).unwrap();
+            without_rays(&settings, card, |var| set.iter().find(|(name, _)| *name == var).map(|(_, value)| (*value).to_owned()))
+        };
+        let by_card = format!("ray_tracing = {}\n", xiaohu_native_core::classic::BY_RAYS);
+        let rtx4070 = "NVIDIA GeForce RTX 4070, driver 32.0.15.6636, programs for nvidia-32";
+        let rtx5070 = "NVIDIA GeForce RTX 5070, driver 32.0.15.7216, programs for nvidia-32";
+        let quadro5000 = "NVIDIA Quadro RTX 5000, driver 32.0.15.6636, programs for nvidia-32";
+        let ada5000 = "NVIDIA RTX 5000 Ada Generation, driver 32.0.15.6636, programs for nvidia-32";
+        let blackwell = "NVIDIA RTX PRO 6000 Blackwell, driver 32.0.15.7216, programs for nvidia-32";
+        let rtx3070_drv3080 = "NVIDIA GeForce RTX 3070, driver 32.0.15.3080, programs for nvidia-32";
+        let rtx3080 = "NVIDIA GeForce RTX 3080, driver 32.0.15.6636, programs for nvidia-32";
+        assert!(off(rtx4070, "", "ray_tracing = off\n", &[]) && !off(rtx4070, "", "ray_tracing = hardware\n", &[]));
+        assert!(off(rtx4070, "", &by_card, &[]) && !off(rtx5070, "", &by_card, &[]));
+        assert!(off(rtx4070, "", &by_card, &[("XIAOHU_NATIVE_RAY_TRACING", "default")]));
+        assert!(!off(rtx4070, "", &by_card, &[("XIAOHU_NATIVE_RAY_TRACING", "hardware")]));
+        assert!(off(quadro5000, "", &by_card, &[]) && off(ada5000, "", &by_card, &[]) && !off(blackwell, "", &by_card, &[]));
+        assert!(off(rtx3070_drv3080, "fps60 = 1\n", "ray_tracing = hardware\n", &[]));
+        assert!(!off(rtx3070_drv3080, "fps60 = 1\nfps60_mine = rays\n", "ray_tracing = hardware\n", &[]));
+        assert!(!off(rtx3070_drv3080, "fps60 = 1\n", "ray_tracing = hardware\n", &[("XIAOHU_NATIVE_FPS60_CLEVER", "0")]));
+        assert!(!off(rtx3070_drv3080, "fps60 = 1\n", "ray_tracing = hardware\n", &[("XIAOHU_NATIVE_FPS60_SHARP", "1")]));
+        assert!(!off(rtx3080, "fps60 = 1\n", "ray_tracing = hardware\n", &[]));
     }
 
     #[test]

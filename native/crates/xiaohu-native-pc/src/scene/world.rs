@@ -36,15 +36,15 @@ pub(super) const WEATHER_BYTES: usize = 0xc0;
 /// until that is written the title leaves the rest alone.
 const WEATHER_PIECES: [(usize, usize); 9] = [(0x00, 8), (0x50, 12), (0x6c, 1), (0x70, 16), (0x80, 7), (0x88, 4), (0x90, 1), (0xa8, 20), (0x8c, 4)];
 /// The title's kinds of weather: their number, and a pointer to them; each begins with its name.
-const KIND_COUNT: usize = 0xAB4_5E80;
-const KINDS: usize = 0xAB4_5EB8;
-const KIND: usize = 0x38;
+pub(crate) const KIND_COUNT: usize = 0xAB4_5E80;
+pub(crate) const KINDS: usize = 0xAB4_5EB8;
+pub(crate) const KIND: usize = 0x38;
 const MOST_KINDS: u32 = 4096;
 /// Names that stand for other kinds: their number, and a pointer to pairs of names (from, to).
 const ALIAS_COUNT: usize = 0xAB4_5ED4;
 const ALIASES: usize = 0xAB4_5ED8;
 /// The places in that table of the two kinds the title mixes now: from, to (the bench's `test_drive/title.rs`).
-const KINDS_NOW: usize = 0xAB4_6190;
+pub(crate) const KINDS_NOW: usize = 0xAB4_6190;
 const CALENDAR: usize = 0xAB5_CDC0;
 /// A byte: the title shows its loading screen. Another: its scripts say that a mission is on.
 const LOADING: usize = 0x712_7450;
@@ -77,6 +77,8 @@ pub(super) trait World {
     }
     fn set_clock(&self, _h: u32, _m: u32) {}
     fn set_weather(&self, _name: u32) {}
+    /// It comes in over so many seconds and is not asked for "for good", as the title's missions bring theirs.
+    fn bring_weather(&self, _name: u32, _seconds: f32) {}
     fn collision_loaded(&self) -> bool {
         true
     }
@@ -243,7 +245,12 @@ impl World for Natives<'_> {
         self.call(Native::SetClockTime, &mut cells(&[u64::from(h), u64::from(m), 0, 0]), 4, 0);
     }
     fn set_weather(&self, name: u32) {
+        crate::engine::weather::set_by_us();
         self.call(Native::SetWeatherType, &mut cells(&[u64::from(name), 1, 1, 0, 0, 0, 0]), 7, 0);
+    }
+    fn bring_weather(&self, name: u32, seconds: f32) {
+        // (Nobody says that it is ours: whoever watches the weather takes it for a script's of the title's.)
+        self.call(Native::SetWeatherType, &mut cells(&[u64::from(name), 1, 0, 1, u64::from(seconds.to_bits()), 0, 0]), 7, 0);
     }
     fn collision_loaded(&self) -> bool {
         let ped = self.player();

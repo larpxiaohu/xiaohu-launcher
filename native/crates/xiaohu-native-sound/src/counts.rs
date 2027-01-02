@@ -13,6 +13,58 @@ const RUN_OUT: Duration = Duration::from_millis(20);
 /// And after so long it had been told to rest.
 const RESTED: Duration = Duration::from_secs(1);
 
+/// Count silent and under -60 dB Opus packets in the `sound:` log line (off by itself; no skipping).
+pub const QUIET_COUNT_SWITCH: &str = "XIAOHU_NATIVE_SOUND_QUIET_COUNT";
+/// Below 16-bit LSB (~-96 dB).
+const SILENT_PEAK: f32 = 1.0 / 65_536.0;
+/// -60 dB full-scale.
+const FAINT_PEAK: f32 = 0.001;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quietness {
+    Audible,
+    Faint,
+    Silent,
+}
+
+/// Classifies a decoded packet by peak amplitude: below 16-bit LSB (`Silent`), under -60 dB (`Faint`), or louder (`Audible`).
+pub fn quietness(samples: &[f32]) -> Quietness {
+    let peak = samples.iter().fold(0.0f32, |most, &s| most.max(s.abs()));
+    if peak < SILENT_PEAK {
+        Quietness::Silent
+    } else if peak < FAINT_PEAK {
+        Quietness::Faint
+    } else {
+        Quietness::Audible
+    }
+}
+
+fn quiet_suffix(since: Duration, packets: u64, silent: u64, faint: u64, on: bool) -> String {
+    if !on {
+        return String::new();
+    }
+    let total = silent + faint;
+    let pct = |n: u64| if packets == 0 { 0.0 } else { n as f64 * 100.0 / packets as f64 };
+    let secs = since.as_secs_f64();
+    if secs < 0.1 {
+        return format!(
+            "; quiet packets: {silent} silent ({:.1}%), {faint} faint ({:.1}%), {total} under -60 dB ({:.1}%)",
+            pct(silent),
+            pct(faint),
+            pct(total),
+        );
+    }
+    format!(
+        "; quiet packets: {:.0}/s silent ({:.1}%), {:.0}/s faint ({:.1}%), {:.0}/s under -60 dB ({:.1}%)",
+        silent as f64 / secs,
+        pct(silent),
+        faint as f64 / secs,
+        pct(faint),
+        total as f64 / secs,
+        pct(total),
+    )
+}
+
 #[derive(Default)]
 pub struct Counts {
     /// Voices begun, and how many there are now.
@@ -46,6 +98,11 @@ pub struct Counts {
     mixed: Mutex<Option<Instant>>,
     pub run_out: AtomicU64,
     pub longest_away: AtomicU64,
+    /// With [`QUIET_COUNT_SWITCH`] on: decoded Opus packets below 16-bit LSB and between -96 and -60 dB.
+    pub silent_packets: AtomicU64,
+    pub faint_packets: AtomicU64,
+    /// When the last `sound:` line was formatted, for per-second rates.
+    said: Mutex<Option<Instant>>,
 }
 
 pub fn add(count: &AtomicU64, more: u64) {
@@ -69,8 +126,17 @@ impl Counts {
     }
 
     pub fn line(&self) -> String {
+        self.line_with(false)
+    }
+
+    pub fn line_with(&self, quiet_count: bool) -> String {
         let of = |count: &AtomicU64| count.swap(0, Relaxed);
         let ms = |time: &AtomicU64| of(time) as f64 / 1e6;
+        let now = Instant::now();
+        let since = crate::lock(&self.said).replace(now).map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+        let packets = of(&self.packets);
+        let silent = of(&self.silent_packets);
+        let faint = of(&self.faint_packets);
         let mut line = String::new();
         // (Only where there is something to say: with the switch off the line is as it was.)
         let once = match [&self.again, &self.spared, &self.elsewhere, &self.put_off].map(of) {
@@ -95,7 +161,7 @@ impl Counts {
         let _ = write!(
             line,
             "Opus {} packets in {:.0} ms, {} bad{}; reverb {} blocks in {:.0} ms, {} late, the longest {:.1} ms; a packet {:.1} ms on its way at the most",
-            of(&self.packets),
+            packets,
             ms(&self.packet_time),
             of(&self.bad_packets),
             once,
@@ -112,6 +178,7 @@ impl Counts {
             RUN_OUT.as_millis(),
             ms(&self.longest_away),
         );
+        line.push_str(&quiet_suffix(since, packets, silent, faint, quiet_count));
         line
     }
 }
@@ -152,5 +219,19 @@ mod tests {
         let line = counts.line();
         assert!(line.ends_with("the engine's mixer 1 times over 20 ms after its last step, the longest 25.0 ms"), "{line}");
         assert!(counts.line().ends_with("mixer 0 times over 20 ms after its last step, the longest 0.0 ms"));
+    }
+
+    #[test]
+    fn quietness_classifies_silent_faint_and_audible_and_formats_per_second_rates() {
+        assert_eq!(quietness(&[]), Quietness::Silent);
+        assert_eq!(quietness(&[0.0, 1e-6, -1e-5]), Quietness::Silent);
+        assert_eq!(quietness(&[0.0, -0.0005, 0.0002]), Quietness::Faint);
+        assert_eq!(quietness(&[0.0, 0.001]), Quietness::Audible);
+        assert_eq!(quietness(&[0.0, -0.5]), Quietness::Audible);
+        assert_eq!(quiet_suffix(Duration::from_secs(10), 1000, 100, 50, false), "");
+        assert_eq!(
+            quiet_suffix(Duration::from_secs(10), 1000, 100, 50, true),
+            "; quiet packets: 10/s silent (10.0%), 5/s faint (5.0%), 15/s under -60 dB (15.0%)"
+        );
     }
 }

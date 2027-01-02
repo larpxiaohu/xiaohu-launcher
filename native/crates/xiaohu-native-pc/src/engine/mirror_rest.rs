@@ -10,15 +10,21 @@
 //! itself, and seen) it takes that part's rule for reflections ([`super::gather_rest::walk`]).
 //! The title's count of these frames is kept in the same way.
 //!
+//! **Without ray tracing** (`XIAOHU_NATIVE_PC_MIRROR_REST_RAYLESS=1` beside the switch above, the part `mirror_rest_rayless`; off by itself, a trial): the
+//! title runs these passes there as well, for what the screen shows, and they rest by the same rules.
+//!
 //! The places in the engine and the way are taken over from another project (`native/NOTICE.md`).
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use xiaohu_native_game::hooks::Function;
 
+use super::beats::{self, Three};
 use super::gather_rest::{self, Rule, STRICT, State};
-use super::parts::MIRROR_REST;
-use super::probe_rest::{STEPS, Step, Title, leads};
+use super::motion_rest::FAST_PERIOD_US;
+use super::parts::{MIRROR_DRY_AT_SPEED, MIRROR_REST, MIRROR_REST_RAYLESS, MIRROR_TURN, REFLECT_SKY, SKY_LIGHT, SKY_WITH_REST};
+use super::probe_rest::{PAUSE_US, STEPS, Step, Title, leads};
+use super::water_rest::PERIOD_US;
 use crate::render::mirror_rest as passes;
 
 /// `mirrors()`: what a frame's reflections go by (push rsi; push rbx; sub rsp, 28h), called once a frame right behind the gathering's.
@@ -37,9 +43,19 @@ const NAMED_AT: [(usize, usize, usize); 5] =
 
 /// Reflections keep the strict turn rule (see [`gather_rest::STRICT`]), but for the walk's where that part works.
 const RULE: Rule = STRICT;
+/// With [`MIRROR_TURN`] (`XIAOHU_NATIVE_PC_MIRROR_TURN=1`, rays ON alone):
+/// * Standing and walking (`speed < 6 m/s`): keeps `near = 5 m` so close walls, windows and parked cars never smear, caps cumulative border
+///   disocclusion across rested frames at `1.0 %` (~17 px at 1704w, ~25.6 px at native 2560w — strictly inside the 32 px 5-ring fill of
+///   `71883e40620a567a.rested.compute.hlsl`), catches sudden flicks via `uneven = 0.005`, and settles in 4 frames instead of 16.
+const TURN_BASE: Rule = Rule { unseen: 0.008, settles: 4, uneven: 0.005, together: 0.010, near: 5.0 };
+/// * Driving (`speed >= 6 m/s`): matches `gather_drive`'s `15 m` near plane so chase-cam kerb/bumper parallax does not lock out resting
+///   (`MIRROR_DRIVE_RAYS`'s `12 m` + `0.8 %` rested 0/300 in 15 of 26 city driving windows), caps cumulative border disocclusion at `1.4 %`
+///   (~23.9 px at 1704w, ~26.9 px at 1920w — leaving an 8+ px margin inside the 32 px 5-ring fill), and settles in 3 frames behind sharp turns.
+const TURN_DRIVE_RAYS: Rule = Rule { unseen: 0.014, settles: 3, uneven: f32::INFINITY, together: 0.014, near: 15.0 };
+
 /// Frames since the last line that rested by the walk's rule alone.
 static WIDER: AtomicU64 = AtomicU64::new(0);
-/// (In the frames in which the light caches rest, so that not all of it falls into the same ones as the gathering's.)
+/// (Opposite the gathering's turns, at the light caches' place `0`, so that not all of it falls into the same frames as the gathering's.)
 static STATE: Mutex<State> = Mutex::new(State::new(0));
 static BODY: AtomicUsize = AtomicUsize::new(0);
 static PLACED: OnceLock<Title> = OnceLock::new();
@@ -47,20 +63,208 @@ static PLACED: OnceLock<Title> = OnceLock::new();
 static FRAMES: [AtomicU64; STEPS] = [const { AtomicU64::new(0) }; STEPS];
 /// And those in which the title does not trust the frame before, and those in which nothing of ours could show it again ([`passes::ready`]).
 static WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Set by [`super::probe_rest`] when the camera crosses an indoor/outdoor threshold (`Moved::Crossed`) or changes building/room (`Moved::Elsewhere`).
+static ROOM_CROSSED: AtomicBool = AtomicBool::new(false);
+/// Driving-rule telemetry since the last log line: `[frames_on, frames_driving, rested_driving, room_wakes, speed_sum_cmps, speed_max_cmps]`.
+static DRIVE_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Ray-traced turn-rule telemetry since the last log line: `[frames_asked, frames_on, rested_on, driving_on, rested_driving, room_wakes]`.
+static TURN_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Speed thresholds (m/s) and soft ramp times (s) for [`MIRROR_DRY_AT_SPEED`].
+const DRY_ENGAGE_MPS: f32 = 12.0;
+const DRY_DISENGAGE_MPS: f32 = 8.0;
+const DRY_RAMP_IN_S: f32 = 0.50;
+const DRY_RAMP_OUT_S: f32 = 0.35;
+const DRY_CRASH_MPS: f32 = 1.5;
+const DRY_CRASH_OUT_S: f32 = 0.10;
+
+/// Soft speed ramp for stretching dry-road opaque reflections from 30 Hz (`PERIOD_US`) to 20 Hz (`FAST_PERIOD_US`) above 12 m/s.
+struct DryPace {
+    last_us: Option<u64>,
+    engaged: bool,
+    factor: f32,
+}
+
+impl DryPace {
+    const fn new() -> DryPace {
+        DryPace { last_us: None, engaged: false, factor: 0.0 }
+    }
+
+    fn reset(&mut self) {
+        self.engaged = false;
+        self.factor = 0.0;
+    }
+
+    fn step(&mut self, now_us: u64, speed_mps: f32, blocked: bool) -> (f32, bool) {
+        let prev_us = self.last_us.replace(now_us);
+        if blocked || !speed_mps.is_finite() {
+            self.reset();
+            return (0.0, false);
+        }
+        let Some(before_us) = prev_us else {
+            self.reset();
+            return (0.0, false);
+        };
+        let dt_us = now_us.saturating_sub(before_us);
+        if dt_us == 0 || dt_us >= PAUSE_US {
+            self.reset();
+            return (0.0, false);
+        }
+        let dt_s = dt_us as f32 * 1e-6;
+        let speed = speed_mps.max(0.0);
+        if self.engaged {
+            if speed <= DRY_DISENGAGE_MPS {
+                self.engaged = false;
+            }
+        } else if speed >= DRY_ENGAGE_MPS {
+            self.engaged = true;
+        }
+        self.factor = if self.engaged {
+            (self.factor + dt_s / DRY_RAMP_IN_S).min(1.0)
+        } else {
+            let out_s = if speed < DRY_CRASH_MPS { DRY_CRASH_OUT_S } else { DRY_RAMP_OUT_S };
+            (self.factor - dt_s / out_s).max(0.0)
+        };
+        (self.factor, self.engaged)
+    }
+
+    fn period_us(factor: f32) -> u64 {
+        let t = factor.clamp(0.0, 1.0);
+        PERIOD_US + (((FAST_PERIOD_US - PERIOD_US) as f32) * t).round() as u64
+    }
+}
+
+static DRY_PACE: Mutex<DryPace> = Mutex::new(DryPace::new());
+/// Dry-road speed reflection telemetry since the last log line: `[frames_on, frames_active, rested_active, wet_held, room_wakes, peak_cm_s]`.
+static DRY_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Notes a genuine room or indoor/outdoor crossing so [`super::parts::MIRROR_DRIVE`] wakes for one traced frame.
+pub(super) fn crossed_room() {
+    ROOM_CROSSED.store(true, Relaxed);
+}
+
+/// Selects the base (standing/walking) and driving rules when [`MIRROR_TURN`] is active with ray tracing on.
+fn turn_rules(rays: bool, mirror_turn: bool, walk: Option<Rule>, drive: Option<Rule>) -> (Rule, Option<Rule>) {
+    if rays && mirror_turn {
+        (walk.unwrap_or(TURN_BASE), Some(TURN_DRIVE_RAYS))
+    } else {
+        (walk.unwrap_or(RULE), drive)
+    }
+}
 
 unsafe extern "system" fn mirrors() {
     if let Some(&title) = PLACED.get() {
         // SAFETY: we stand in for a function of the update's, on its thread; its own data.
-        let step = unsafe {
+        let (step, even, keep) = unsafe {
             let (refused, ready) = (title.read::<u8>(REFUSED) != 0 || title.read::<f32>(TRUSTED) < 1.0, passes::ready());
             WHY[0].fetch_add(refused.into(), Relaxed);
             WHY[1].fetch_add((!ready).into(), Relaxed);
             let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-            let step = state.frame(title, MIRROR_REST.works(), refused || !ready, (COUNT, APART), gather_rest::walk(true).unwrap_or(RULE), [false; 2]);
+            // (Held off in its turn: see the same of the light around.)
+            let sky = REFLECT_SKY.is_in_place() || SKY_LIGHT.is_in_place();
+            let sky_rest_asked = sky && SKY_WITH_REST.is_asked_for();
+            let works = MIRROR_REST.works() && MIRROR_REST_RAYLESS.works() && (!sky_rest_asked || SKY_WITH_REST.works());
+            // (With `SKY_WITH_REST`, `sky_meter` keeps the last traced frame's reading instead of sampling the one-corner rested picture, and `SKY_LIGHT` alone never runs `sky_meter`.)
+            let rayless = gather_rest::may_rest_without_rays_with(MIRROR_REST_RAYLESS.is_asked_for(), sky, sky_rest_asked);
+            let rays = crate::render::finds_with_rays();
+            let mirror_turn = rays && MIRROR_TURN.on();
+            let turn_asked = rays && MIRROR_TURN.is_in_place();
+            let base_drive = gather_rest::mirror_drive_rule(rayless, rays);
+            let (rule, drive) = turn_rules(rays, mirror_turn, gather_rest::walk(true), base_drive);
+            let (rule, drive) = if rays { (gather_rest::within_fill(rule), drive.map(gather_rest::within_fill)) } else { (rule, drive) };
+            let crossed = ROOM_CROSSED.swap(false, Relaxed);
+            let now_us = beats::now_us();
+            let even = beats::even();
+            let busy = beats::earlier_due(beats::Stage::Mirrors);
+            let (dry_factor, dry_engaged, dry_wet, dry_asked, dry_speed) = if MIRROR_DRY_AT_SPEED.is_asked_for() {
+                let wet = super::rain::is_raining(title.0);
+                let blocked = !MIRROR_DRY_AT_SPEED.on()
+                    || refused
+                    || !ready
+                    || wet
+                    || crate::script_watch::cutscene_plays()
+                    || super::is_looked_at_closely()
+                    || super::is_aiming();
+                let speed = crate::render::samplers::camera_speed_mps();
+                let (factor, engaged) = DRY_PACE.lock().unwrap_or_else(PoisonError::into_inner).step(now_us, speed, blocked);
+                (factor, engaged, wet, true, speed)
+            } else {
+                (0.0, false, false, false, 0.0)
+            };
+            let period_us = DryPace::period_us(dry_factor);
+            let eff_drive = drive.or_else(|| {
+                (dry_factor > 0.0).then_some(if rayless && !rays {
+                    gather_rest::MIRROR_DRIVE_RAYLESS
+                } else {
+                    gather_rest::MIRROR_DRIVE_RAYS
+                })
+            });
+            state.set_period_us(period_us);
+            state.set_place(if even { 2 * period_us / 3 } else { 0 });
+            state.set_even(even);
+            state.set_defer_busy(busy);
+            state.stands_at(beats::place(Three::Mirrors));
+            state.drive_with(eff_drive);
+            let woke = crossed && (eff_drive.is_some() || mirror_turn);
+            if woke || (crossed && sky_rest_asked) {
+                state.wake_for_room(now_us);
+            }
+            let step = state.frame(title, works, refused || !ready, (COUNT, APART), rule, [rayless, beats::common()]);
+            if sky_rest_asked && SKY_WITH_REST.works() {
+                gather_rest::note_sky_mirror_rest(step == Step::Rests);
+            }
+            beats::note_due(beats::Stage::Mirrors, step);
             WIDER.fetch_add(state.rested_wider().into(), Relaxed);
-            step
+            if base_drive.is_some() {
+                DRIVE_COUNTS[0].fetch_add(1, Relaxed);
+                if state.is_driving() {
+                    let cmps = (state.speed_mps() * 100.0) as u64;
+                    DRIVE_COUNTS[1].fetch_add(1, Relaxed);
+                    DRIVE_COUNTS[2].fetch_add(u64::from(step == Step::Rests), Relaxed);
+                    DRIVE_COUNTS[4].fetch_add(cmps, Relaxed);
+                    DRIVE_COUNTS[5].fetch_max(cmps, Relaxed);
+                }
+                if woke {
+                    DRIVE_COUNTS[3].fetch_add(1, Relaxed);
+                }
+            }
+            if turn_asked {
+                TURN_COUNTS[0].fetch_add(1, Relaxed);
+                if mirror_turn {
+                    TURN_COUNTS[1].fetch_add(1, Relaxed);
+                    TURN_COUNTS[2].fetch_add(u64::from(step == Step::Rests), Relaxed);
+                    if state.is_driving() {
+                        TURN_COUNTS[3].fetch_add(1, Relaxed);
+                        TURN_COUNTS[4].fetch_add(u64::from(step == Step::Rests), Relaxed);
+                    }
+                    if woke {
+                        TURN_COUNTS[5].fetch_add(1, Relaxed);
+                    }
+                }
+            }
+            if dry_asked {
+                DRY_COUNTS[0].fetch_add(1, Relaxed);
+                if dry_wet {
+                    DRY_COUNTS[3].fetch_add(1, Relaxed);
+                }
+                if dry_engaged || dry_factor > 0.0 {
+                    let cmps = (dry_speed.max(0.0) * 100.0) as u64;
+                    DRY_COUNTS[1].fetch_add(1, Relaxed);
+                    DRY_COUNTS[2].fetch_add(u64::from(step == Step::Rests), Relaxed);
+                    DRY_COUNTS[5].fetch_max(cmps, Relaxed);
+                }
+                if woke && dry_factor > 0.0 {
+                    DRY_COUNTS[4].fetch_add(1, Relaxed);
+                }
+            }
+            // (Skip copying hit distances aside while the view-turn settling window guarantees the next two frames cannot rest.)
+            (step, even, state.settles_in() < 3)
         };
         passes::frame(step == Step::Rests);
+        passes::keep(keep);
+        if even {
+            beats::chose_mirror(step);
+        }
         FRAMES[step as usize].fetch_add(1, Relaxed);
     }
     // SAFETY: what the detour left of the function this stands in for, which has no arguments.
@@ -83,10 +287,47 @@ pub(crate) fn line() -> Option<String> {
     })
 }
 
+/// For the log: how often [`super::parts::MIRROR_DRIVE`] was active at driving speed and rested.
+pub(crate) fn drive_line() -> Option<String> {
+    let [on, driving, rested, wakes, sum_cmps, max_cmps] = DRIVE_COUNTS.each_ref().map(|n| n.swap(0, Relaxed));
+    gather_rest::format_drive_line("mirror_drive", on, driving, rested, wakes, sum_cmps, max_cmps)
+}
+
+/// For the log: how often [`super::parts::MIRROR_TURN`] widened ray-traced reflection rests within the 32-pixel fill window.
+pub(crate) fn turn_line() -> Option<String> {
+    let [asked, on, rested, driving, rested_driving, wakes] = TURN_COUNTS.each_ref().map(|n| n.swap(0, Relaxed));
+    format_turn_line(asked, on, rested, driving, rested_driving, wakes)
+}
+
+fn format_turn_line(asked: u64, on: u64, rested: u64, driving: u64, rested_driving: u64, wakes: u64) -> Option<String> {
+    (asked > 0).then(|| {
+        format!(
+            "mirror_turn: active in {on} of {asked} frames with rays (rested in {rested}; driving {rested_driving} of {driving}, room wakes {wakes}; XIAOHU_NATIVE_PC_MIRROR_TURN=0: not)"
+        )
+    })
+}
+
+/// For the log: how often [`super::parts::MIRROR_DRY_AT_SPEED`] softened dry-road reflections toward 20 Hz.
+pub(crate) fn dry_speed_line() -> Option<String> {
+    let [on, active, rested, wet, wakes, peak_cm_s] = DRY_COUNTS.each_ref().map(|n| n.swap(0, Relaxed));
+    (on > 0).then(|| {
+        format!(
+            "dry reflections at speed: {active}/{on} frames >12 m/s dry, {rested} rested toward 20 Hz (peak {:.1} m/s, {wet} held for rain, {wakes} room wakes; XIAOHU_NATIVE_PC_MIRROR_DRY_AT_SPEED=0: not)",
+            peak_cm_s as f32 / 100.0
+        )
+    })
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) {
     if !MIRROR_REST.wanted() {
+        if MIRROR_DRY_AT_SPEED.wanted() {
+            MIRROR_DRY_AT_SPEED.is_not("requires XIAOHU_NATIVE_PC_MIRROR_REST=1");
+        }
+        if MIRROR_TURN.wanted() {
+            MIRROR_TURN.is_not("requires XIAOHU_NATIVE_PC_MIRROR_REST=1");
+        }
         return;
     }
     // SAFETY: code of the program mapped at `base`, by contract.
@@ -127,5 +368,79 @@ mod tests {
         assert_eq!(RULE, gather_rest::STRICT);
         let (light, mirrors) = (gather_rest::walk_rule(None, false), gather_rest::walk_rule(None, true));
         assert!(mirrors != RULE && mirrors != light);
+        assert!(gather_rest::MIRROR_DRIVE_RAYS != RULE && gather_rest::MIRROR_DRIVE_RAYLESS != gather_rest::MIRROR_DRIVE_RAYS);
+    }
+
+    #[test]
+    fn dry_reflections_ramp_softly_between_twelve_and_eight_and_reset_on_rain() {
+        let mut p = DryPace::new();
+        let mut now = 1_000_000u64;
+        assert_eq!((DryPace::period_us(0.0), DryPace::period_us(1.0)), (PERIOD_US, FAST_PERIOD_US));
+        assert_eq!(p.step(now, 0.0, false), (0.0, false));
+        now += 13_333;
+        assert_eq!(p.step(now, 11.5, false), (0.0, false), "below 12 m/s stays at 30 Hz");
+        now += 13_333;
+        let (t1, eng1) = p.step(now, 15.0, false);
+        assert!(eng1 && t1 > 0.0 && t1 < 0.1, "soft ramp-in, no single-frame jump");
+        for _ in 0..45 {
+            now += 13_333;
+            p.step(now, 25.0, false);
+        }
+        assert!((p.factor - 1.0).abs() < 1e-4 && DryPace::period_us(p.factor) == FAST_PERIOD_US);
+        // Hysteresis keeps engagement at 9 m/s, disengages below 8 m/s softly.
+        now += 13_333;
+        assert!(p.step(now, 9.0, false).1);
+        now += 13_333;
+        let (t2, eng2) = p.step(now, 7.5, false);
+        assert!(!eng2 && t2 > 0.9 && t2 < 1.0);
+        // Rain or guard resets immediately to 30 Hz.
+        now += 13_333;
+        assert_eq!(p.step(now, 25.0, true), (0.0, false));
+        assert_eq!(DryPace::period_us(p.factor), PERIOD_US);
+    }
+
+    #[test]
+    fn mirror_turn_stays_within_the_32_pixel_fill_standing_walking_and_driving() {
+        // Off or without rays leaves existing rules untouched; on with rays selects TURN_BASE and TURN_DRIVE_RAYS while preserving explicit walk.
+        let walk = gather_rest::walk_rule(None, true);
+        assert_eq!(turn_rules(true, false, None, Some(gather_rest::MIRROR_DRIVE_RAYS)), (RULE, Some(gather_rest::MIRROR_DRIVE_RAYS)));
+        assert_eq!(turn_rules(false, true, None, Some(gather_rest::MIRROR_DRIVE_RAYLESS)), (RULE, Some(gather_rest::MIRROR_DRIVE_RAYLESS)));
+        assert_eq!(turn_rules(true, true, None, Some(gather_rest::MIRROR_DRIVE_RAYS)), (TURN_BASE, Some(TURN_DRIVE_RAYS)));
+        assert_eq!(turn_rules(true, true, Some(walk), None), (walk, Some(TURN_DRIVE_RAYS)));
+
+        // Cumulative border strips stay strictly inside the 32-pixel 5-ring search of 71883e40620a567a.rested.compute.hlsl.
+        assert!(TURN_BASE.together * 1704.0 < 18.0 && TURN_BASE.together * 2560.0 < 32.0);
+        assert!(TURN_DRIVE_RAYS.together * 1704.0 < 25.0 && TURN_DRIVE_RAYS.together * 1920.0 < 28.0);
+
+        let edge = |now: gather_rest::Eye, before: gather_rest::Eye, near: f32| {
+            now.unseen_by(&before, near).max(now.unseen_by(&before, 5000.0)).max(before.unseen_by(&now, 5000.0))
+        };
+        let origin = gather_rest::looking(0.0, [0.0; 3]);
+
+        // Gentle walk pan (12 deg/s at 60 fps, 0.2 m fwd): STRICT traces, TURN_BASE rests; sudden 0.4 deg flick trips uneven; 60 deg/s traces.
+        let walk_step = edge(gather_rest::looking(0.2, [0.2, 0.0, 0.0]), origin, TURN_BASE.near);
+        assert!(walk_step > STRICT.unseen && walk_step <= TURN_BASE.unseen && 2.0 * walk_step <= TURN_BASE.together, "walk_step={walk_step}");
+        let flick = edge(gather_rest::looking(0.4, [0.0; 3]), origin, TURN_BASE.near);
+        assert!(flick <= TURN_BASE.unseen && flick > TURN_BASE.uneven, "flick={flick}");
+        let fast_look = edge(gather_rest::looking(1.0, [0.0; 3]), origin, TURN_BASE.near);
+        assert!(fast_look > TURN_BASE.unseen, "fast_look={fast_look}");
+
+        // Driving lateral parallax (0.18 m/frame = ~13 m/s at 72 fps): MIRROR_DRIVE_RAYS (12 m, 0.8 %) locks out, TURN_DRIVE_RAYS (15 m, 1.4 %) rests 1-on/1-off.
+        let drift = gather_rest::looking(0.0, [0.0, -0.18, 0.0]);
+        let at_12m = edge(drift, origin, gather_rest::MIRROR_DRIVE_RAYS.near);
+        let at_15m = edge(drift, origin, TURN_DRIVE_RAYS.near);
+        assert!(at_12m > gather_rest::MIRROR_DRIVE_RAYS.unseen, "at_12m={at_12m}");
+        assert!(at_15m <= TURN_DRIVE_RAYS.unseen && 2.0 * at_15m > TURN_DRIVE_RAYS.together, "at_15m={at_15m}");
+
+        // Sharp driving bends (45 deg/s at 60 fps and 90 deg/s at 72 fps) still exceed TURN_DRIVE_RAYS.unseen and trace every frame.
+        let bend_45 = edge(gather_rest::looking(0.75, [25.0 / 60.0, 0.0, 0.0]), origin, TURN_DRIVE_RAYS.near);
+        let bend_90 = edge(gather_rest::looking(90.0 / 72.0, [25.0 / 72.0, 0.0, 0.0]), origin, TURN_DRIVE_RAYS.near);
+        assert!(bend_45 > TURN_DRIVE_RAYS.unseen && bend_90 > TURN_DRIVE_RAYS.unseen, "bend_45={bend_45} bend_90={bend_90}");
+
+        assert_eq!(format_turn_line(0, 0, 0, 0, 0, 0), None);
+        assert_eq!(
+            format_turn_line(300, 300, 150, 280, 140, 2).as_deref(),
+            Some("mirror_turn: active in 300 of 300 frames with rays (rested in 150; driving 140 of 280, room wakes 2; XIAOHU_NATIVE_PC_MIRROR_TURN=0: not)")
+        );
     }
 }

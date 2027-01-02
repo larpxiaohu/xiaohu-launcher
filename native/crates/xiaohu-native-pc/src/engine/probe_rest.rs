@@ -11,17 +11,21 @@
 //! the caches. As the caches' sides stand still at rest, the places that go by the list ask for a side of ours ([`Own::side`]).
 //!
 //! **When not.** Under 40 frames a second nothing rests, nor for two seconds after a load, a cut, a jump of the clock, a flash of lightning or a step into or
-//! out of a building, nor in cutscenes, nor in a frame in which a lamp near the camera comes or goes (a shot, headlights). Without ray tracing the title has no
-//! work to leave out, and is left alone.
+//! out of a building, nor in cutscenes, nor in a frame in which a lamp near the camera comes or goes (a shot, headlights). (Under 40 frames every second
+//! one rests with `XIAOHU_NATIVE_PC_REST_SLOW=1`, and fewer with `.._SLOW_LESS=1`, both off by themselves: [`super::beats`].)
+//!
+//! **Without ray tracing** the work is there all the same: only the structures for the rays are taken away, so the title makes both caches anew in every
+//! frame from rays that find nothing. They rest there as well, and a lamp near by that came or went wakes them there too, as
+//! glass and water still read the caches.
 //!
 //! The places in the engine and the way are taken over from another project (`native/NOTICE.md`), the clock is [`super::water_rest`]'s.
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use xiaohu_native_game::hooks::Function;
 
 use super::beats::{self, Who};
-use super::parts::PROBE_REST;
+use super::parts::{EXPOSURE_REST, GATHER_DRIVE, GATHER_PACE, GATHER_REST, GI_CHECK_REST, MIRROR_DRIVE, MIRROR_DRY_AT_SPEED, MIRROR_REST, MIRROR_TURN, MOTION_REST, PROBE_REST, REST_BY_ROOMS, SKY_REST, STILL_REST};
 use super::water_rest::{PERIOD_US, Turn};
 
 /// `update()`: the caches of a frame (push r14; push rsi; push rdi; push rbx; sub rsp, 0E8h), called once a frame.
@@ -80,7 +84,7 @@ const SIDE_READ_BY: [(usize, [u8; 2]); 8] = [
 ];
 
 /// What the light of the place goes by: how far indoors the camera is, the building and the room, a flash of lightning, how far the clock went in a frame (s).
-const INDOORS: usize = 0xAB4_BE0C;
+pub(super) const INDOORS: usize = 0xAB4_BE0C;
 const BUILDING: usize = 0x9F1_48D8;
 const ROOM: usize = 0x9E5_813C;
 const LIGHTNING: usize = 0x9AA_CAC0;
@@ -143,6 +147,10 @@ const NAMED_AT: [(usize, usize, usize); 29] = [
     (CAMERAS, 0x22_CFFC, 0),
     (CAMERA_IN_USE, 0x22_CFF5, 0),
 ];
+
+/// Subset of [`CODE`] and [`NAMED_AT`] needed when watching for [`super::sky_rest`] without [`PROBE_REST`].
+const SKY_CODE: [usize; 2] = [CUT, TIME_JUMPS];
+const SKY_NAMED: [usize; 8] = [UPDATE.rva, CUT, TIME_JUMPS, INDOORS, BUILDING, ROOM, LIGHTNING, CLOCK_STEP];
 
 /// Where the displacement at `at` leads whose instruction has `after` bytes more.
 pub(super) fn leads(at: usize, displacement: [u8; 4], after: usize) -> usize {
@@ -284,7 +292,8 @@ const HURRIED: u32 = 5;
 /// A lamp that comes or goes counts so near to the camera (metres). They are looked at a little farther, so that none seems new that only came nearer.
 const NEAR: f32 = 40.0;
 const LOOKED_AT: f32 = 50.0;
-/// Two lamps of two frames are one if they are as near as this: headlights at 90 m/s.
+/// Two lamps of two frames are one if they are as near as this: headlights at 90 m/s. (For a night it was 5 cm for the light caches: in traffic
+/// some headlight near by had always moved, they rested in 2 of 100 frames, and the city was 9 % slower with ray tracing on.)
 pub(super) const SAME: f32 = 1.5;
 
 pub(super) type Place = [f32; 3];
@@ -296,10 +305,98 @@ pub(super) enum Change {
     Whole,
 }
 
+/// Where the camera is, as the title has it: [`INDOORS`] (its bits), [`BUILDING`] and [`ROOM`].
+type Room = (u32, usize, u32);
+
+/// What became of it since the frame before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Moved {
+    Nowhere,
+    /// The number of how far indoors is another one, by less than [`INDOORS_STEP`] since it last counted.
+    Slid,
+    /// By that much or more.
+    Stepped,
+    /// It went over the middle: in, or out again.
+    Crossed,
+    /// Another building or room; or a number that is no share.
+    Elsewhere,
+}
+const MOVES: usize = Moved::Elsewhere as usize + 1;
+
+/// So much has the number of how far indoors to move before a frame is made for it.
+const INDOORS_STEP: f32 = 0.05;
+/// Above this the title itself takes the camera for indoors (it draws no puddles then, title+0x122DBCE); and under this it is out again. Apart, so that a place
+/// beside a door is not now in and now out.
+const INSIDE: f32 = 0.5;
+const OUTSIDE: f32 = 0.4;
+
+/// Tells a door from a street with doors (`XIAOHU_NATIVE_PC_REST_BY_ROOMS=1`, the part `rest_by_rooms`).
+///
+/// The title adds up [`INDOORS`] from the doors and openings in view (title+0x498C0C), each with a share that is an area of it over the picture's (title+0x49A8A3):
+/// so, as far as read, how much of the picture it fills. Past houses that goes up and down for seconds on end, outdoors, and never stands. Any other value of it used to count as another room, which is two seconds without a rest, and two more from the last change on.
+/// In five drives along one street that was 12 to 18 of 100 frames, at the same three places each time.
+/// By this rule another building or room counts as it did, and so does going over the middle. A slide counts once for each [`INDOORS_STEP`], and then
+/// for its own frame: a tunnel's mouth at speed still has every frame, a row of doors has one now and then.
+struct Rooms {
+    last: Room,
+    /// The number when it last counted, and on which side of the middle it was.
+    counted: f32,
+    inside: bool,
+}
+
+/// The number of how far indoors, 0 to 1. None: it is none.
+fn share(bits: u32) -> Option<f32> {
+    let share = f32::from_bits(bits);
+    (share.is_finite() && share >= 0.0).then(|| share.min(1.0))
+}
+
+impl Rooms {
+    const fn new() -> Rooms {
+        Rooms { last: (0, 0, 0), counted: 0.0, inside: false }
+    }
+
+    fn goes(&mut self, now: Room) -> Moved {
+        let before = std::mem::replace(&mut self.last, now);
+        if before == now {
+            return Moved::Nowhere;
+        }
+        let Some(share) = share(now.0) else { return Moved::Elsewhere };
+        let inside = if self.inside { share >= OUTSIDE } else { share > INSIDE };
+        let crossed = std::mem::replace(&mut self.inside, inside) != inside;
+        let other = (before.1, before.2) != (now.1, now.2);
+        if !other && !crossed && (share - self.counted).abs() < INDOORS_STEP {
+            return Moved::Slid;
+        }
+        self.counted = share;
+        match (other, crossed) {
+            (true, _) => Moved::Elsewhere,
+            (false, true) => Moved::Crossed,
+            (false, false) => Moved::Stepped,
+        }
+    }
+}
+
+impl Moved {
+    /// What that is for the light. Not `by_rooms`: whatever moved is another light as a whole.
+    fn change(self, by_rooms: bool) -> Change {
+        match self {
+            Moved::Nowhere => Change::Nothing,
+            Moved::Crossed | Moved::Elsewhere => Change::Whole,
+            _ if !by_rooms => Change::Whole,
+            Moved::Stepped => Change::Lamp,
+            Moved::Slid => Change::Nothing,
+        }
+    }
+}
+
 /// What the light was in the frame before.
 pub(super) struct Light {
-    room: (u32, usize, u32),
+    rooms: Rooms,
+    moved: Moved,
+    flashed: bool,
     looked: bool,
+    /// How far a lamp may move between two frames and still count as the same one.
+    reach: f32,
     before: Vec<(Place, bool)>,
     now: Vec<(Place, bool)>,
 }
@@ -308,11 +405,11 @@ pub(super) fn within(a: Place, b: Place, reach: f32) -> bool {
     a.into_iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() <= reach * reach
 }
 
-/// Whether one of `lamps` that is near is none of `known`. (They mostly stand in one order, so the look goes on behind the last one found.)
-fn one_is_new(lamps: &[(Place, bool)], known: &[(Place, bool)]) -> bool {
+/// Whether one of `lamps` that is near has no match within `reach` in `known`. (They mostly stand in one order, so the look goes on behind the last one found.)
+fn one_is_new(lamps: &[(Place, bool)], known: &[(Place, bool)], reach: f32) -> bool {
     let (mut met, mut next) = ([false; MOST_LAMPS], 0);
     lamps.iter().any(|&(place, near)| {
-        let found = (0..known.len()).map(|n| (next + n) % known.len()).find(|&n| !met[n] && within(known[n].0, place, SAME));
+        let found = (0..known.len()).map(|n| (next + n) % known.len()).find(|&n| !met[n] && within(known[n].0, place, reach));
         if let Some(n) = found {
             met[n] = true;
             next = n + 1;
@@ -323,7 +420,16 @@ fn one_is_new(lamps: &[(Place, bool)], known: &[(Place, bool)]) -> bool {
 
 impl Light {
     pub(super) const fn new() -> Light {
-        Light { room: (0, 0, 0), looked: false, before: Vec::new(), now: Vec::new() }
+        Light::with_reach(SAME)
+    }
+
+    const fn with_reach(reach: f32) -> Light {
+        Light { rooms: Rooms::new(), moved: Moved::Nowhere, flashed: false, looked: false, reach, before: Vec::new(), now: Vec::new() }
+    }
+
+    /// Whether the camera is currently indoors (tunnel, garage or building), by the title's [`INDOORS`], [`BUILDING`] and [`ROOM`].
+    pub(super) fn is_indoors(&self) -> bool {
+        self.rooms.inside || self.rooms.last.1 != 0 || self.rooms.last.2 != 0 || share(self.rooms.last.0).is_none()
     }
 
     /// How the light differs from that of the frame before. Lamps are compared only between two frames that were both looked at.
@@ -331,14 +437,46 @@ impl Light {
     /// # Safety
     /// On the thread of the update.
     pub(super) unsafe fn changes(&mut self, title: Title, look: bool) -> Change {
+        // SAFETY: by contract.
+        unsafe { self.changes_by(title, look, REST_BY_ROOMS.on() || super::motion_rest::rooms_tolerant()) }
+    }
+
+    /// Whether the whole light of the place changed (another room, lightning, or a clock jump), without looking at lamps.
+    ///
+    /// # Safety
+    /// On the thread of the update, with [`INDOORS`], [`BUILDING`], [`ROOM`], [`LIGHTNING`] and [`CLOCK_STEP`] verified.
+    unsafe fn whole_changes(&mut self, title: Title) -> bool {
+        // SAFETY: by contract.
+        unsafe { self.whole_changes_by(title, REST_BY_ROOMS.on() || super::motion_rest::rooms_tolerant()) }
+    }
+
+    /// As [`Light::whole_changes`]. `by_rooms`: by the rule of [`Rooms`].
+    ///
+    /// # Safety
+    /// As [`Light::whole_changes`].
+    unsafe fn whole_changes_by(&mut self, title: Title, by_rooms: bool) -> bool {
         // SAFETY: by contract; places the title's code reads the same way ([`NAMED_AT`]).
         let (room, lightning, step) = unsafe { ((title.read(INDOORS), title.read(BUILDING), title.read(ROOM)), title.read::<u32>(LIGHTNING), title.read::<i32>(CLOCK_STEP)) };
-        let moved = std::mem::replace(&mut self.room, room) != room;
+        self.moved = self.rooms.goes(room);
+        self.flashed = lightning != 0;
+        self.moved.change(by_rooms) == Change::Whole || lightning != 0 || step.unsigned_abs() >= HURRIED
+    }
+
+    /// As [`Light::changes`]. `by_rooms`: by the rule of [`Rooms`].
+    ///
+    /// # Safety
+    /// As [`Light::changes`].
+    pub(super) unsafe fn changes_by(&mut self, title: Title, look: bool, by_rooms: bool) -> Change {
+        // SAFETY: by contract; places the title's code reads the same way ([`NAMED_AT`]).
+        let (room, lightning, step) = unsafe { ((title.read(INDOORS), title.read(BUILDING), title.read(ROOM)), title.read::<u32>(LIGHTNING), title.read::<i32>(CLOCK_STEP)) };
+        self.moved = self.rooms.goes(room);
+        self.flashed = lightning != 0;
+        let change = self.moved.change(by_rooms);
         // SAFETY: by contract.
         let lamp = unsafe { self.lamps_change(title, look) };
-        if moved || lightning != 0 || step.unsigned_abs() >= HURRIED {
+        if change == Change::Whole || lightning != 0 || step.unsigned_abs() >= HURRIED {
             Change::Whole
-        } else if lamp {
+        } else if change == Change::Lamp || lamp {
             Change::Lamp
         } else {
             Change::Nothing
@@ -368,7 +506,7 @@ impl Light {
                 self.now.push((place, within(place, camera, NEAR)));
             }
         }
-        looked && (one_is_new(&self.now, &self.before) || one_is_new(&self.before, &self.now))
+        looked && (one_is_new(&self.now, &self.before, self.reach) || one_is_new(&self.before, &self.now, self.reach))
     }
 }
 
@@ -378,8 +516,8 @@ impl Light {
 
 /// So long nothing rests after a pause, a cut or a change of the whole light; a frame as long as this is a pause; and after a frame as long as this (under 40
 /// a second) nothing rests, for the console's pace is near (microseconds).
-const CALM_US: u64 = 2_000_000;
-const PAUSE_US: u64 = 100_000;
+pub(super) const CALM_US: u64 = 2_000_000;
+pub(super) const PAUSE_US: u64 = 100_000;
 const SLOW_US: u64 = 25_500;
 
 /// Why it ran in a frame, or that it did not.
@@ -404,6 +542,11 @@ pub(super) struct Beat {
     last_us: Option<u64>,
     took_us: u64,
     calm_until_us: u64,
+    /// Whether the frames are slow on end, where it stands among those who rest in turns then ([`beats::place`]; fog_rest never says so), and whether it
+    /// rested in the last one.
+    slow: beats::Slow,
+    place: Option<beats::Place>,
+    rested: bool,
 }
 
 impl Beat {
@@ -413,20 +556,36 @@ impl Beat {
 
     /// As [`Beat::new`], with another place in the common period than it has behind a frame that had to run.
     pub(super) const fn placed(behind_us: u64, place_us: u64) -> Beat {
-        Beat { turn: Turn { due_us: 0 }, behind_us, place_us, last_us: None, took_us: 0, calm_until_us: 0 }
+        Beat { turn: Turn { due_us: 0 }, behind_us, place_us, last_us: None, took_us: 0, calm_until_us: 0, slow: beats::Slow::new(), place: None, rested: false }
+    }
+
+    /// Said before [`Beat::frame`], in every frame: its place among those who rest in turns while the frames are slow, if that is asked for.
+    pub(super) fn stands_at(&mut self, place: Option<beats::Place>) {
+        self.place = place;
+    }
+
+    /// Sets where in the common period its turns lie (for live toggles such as [`beats::even`]).
+    pub(super) fn set_place(&mut self, place_us: u64) {
+        self.place_us = place_us;
     }
 
     /// A frame begins; `anew`: with a cut, or behind one.
     pub(super) fn frame(&mut self, now_us: u64, anew: bool) {
         self.took_us = self.last_us.replace(now_us).map_or(u64::MAX, |last| now_us.saturating_sub(last));
+        self.slow.frame(self.took_us);
         if anew || self.took_us >= PAUSE_US {
             self.calm_until_us = now_us + CALM_US;
         }
     }
 
+    /// Whether it rests in turns with the others just now, and not by the clock.
+    fn goes_slowly(&self) -> bool {
+        self.slow.is_on(self.place, self.took_us)
+    }
+
     /// Whether nothing of the pace and of what lies behind speaks against a rest.
     pub(super) fn may_rest(&self, now_us: u64) -> bool {
-        !self.is_calm(now_us) && self.took_us <= SLOW_US
+        !self.is_calm(now_us) && (self.took_us <= SLOW_US || self.goes_slowly())
     }
 
     /// Whether it is still so soon behind a pause, a cut or another light that nothing rests.
@@ -443,6 +602,17 @@ impl Beat {
     /// `common`: its turns lie at its own place in a period that is the same for all who go by one ([`super::beats`]), whenever each of them last had to run.
     /// (`now_us` has to be of one clock for all then: [`beats::now_us`].)
     pub(super) fn choose_in(&mut self, now_us: u64, works: bool, change: Change, wanted: bool, common: bool) -> Step {
+        self.choose_in_with(now_us, works, change, wanted, common, PERIOD_US)
+    }
+
+    /// As [`Beat::choose_in`], with an explicit target `period_us` (used at speed for 1/3-frame cadence).
+    pub(super) fn choose_in_with(&mut self, now_us: u64, works: bool, change: Change, wanted: bool, common: bool, period_us: u64) -> Step {
+        self.choose_in_with_busy(now_us, works, change, wanted, common, period_us, false)
+    }
+
+    /// As [`Beat::choose_in_with`], also deferring a scheduled `Step::Due` turn when `defer_busy` says an earlier pass already ran `Step::Due` in this frame
+    /// (capped at [`beats::HALF_US`] past due so the average rate stays intact).
+    pub(super) fn choose_in_with_busy(&mut self, now_us: u64, works: bool, change: Change, wanted: bool, common: bool, period_us: u64, defer_busy: bool) -> Step {
         if change == Change::Whole {
             self.calm_until_us = now_us + CALM_US;
         }
@@ -453,50 +623,184 @@ impl Beat {
         } else {
             (wanted || change == Change::Lamp).then_some(Step::Lamp)
         };
-        let runs = self.turn.runs(must.is_some(), now_us);
+        if must.is_none() && self.goes_slowly() {
+            self.rested = self.slow.rests(self.place, self.rested);
+            if !self.rested {
+                // (So that the clock goes on from here when the frames get shorter.)
+                self.turn.due_us = now_us + PERIOD_US;
+            }
+            return if self.rested { Step::Rests } else { Step::Due };
+        }
+        if must.is_none() && defer_busy && now_us < self.turn.due_us.saturating_add(beats::HALF_US) {
+            self.rested = true;
+            return Step::Rests;
+        }
+        let runs = self.turn.runs_with(must.is_some(), now_us, period_us);
+        self.rested = !runs;
         if must.is_some() {
             self.turn.due_us += self.behind_us;
         }
-        if runs && common && self.turn.due_us % PERIOD_US != self.place_us % PERIOD_US {
-            self.turn.due_us = beats::next_place(now_us, self.place_us);
+        // Align on fixed grids (`PERIOD_US` at rest/slow, `FAST_PERIOD_US` at full speed); skip modulo alignment during the transient 0.5 s ramp.
+        let fixed_grid = period_us <= PERIOD_US || period_us == super::motion_rest::FAST_PERIOD_US || period_us == super::motion_rest::STILL_CACHE_PERIOD_US;
+        if runs && common && fixed_grid {
+            let grid = period_us.max(PERIOD_US);
+            if self.turn.due_us % grid != self.place_us % grid {
+                self.turn.due_us = beats::next_place_in(now_us, self.place_us, grid);
+            }
         }
         if runs { must.unwrap_or(Step::Due) } else { Step::Rests }
     }
 }
 
+/// What the place did since the last line of the log, and how long the caches are held for the number of how far indoors alone: counted with the part
+/// `rest_by_rooms` and without it, so that any drive says what there is to win, and which of the three it was.
+struct Doors {
+    frames: u64,
+    moves: [u64; MOVES],
+    /// Until when nothing would rest for that number alone, and until when for anything else; and the frames of the first that are not of the second.
+    number_until_us: u64,
+    other_until_us: u64,
+    held: u64,
+    /// The lowest and the highest it was.
+    shares: [f32; 2],
+}
+
+impl Doors {
+    const fn new() -> Doors {
+        Doors { frames: 0, moves: [0; MOVES], number_until_us: 0, other_until_us: 0, held: 0, shares: [f32::INFINITY, f32::NEG_INFINITY] }
+    }
+
+    /// A frame, with what [`Light::changes`] said of it. `begins`: it is one behind a pause, a cut or the like.
+    fn frame(&mut self, now_us: u64, light: &Light, change: Change, begins: bool) {
+        self.goes(now_us, light.moved, share(light.rooms.last.0), change, begins);
+    }
+
+    fn goes(&mut self, now_us: u64, moved: Moved, share: Option<f32>, change: Change, begins: bool) {
+        self.frames += 1;
+        self.moves[moved as usize] += 1;
+        if let Some(share) = share {
+            self.shares = [self.shares[0].min(share), self.shares[1].max(share)];
+        }
+        // (A slide is a whole change only by the old rule; with lightning beside it, it is held for that in the frames behind.)
+        let slides = matches!(moved, Moved::Slid | Moved::Stepped);
+        if slides {
+            self.number_until_us = now_us + CALM_US;
+        }
+        if begins || (change == Change::Whole && !slides) {
+            self.other_until_us = now_us + CALM_US;
+        }
+        self.held += u64::from(now_us < self.number_until_us && now_us >= self.other_until_us);
+    }
+
+    fn told(&mut self, by_rooms: bool) -> Option<String> {
+        let next = Doors { number_until_us: self.number_until_us, other_until_us: self.other_until_us, ..Doors::new() };
+        let now = std::mem::replace(self, next);
+        let [_, slid, stepped, crossed, elsewhere] = now.moves;
+        (slid + stepped + crossed + elsewhere + now.held > 0).then(|| {
+            let lay = if now.shares[0] <= now.shares[1] { format!(" (it lay between {:.2} and {:.2})", now.shares[0], now.shares[1]) } else { String::new() };
+            format!(
+                "the light of the place: of {} frames {elsewhere} had another building or room, {crossed} went over the middle between indoors and outdoors, {stepped} a step \
+                 that way and {slid} less than one{lay}; for steps and slides alone the caches {} in {}",
+                now.frames,
+                if by_rooms { "would have been held, and were not," } else { "were held" },
+                now.held
+            )
+        })
+    }
+}
+
+/// For the log: see [`Doors`].
+pub(crate) fn place_line() -> Option<String> {
+    PLACED.get()?;
+    STATE.lock().unwrap_or_else(PoisonError::into_inner).2.told(REST_BY_ROOMS.on() || super::motion_rest::rooms_tolerant())
+}
+
 static UPDATE_BODY: AtomicUsize = AtomicUsize::new(0);
 static TABLES_BODY: AtomicUsize = AtomicUsize::new(0);
 static PLACED: OnceLock<Caches> = OnceLock::new();
-static STATE: Mutex<(Beat, Light)> = Mutex::new((Beat::new(0), Light::new()));
+/// Set instead of [`PLACED`] when [`SKY_REST`] is wanted without [`PROBE_REST`]: feeds [`super::sky_rest::told`] without altering the light caches.
+static SKY_WATCH: OnceLock<Title> = OnceLock::new();
+/// Set when [`SKY_WATCH`] is installed to feed tunnel/room and lightning wakeups to [`GATHER_DRIVE`] or [`MIRROR_DRIVE`] without [`PROBE_REST`].
+static DRIVE_WATCH: AtomicBool = AtomicBool::new(false);
+static STATE: Mutex<(Beat, Light, Doors)> = Mutex::new((Beat::new(0), Light::new(), Doors::new()));
 /// Frames since the last line, by [`Step`].
 static FRAMES: [AtomicU64; STEPS] = [const { AtomicU64::new(0) }; STEPS];
+/// Whether the frame currently being recorded rested the light caches (read by `render/alpha_gi_rest.rs` when `ALPHA_GI_RAYS` is on).
+static RESTS: AtomicBool = AtomicBool::new(false);
+
+/// Feeds [`super::sky_rest::told`] when [`PROBE_REST`] is not in place, without altering the light caches.
+///
+/// # Safety
+/// On the thread of the update, with [`SKY_CODE`] and [`SKY_NAMED`] verified.
+unsafe fn tell_sky(title: Title) {
+    if !super::sky_rest::watches() && !crate::render::exposure_rest::watches() && !MOTION_REST.is_in_place() && !STILL_REST.is_in_place() && !DRIVE_WATCH.load(Acquire) {
+        return;
+    }
+    let now_us = beats::now_us();
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_, light, _) = &mut *state;
+    // SAFETY: by contract.
+    let jumped = unsafe { title.says(CUT) || title.says(TIME_JUMPS) };
+    super::motion_rest::update(now_us, jumped);
+    // SAFETY: by contract.
+    let whole = unsafe { light.whole_changes(title) };
+    if matches!(light.moved, Moved::Crossed | Moved::Elsewhere) || light.flashed {
+        super::gather_rest::crossed_room();
+        super::mirror_rest::crossed_room();
+    }
+    if jumped || whole {
+        beats::note_cache_wake(now_us);
+    }
+    // SAFETY: by contract.
+    unsafe { super::sky_rest::told(title, now_us, jumped || whole) };
+    crate::render::exposure_rest::told(now_us, jumped || whole);
+}
 
 unsafe extern "system" fn update() {
     // SAFETY: what the detour left of the function this stands in for.
     let original = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn()>(UPDATE_BODY.load(Acquire)) };
     let Some(&caches) = PLACED.get() else {
+        if let Some(&title) = SKY_WATCH.get() {
+            // SAFETY: we are on the thread of the update, and the places were verified in [`watch_sky`].
+            unsafe { tell_sky(title) };
+        }
         // SAFETY: as the title calls it.
         return unsafe { original() };
     };
     let now_us = beats::now_us();
+    let rays = crate::render::finds_with_rays();
     let step = {
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-        let (beat, light) = &mut *state;
+        let (beat, light, doors) = &mut *state;
         let title = caches.title;
         // SAFETY: we are on the thread of the update, which asks the same.
         let jumped = unsafe { title.says(CUT) || title.says(TIME_JUMPS) };
+        super::motion_rest::update(now_us, jumped);
         // SAFETY: the same.
-        let anew = jumped || unsafe { !title.says(RAYS) } || caches.begins_anew();
+        let anew = jumped || rays && unsafe { !title.says(RAYS) } || caches.begins_anew();
+        beat.stands_at(beats::place(beats::Three::Caches));
         beat.frame(now_us, anew);
         let works = PROBE_REST.works() && !crate::script_watch::cutscene_plays();
         // SAFETY: the same.
-        let change = unsafe { light.changes(title, works && beat.may_rest(now_us)) };
+        // Keep lamp snapshots current across calm/slow frames so the first rest-eligible frame is not blind.
+        let change = unsafe { light.changes(title, works) };
+        if matches!(light.moved, Moved::Crossed | Moved::Elsewhere) || light.flashed {
+            super::gather_rest::crossed_room();
+            super::mirror_rest::crossed_room();
+        }
+        doors.frame(now_us, light, change, anew || beat.took_us >= PAUSE_US);
         // SAFETY: the same.
         unsafe { super::sky_rest::told(title, now_us, jumped || change == Change::Whole) };
-        beat.choose_in(now_us, works, change, caches.wanted_now(), beats::common())
+        crate::render::exposure_rest::told(now_us, jumped || change == Change::Whole);
+        let still_us = if rays && super::motion_rest::still_active() { super::motion_rest::STILL_CACHE_PERIOD_US } else { PERIOD_US };
+        let period_us = super::motion_rest::cache_period_us(super::motion_rest::factor()).max(still_us);
+        let busy = beats::earlier_due(beats::Stage::Caches);
+        beat.choose_in_with_busy(now_us, works, change, caches.wanted_now(), beats::common(), period_us, beats::even() && busy)
     };
     beats::chose(Who::Caches, step);
+    beats::note_due(beats::Stage::Caches, step);
     FRAMES[step as usize].fetch_add(1, Relaxed);
+    RESTS.store(step == Step::Rests, Release);
     if step == Step::Rests { caches.rests() } else { caches.runs(original) }
 }
 
@@ -515,13 +819,18 @@ pub(crate) fn paces() -> bool {
     PROBE_REST.is_in_place() && PROBE_REST.works()
 }
 
+/// Whether the light caches are resting in the frame currently being recorded.
+pub(crate) fn rests() -> bool {
+    PLACED.get().is_some() && RESTS.load(Acquire)
+}
+
 /// For the log: in how many frames since the last time the caches were made anew, and why.
 pub(crate) fn line() -> Option<String> {
     let [due, held, calm, lamp, rests] = [0, 1, 2, 3, 4].map(|n: usize| FRAMES[n].swap(0, Relaxed));
     let ran = due + held + calm + lamp;
     (PLACED.get().is_some() && ran + rests > 0).then(|| {
         format!(
-            "the light caches: made anew in {ran} of {} frames ({due} at their turn, {calm} without rays, in a slow frame or within two seconds of a load, a cut or \
+            "the light caches: made anew in {ran} of {} frames ({due} at their turn, {calm} in a slow frame or within two seconds of a load, a cut or \
              another light, {lamp} for a lamp near by, {held} held off or in a cutscene), and left as they were in {rests}",
             ran + rests
         )
@@ -596,16 +905,95 @@ unsafe fn place(base: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Installs a watch-only detour on [`UPDATE`] so [`super::sky_rest`] hears of cuts, clock jumps, rooms, lightning and weather even when [`PROBE_REST`] is not
+/// in place (for example without ray tracing, or when `sky_rest` is asked for alone). Touches neither [`TABLES`] nor the caches' instruction edits.
+///
+/// # Safety
+/// As [`super::install`].
+unsafe fn watch_sky(base: usize) -> Result<(), String> {
+    // SAFETY: code of the program mapped at `base`, by contract.
+    let code = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
+    if let Some((rva, _)) = CODE.iter().filter(|(rva, _)| SKY_CODE.contains(rva)).find(|(rva, bytes)| code(*rva, bytes.len()) != *bytes) {
+        return Err(format!("+{rva:#x} is not the code expected"));
+    }
+    if let Some((place, at, _)) = NAMED_AT
+        .iter()
+        .filter(|(place, ..)| SKY_NAMED.contains(place))
+        .find(|&&(place, at, after)| leads(at, code(at, 4).try_into().unwrap_or_default(), after) != place)
+    {
+        return Err(format!("the code at +{at:#x} does not name +{place:#x}"));
+    }
+    if UPDATE_BODY.load(Acquire) == 0 {
+        // SAFETY: by contract; the bytes are compared, and `UPDATE` has no arguments.
+        unsafe { super::before(base, &UPDATE, update as *const () as usize, &UPDATE_BODY, "the sky's watch")? };
+    }
+    let _ = SKY_WATCH.set(Title(base));
+    Ok(())
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) {
-    if !PROBE_REST.wanted() {
-        return;
+    if PROBE_REST.wanted() {
+        // SAFETY: by contract.
+        match unsafe { place(base) } {
+            Ok(()) => {
+                PROBE_REST.is_there("the two caches of bounced light are made anew 30 times a second, not in every frame");
+                if SKY_REST.wanted() {
+                    SKY_REST.is_there("the steady programs of the sky hear of cuts, clock jumps, lightning and weather");
+                }
+                if EXPOSURE_REST.wanted() {
+                    crate::render::exposure_rest::watching();
+                }
+                if MOTION_REST.wanted() {
+                    super::motion_rest::installed();
+                }
+                if STILL_REST.wanted() {
+                    super::motion_rest::installed_still();
+                }
+                return;
+            }
+            Err(e) => PROBE_REST.is_not(&e),
+        }
     }
-    // SAFETY: by contract.
-    match unsafe { place(base) } {
-        Ok(()) => PROBE_REST.is_there("the two caches of bounced light are made anew 30 times a second, not in every frame"),
-        Err(e) => PROBE_REST.is_not(&e),
+    let gather_drive = GATHER_REST.is_in_place() && crate::render::light::wanted() && (GATHER_DRIVE.is_asked_for() || GATHER_PACE.is_asked_for());
+    let mirror_drive = MIRROR_REST.is_in_place() && (MIRROR_DRIVE.is_asked_for() || MIRROR_DRY_AT_SPEED.is_asked_for() || MIRROR_TURN.is_asked_for());
+    let drive_watch = gather_drive || mirror_drive || GI_CHECK_REST.wanted();
+    if SKY_REST.wanted() || EXPOSURE_REST.wanted() || MOTION_REST.wanted() || STILL_REST.wanted() || drive_watch {
+        // SAFETY: by contract.
+        match unsafe { watch_sky(base) } {
+            Ok(()) => {
+                if drive_watch {
+                    DRIVE_WATCH.store(true, Release);
+                }
+                if SKY_REST.wanted() {
+                    SKY_REST.is_there("the steady programs of the sky hear of cuts, clock jumps, lightning and weather without probe_rest");
+                }
+                if EXPOSURE_REST.wanted() {
+                    crate::render::exposure_rest::watching();
+                }
+                if MOTION_REST.wanted() {
+                    super::motion_rest::installed();
+                }
+                if STILL_REST.wanted() {
+                    super::motion_rest::installed_still();
+                }
+            }
+            Err(e) => {
+                if SKY_REST.wanted() {
+                    SKY_REST.is_not(&e);
+                }
+                if EXPOSURE_REST.wanted() {
+                    EXPOSURE_REST.is_not(&e);
+                }
+                if MOTION_REST.wanted() {
+                    MOTION_REST.is_not(&e);
+                }
+                if STILL_REST.wanted() {
+                    STILL_REST.is_not(&e);
+                }
+            }
+        }
     }
 }
 
@@ -633,6 +1021,21 @@ mod tests {
                 beat.choose(*now, true, Change::Nothing, false)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_lamp_that_drives_past_does_not_wake_the_caches_and_a_new_one_does() {
+        let lamp = |x: f32, near: bool| ([x, 0.0, 0.0], near);
+        let before = [lamp(5.0, true), lamp(20.0, true)];
+        assert!(!one_is_new(&[lamp(5.06, true), lamp(20.0, true)], &before, SAME), "it drives");
+        assert!(!one_is_new(&[lamp(6.4, true), lamp(20.0, true)], &before, SAME), "it drives fast");
+        assert!(one_is_new(&[lamp(6.6, true), lamp(20.0, true)], &before, SAME), "another one");
+        assert!(!one_is_new(&[lamp(45.5, false)], &[lamp(45.0, false)], SAME), "far lamp moving does not wake");
+        assert!(!one_is_new(&[lamp(39.98, true)], &[lamp(39.98, false)], SAME), "steady lamp entering NEAR does not wake");
+        let (mut beat, mut now) = settled(75);
+        now += 13_333;
+        beat.frame(now, false);
+        assert_eq!(beat.choose(now, true, Change::Lamp, false), Step::Lamp);
     }
 
     #[test]
@@ -800,12 +1203,33 @@ mod tests {
     fn a_shot_near_by_changes_the_light_and_what_lies_far_off_or_only_moves_does_not() {
         let lamp = |x: f32, near: bool| ([x, 0.0, 0.0], near);
         let street = [lamp(5.0, true), lamp(20.0, true)];
-        assert!(!one_is_new(&street, &street));
-        assert!(!one_is_new(&[lamp(20.9, true), lamp(5.9, true)], &street), "moved, and in another order");
-        assert!(one_is_new(&[street[0], lamp(12.0, true), street[1]], &street));
-        assert!(!one_is_new(&[street[0], lamp(45.0, false), street[1]], &street));
-        assert!(one_is_new(&[lamp(5.0, true), lamp(5.2, true)], &street[..1]), "two in one place are two");
-        assert!(!one_is_new(&[], &street) && one_is_new(&street, &[]));
+        assert!(!one_is_new(&street, &street, SAME));
+        assert!(!one_is_new(&[lamp(20.9, true), lamp(5.9, true)], &street, SAME), "moved, and in another order");
+        assert!(one_is_new(&[street[0], lamp(12.0, true), street[1]], &street, SAME));
+        assert!(!one_is_new(&[street[0], lamp(45.0, false), street[1]], &street, SAME));
+        assert!(one_is_new(&[lamp(5.0, true), lamp(5.2, true)], &street[..1], SAME), "two in one place are two");
+        assert!(!one_is_new(&[], &street, SAME) && one_is_new(&street, &[], SAME));
+    }
+
+    #[test]
+    fn a_lamp_gives_change_lamp_when_it_comes_or_goes_and_not_when_it_moves() {
+        let title = title(&[0x6B5_2000, 0x88C_D000, 0x8D7_A000, 0x9AA_C000, 0x9E5_8000, 0x9F1_4000, 0xA21_0000, 0xA94_B000, 0xA94_C000, 0xAB4_B000]);
+        let lamps: &'static mut [u64] = Box::leak(vec![0u64; LAMP / 8].into_boxed_slice());
+        let mut light = Light::new();
+        // (Read before the closure has the lamps to itself.)
+        let lamps_at = lamps.as_ptr() as usize;
+        let mut at = |x: f32| unsafe {
+            (lamps.as_mut_ptr() as *mut Place).write([x, 0.0, 0.0]);
+            light.changes(title, true)
+        };
+        unsafe {
+            title.write(LAMPS, lamps_at);
+            title.write(LAMPS_COUNT, 1u32);
+            assert_eq!([at(1.0), at(1.0), at(1.04)], [Change::Nothing; 3]);
+            assert_eq!([at(1.10), at(2.0), at(4.0), at(4.0)], [Change::Nothing, Change::Nothing, Change::Lamp, Change::Nothing]);
+            title.write(LAMPS_COUNT, 0u32);
+            assert_eq!([at(4.0), at(4.0)], [Change::Lamp, Change::Nothing]);
+        }
     }
 
     #[test]
@@ -831,6 +1255,85 @@ mod tests {
         }
     }
 
+    /// Drives at 60 frames a second behind a calm start, by the one rule or the other: what each frame has for its number of how far indoors and its building,
+    /// and which steps the caches took.
+    fn drives(course: &[(f32, usize)], by_rooms: bool) -> Vec<Step> {
+        let (mut beat, mut now) = settled(60);
+        let mut rooms = Rooms::new();
+        course
+            .iter()
+            .map(|(share, building)| {
+                now += 16_667;
+                beat.frame(now, false);
+                beat.choose(now, true, rooms.goes((share.to_bits(), *building, 0)).change(by_rooms), false)
+            })
+            .collect()
+    }
+
+    fn rested(steps: &[Step]) -> usize {
+        100 * steps.iter().filter(|step| **step == Step::Rests).count() / steps.len()
+    }
+
+    #[test]
+    fn a_street_with_doors_is_no_other_room() {
+        // Ten seconds past doors: up to 0.35 and back to nothing, one in two seconds.
+        let street: Vec<(f32, usize)> = (0..600).map(|n| (0.35 * (1.0 - ((n % 120) as f32 / 60.0 - 1.0).abs()), 0)).collect();
+        assert_eq!(rested(&drives(&street, false)), 0, "as it was: held all the way");
+        let steps = drives(&street, true);
+        assert!(rested(&steps) >= 40 && !steps.contains(&Step::Calm), "{}", rested(&steps));
+        // A frame is made for each step of it, so the light goes along.
+        assert!(steps.iter().filter(|step| **step == Step::Lamp).count() >= 50);
+    }
+
+    #[test]
+    fn a_tunnel_and_a_garage_are_another_room() {
+        let into = |frames: usize, building: usize| (0..300).map(move |n| ((n as f32 / frames as f32).min(1.0), if n * 2 > frames { building } else { 0 })).collect::<Vec<_>>();
+        // At 100 km/h through a tunnel's mouth, with a building of its own; on foot through a garage door, with and without one.
+        for (frames, building) in [(20, 7), (150, 7), (150, 0)] {
+            let steps = drives(&into(frames, building), true);
+            let first = steps.iter().position(|step| *step == Step::Calm).expect("it is seen");
+            assert!(first <= frames / 2 + 2, "{frames}: {first}");
+            assert!(steps[first..first + 110].iter().all(|step| *step == Step::Calm), "{frames}, {building}: two calm seconds from the door on");
+        }
+        // At speed no frame rests on the way in either: each is a step.
+        assert!(!drives(&into(18, 7), true)[..18].iter().skip(1).any(|step| *step == Step::Rests));
+        // Out again is the same.
+        let out: Vec<(f32, usize)> = into(150, 0).into_iter().rev().collect();
+        let steps = drives(&out, true);
+        assert!(steps[150] != Step::Calm && steps[245] == Step::Calm, "{:?}", &steps[230..250]);
+    }
+
+    #[test]
+    fn beside_a_door_it_is_not_now_in_and_now_out_and_small_slides_add_up() {
+        let mut rooms = Rooms::new();
+        let mut goes = |share: f32| rooms.goes((share.to_bits(), 0, 0));
+        assert_eq!([0.02, 0.04, 0.06, 0.06, 0.08].map(&mut goes), [Moved::Slid, Moved::Slid, Moved::Stepped, Moved::Nowhere, Moved::Slid]);
+        assert_eq!([0.51, 0.49, 0.51, 0.45, 0.39, 0.45].map(&mut goes), [Moved::Crossed, Moved::Slid, Moved::Slid, Moved::Stepped, Moved::Crossed, Moved::Stepped]);
+        assert_eq!([f32::NAN, 0.45, -1.0].map(&mut goes), [Moved::Elsewhere, Moved::Slid, Moved::Elsewhere]);
+        // Another building or room counts whatever the number does, as it did.
+        let mut rooms = Rooms::new();
+        assert_eq!([(0, 1, 0), (0, 1, 2), (0, 0, 0)].map(|room| rooms.goes(room)), [Moved::Elsewhere; 3]);
+        for moved in [Moved::Slid, Moved::Stepped, Moved::Crossed, Moved::Elsewhere] {
+            assert_eq!(moved.change(false), Change::Whole, "without the part all is as it was");
+        }
+    }
+
+    #[test]
+    fn the_log_says_what_moved_and_how_long_the_number_alone_held_the_caches() {
+        let mut doors = Doors::new();
+        assert!(doors.told(false).is_none());
+        // A slide: held for it from there on. Then another building: what follows is for that one.
+        for n in 0..240u64 {
+            let moved = [Moved::Nowhere, Moved::Slid, Moved::Elsewhere][usize::from(n == 10) + 2 * usize::from(n == 70)];
+            let change = moved.change(false);
+            doors.goes(n * 16_667, moved, Some(0.1), change, false);
+        }
+        assert_eq!((doors.held, doors.moves[Moved::Slid as usize], doors.moves[Moved::Elsewhere as usize]), (60, 1, 1));
+        let line = doors.told(false).unwrap();
+        assert!(line.contains("of 240 frames 1 had another building or room") && line.contains("0.10 and 0.10") && line.ends_with("were held in 60"), "{line}");
+        assert!(doors.told(true).is_none(), "it begins anew");
+    }
+
     #[test]
     fn the_changed_code_reads_ours_and_nothing_else_of_it_changes() {
         let own = Own { at_work: AtomicU8::new(0), side: AtomicU32::new(0) };
@@ -844,5 +1347,83 @@ mod tests {
             assert_eq!((to(&edit.old), to(&edit.new)), (base + title, ours));
         }
         assert!(edits(base + (1 << 33), &own).is_none(), "out of reach");
+    }
+
+    #[test]
+    fn sky_watch_checks_only_whole_light_and_never_reads_lamps() {
+        assert_eq!(CODE.iter().filter(|(rva, _)| SKY_CODE.contains(rva)).count(), SKY_CODE.len());
+        assert_eq!(NAMED_AT.iter().filter(|(place, ..)| SKY_NAMED.contains(place)).count(), SKY_NAMED.len());
+        // Only the five whole-light pages are committed; any read of LAMPS, LAMPS_COUNT or CAMERAS faults here.
+        let title = title(&[0x8D7_A000, 0x9AA_C000, 0x9E5_8000, 0x9F1_4000, 0xAB4_B000]);
+        let mut light = Light::new();
+        unsafe {
+            assert!(!light.whole_changes_by(title, false));
+            title.write(ROOM, 4u32);
+            assert!(light.whole_changes_by(title, false));
+            assert!(!light.whole_changes_by(title, false));
+            title.write(LIGHTNING, 1u32);
+            assert!(light.whole_changes_by(title, true));
+            title.write(LIGHTNING, 0u32);
+            assert!(!light.whole_changes_by(title, true));
+            title.write(CLOCK_STEP, -3600i32);
+            assert!(light.whole_changes_by(title, true));
+            title.write(CLOCK_STEP, 0i32);
+            title.write(INDOORS, 0.10f32.to_bits());
+            assert!(light.whole_changes_by(title, false));
+            title.write(INDOORS, 0.12f32.to_bits());
+            assert!(!light.whole_changes_by(title, true));
+            title.write(INDOORS, 0.60f32.to_bits());
+            assert!(light.whole_changes_by(title, true));
+        }
+    }
+
+    #[test]
+    fn at_speed_period_runs_caches_in_a_third_of_frames() {
+        for (fps, low, high) in [(60u64, 195usize, 208usize), (71u64, 195usize, 210usize)] {
+            let (mut beat, mut now) = settled(fps);
+            let mut ran = 0usize;
+            for _ in 0..(10 * fps) {
+                now += 1_000_000 / fps;
+                beat.frame(now, false);
+                if beat.choose_in_with(now, true, Change::Nothing, false, true, 50_000) != Step::Rests {
+                    ran += 1;
+                }
+            }
+            assert!((low..=high).contains(&ran), "{fps} fps: {ran} runs in 10 s");
+        }
+    }
+
+    #[test]
+    fn at_speed_caches_stay_apart_from_30hz_gather_under_beats_even_and_wake_on_lamps_or_tunnels() {
+        let fast = super::super::motion_rest::cache_period_us(1.0);
+        assert_eq!(fast, super::super::motion_rest::FAST_PERIOD_US);
+        for fps in [60u64, 72, 90, 120] {
+            let dt = 1_000_000 / fps;
+            let (mut caches, mut gather) = (Beat::new(0), Beat::placed(0, beats::HALF_US));
+            let mut now = 0u64;
+            let (mut c_ran, mut g_ran, mut both) = (0usize, 0usize, 0usize);
+            for n in 1..=(12 * fps) {
+                now += dt;
+                caches.frame(now, false);
+                gather.frame(now, false);
+                let c = caches.choose_in_with_busy(now, true, Change::Nothing, false, true, fast, false);
+                let g = gather.choose_in_with_busy(now, true, Change::Nothing, false, true, PERIOD_US, c == Step::Due);
+                if n > 2 * fps + 10 {
+                    c_ran += usize::from(c == Step::Due);
+                    g_ran += usize::from(g == Step::Due);
+                    both += usize::from(c == Step::Due && g == Step::Due);
+                }
+            }
+            assert!((190..=205).contains(&c_ran), "{fps} fps: caches {c_ran}");
+            assert!((285..=305).contains(&g_ran), "{fps} fps: gather {g_ran}");
+            assert_eq!(both, 0, "{fps} fps: caches and gather collided {both} times");
+        }
+        let (mut beat, mut now) = settled(72);
+        now += 13_889;
+        beat.frame(now, false);
+        assert_eq!(beat.choose_in_with_busy(now, true, Change::Lamp, false, true, fast, false), Step::Lamp);
+        now += 13_889;
+        beat.frame(now, false);
+        assert_eq!(beat.choose_in_with_busy(now, true, Change::Whole, false, true, fast, false), Step::Calm);
     }
 }

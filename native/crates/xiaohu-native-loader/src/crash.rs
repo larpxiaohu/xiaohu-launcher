@@ -858,10 +858,10 @@ unsafe fn report_in(what: &str, info: *const EXCEPTION_POINTERS, file: Option<&s
     let mut text = String::new();
     let mut stderr = std::io::stderr();
     let mut line = |l: String| report_line(&mut stderr, &mut text, &l);
+    let place = locate(at);
     line(format!(
-        "xiaohu-native: {what} {:#010x} at {}{detail}",
-        code as u32,
-        locate(at)
+        "xiaohu-native: {what} {:#010x} at {place}{detail}",
+        code as u32
     ));
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
@@ -911,6 +911,11 @@ unsafe fn report_in(what: &str, info: *const EXCEPTION_POINTERS, file: Option<&s
     if all {
         for l in memory_around(context) {
             line(l);
+        }
+        if is_nvwgf(&place) {
+            for l in nvwgf_rcx(context.Rcx as usize) {
+                line(l);
+            }
         }
         for text in crate::title_faults::for_the_report() {
             line(text);
@@ -1003,6 +1008,59 @@ fn memory_around(context: &CONTEXT) -> Vec<String> {
         }
         let about = ABOUT.get().and_then(|about| about(value as usize)).map_or_else(String::new, |about| format!(" ({about})"));
         lines.push(format!("  at {name}: {}{about}", words.join(" ")));
+    }
+    lines
+}
+
+/// Whether `place` (as [`locate`] formats it) lies inside NVIDIA's D3D12 user-mode driver.
+fn is_nvwgf(place: &str) -> bool {
+    place.split_once('+').is_some_and(|(module, _)| module.eq_ignore_ascii_case("nvwgf2umx.dll"))
+}
+
+/// Formats one 64-bit word as `module+rva` when it points into a loaded user-mode module, else hex.
+fn format_word(word: u64) -> String {
+    if (0x1_0000..=0x0000_7fff_ffff_ffff).contains(&word) {
+        let place = locate(word as usize);
+        if place.contains('+') {
+            return place;
+        }
+    }
+    format!("{word:#x}")
+}
+
+/// Reads `WORDS` 64-bit words starting at `base` using guarded reads, returning both the raw words
+/// and formatted lines (`+0x00` and `+0x40`, eight words each; or a single `unreadable` line when
+/// none of the words could be read).
+fn dump_words<const WORDS: usize>(label: &str, base: usize) -> ([Option<u64>; WORDS], Vec<String>) {
+    let raw: [Option<u64>; WORDS] = std::array::from_fn(|i| {
+        base.checked_add(i * 8)
+            .and_then(diagnostic_bytes::<8>)
+            .map(u64::from_le_bytes)
+    });
+    if raw.iter().all(Option::is_none) {
+        return (raw, vec![format!("  {label} ({base:#x}): unreadable")]);
+    }
+    let mut lines = Vec::new();
+    for (chunk_idx, chunk) in raw.chunks(8).enumerate() {
+        let offset = chunk_idx * 8 * 8;
+        let words: Vec<String> = chunk
+            .iter()
+            .map(|word| word.map_or_else(|| "-".into(), format_word))
+            .collect();
+        lines.push(format!("  {label} ({base:#x})+{offset:#04x}: {}", words.join(" ")));
+    }
+    (raw, lines)
+}
+
+/// For crashes inside `nvwgf2umx.dll`: guarded dump of `rcx` up to `+0x80` (16 words) and 16 words
+/// at the pointer stored in `[rcx+0x60]`.
+fn nvwgf_rcx(rcx: usize) -> Vec<String> {
+    const WORDS: usize = 16;
+    const PTR_INDEX: usize = 0x60 / 8;
+    let (raw, mut lines) = dump_words::<WORDS>("nvwgf rcx", rcx);
+    if let Some(target) = raw[PTR_INDEX] {
+        let (_, target_lines) = dump_words::<WORDS>("nvwgf [rcx+0x60]", target as usize);
+        lines.extend(target_lines);
     }
     lines
 }
@@ -1788,6 +1846,70 @@ mod report_tests {
         let mut lines = Vec::new();
         report_tls(&raw const slot as usize, 0, |line| lines.push(line));
         assert!(lines[0].ends_with(&format!(" 0x2000{}", " unreadable".repeat(9))));
+        // SAFETY: release the entire reservation.
+        assert_ne!(unsafe { VirtualFree(pages, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn nvwgf_match_is_case_insensitive_and_exact() {
+        assert!(is_nvwgf("nvwgf2umx.dll+0xb1722c"));
+        assert!(is_nvwgf("NVWGF2UMX.DLL+0x0"));
+        assert!(!is_nvwgf("d3d12core.dll+0x10"));
+        assert!(!is_nvwgf("nvwgf2umx_cfg.dll+0x10"));
+        assert!(!is_nvwgf("nvwgf2umx.dll"));
+        assert!(!is_nvwgf("0x1234"));
+    }
+
+    #[test]
+    fn nvwgf_rcx_dumps_both_blocks_and_guards_every_read() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree,
+        };
+
+        let mut target: [u64; 16] = std::array::from_fn(|i| 0x200 + i as u64);
+        target[0] = 0x18f6_bbd7_ff43_d000;
+        target[1] = nvwgf_rcx as *const () as u64;
+        let mut rcx_block: [u64; 16] = std::array::from_fn(|i| 0x100 + i as u64);
+        rcx_block[0x60 / 8] = target.as_ptr() as u64;
+
+        let lines = nvwgf_rcx(rcx_block.as_ptr() as usize);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        let exe = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(lines[0].contains("+0x00: 0x100 ") && lines[0].ends_with(" 0x107"), "{lines:?}");
+        assert!(lines[1].contains("+0x40: 0x108 ") && lines[1].contains(&format!("{:#x} 0x10d", target.as_ptr() as usize)) && lines[1].ends_with(" 0x10f"), "{lines:?}");
+        assert!(lines[2].contains("+0x00: 0x18f6bbd7ff43d000 ") && lines[2].contains(&format!("{exe}+0x")) && lines[2].ends_with(" 0x207"), "{lines:?}");
+        assert!(lines[3].contains("+0x40: 0x208 ") && lines[3].ends_with(" 0x20f"), "{lines:?}");
+
+        for bad in [0usize, 8, usize::MAX - 8, 0x18f6_bbd7_ff43_d000] {
+            let lines = nvwgf_rcx(bad);
+            assert_eq!(lines.len(), 1, "{bad:#x}: {lines:?}");
+            assert!(lines[0].ends_with(": unreadable"), "{bad:#x}: {lines:?}");
+        }
+
+        // SAFETY: reserve two pages and commit only the first.
+        let pages = unsafe { VirtualAlloc(null_mut(), 8192, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!pages.is_null());
+        // SAFETY: first page within the reservation.
+        assert!(!unsafe { VirtualAlloc(pages, 4096, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let end = pages as usize + 4096;
+        let rcx_at = end - 0x68;
+        let target_at = end - 0x10;
+        // SAFETY: all writes lie inside the committed first page.
+        unsafe {
+            (rcx_at as *mut u64).write(0xaa);
+            ((rcx_at + 0x58) as *mut u64).write(0xbb);
+            ((rcx_at + 0x60) as *mut u64).write(target_at as u64);
+        }
+        let lines = nvwgf_rcx(rcx_at);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].contains("+0x00: 0xaa "), "{lines:?}");
+        assert!(lines[1].ends_with(&format!(" 0xbb {target_at:#x} - - -")), "{lines:?}");
+        assert!(lines[2].ends_with(&format!("+0x00: 0xbb {target_at:#x} - - - - - -")), "{lines:?}");
+        assert!(lines[3].ends_with("+0x40: - - - - - - - -"), "{lines:?}");
+        // When [rcx+0x60] itself lies in the uncommitted page, only the rcx lines are emitted.
+        let lines = nvwgf_rcx(end - 0x58);
+        assert_eq!(lines.len(), 2, "{lines:?}");
         // SAFETY: release the entire reservation.
         assert_ne!(unsafe { VirtualFree(pages, 0, MEM_RELEASE) }, 0);
     }

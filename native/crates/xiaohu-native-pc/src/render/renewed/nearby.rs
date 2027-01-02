@@ -259,11 +259,22 @@ fn launch(
 
 /// The program with its views at registers, compiled here.
 fn ours() -> Option<Vec<u8>> {
+    ours_with("")
+}
+
+/// The one that stands in for it with the part `young_light` (`render/young_light.rs`).
+fn ours_young() -> Option<Vec<u8>> {
+    ours_with("#define XIAOHU_NATIVE_YOUNG_LIGHT\n")
+}
+
+fn ours_with(word: &str) -> Option<Vec<u8>> {
     let shared = include_str!("../../../../../shaders/replace/view_heap_layout.hlsli");
     let nearby = include_str!("../../../../../shaders/replace/light_nearby.hlsli");
     let program = include_str!("../../../../../shaders/replace/34fb51b8a0312e82.compute.hlsl");
+    let young = include_str!("../../../../../shaders/replace/light_young.hlsli");
     let program = program.replace("#include \"view_heap_layout.hlsli\"", shared).replace("#include \"light_nearby.hlsli\"", nearby);
-    compiled("cs_6_6", &format!("#define XIAOHU_NATIVE_PACK_TABLES\n{program}"))
+    let program = program.replace("#include \"light_young.hlsli\"", young);
+    compiled("cs_6_6", &format!("#define XIAOHU_NATIVE_PACK_TABLES\n{word}{program}"))
 }
 
 const SIZE: [u32; 2] = [64, 32];
@@ -348,6 +359,156 @@ fn where_none_is_near_this_frames_light_is_evened_out() {
     let said = s.run(&gpu, &code, 1).0;
     about(s.says(&said, [20, 8]), 0.0, 1, "leaves");
     about(s.says(&said, [22, 8]), 16.0, 1, "what is among them");
+}
+
+/// The grain of a light of few rays: one of five numbers from 0 to 1, by place and frame.
+fn grain(x: u32, y: u32, frame: u32) -> f32 {
+    let h = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77) ^ frame.wrapping_mul(0xC2B2_AE3D);
+    let h = (h ^ h >> 15).wrapping_mul(0x2C1B_3C6D);
+    ((h ^ h >> 13) % 5) as f32 / 4.0
+}
+
+/// How far lights lie from their mean, as a rule.
+fn rough(lights: impl Iterator<Item = f32>) -> f32 {
+    let all: Vec<f32> = lights.collect();
+    let mean = all.iter().sum::<f32>() / all.len() as f32;
+    (all.iter().map(|l| (l - mean).powi(2)).sum::<f32>() / all.len() as f32).sqrt()
+}
+
+/// What is well inside the picture.
+fn middle() -> impl Iterator<Item = [u32; 2]> {
+    (8..24).flat_map(|y| (8..56).map(move |x| [x, y]))
+}
+
+/// A direction as this frame's and the last one's pictures hold it (one that looks the way the camera's depth grows).
+fn facing([x, y, z]: [f32; 3]) -> ([u32; 3], [u32; 2]) {
+    let all = x.abs() + y.abs() + z.abs();
+    let [x, y] = [x / all, y / all];
+    let [low, high] = [x, y].map(|v| ((v + 1.0) * 2047.5).round() as u32);
+    let bits = low | high << 12;
+    ([bits & 255, bits >> 8 & 255, bits >> 16].map(|b| ((b as f32 + 0.25) / 255.0).to_bits()), [x, y].map(|v| (v * 0.5 + 0.5).to_bits()))
+}
+
+/// A light of six frames or fewer shows the few rays of each, and the title's way evens out none but the very first; one that is older is left as it is.
+#[test]
+fn a_young_light_is_evened_out_and_an_older_one_is_not() {
+    let (Some(gpu), Some(code), Some(packs)) = (Gpu::get(), ours_young(), ours()) else { return };
+    for kind in [OTHER, 1, 2] {
+        // (How much of the grain is left at the most. This frame's light counts for one part in so many frames.)
+        for (frames, left) in [(1, 0.25), (2, 0.25), (3, 0.4), (4, 0.4), (5, 0.55), (6, 0.8)] {
+            // (Of no frames so far: what a frame at rest leaves where it found nothing, `render/gather_rest.rs`.)
+            let s = Scene::of(SIZE, |x, y| Now { kind, light: grain(x, y, 0), ..NOW }, |_, _| Before { kind, light: 0.5, frames: frames - 1, ..BEFORE });
+            let raw = rough(middle().map(|[x, y]| grain(x, y, 0))) / frames as f32;
+            let [young, old] = [&code, &packs].map(|code| s.run(&gpu, code, 1).0);
+            assert_eq!(s.says(&young, [20, 10]).1, frames, "kind {kind}");
+            let of = |said: &[Vec<u32>]| rough(middle().map(|at| s.says(said, at).0));
+            assert!(of(&young) < left * raw, "kind {kind}, {frames} frames: {} of {raw}", of(&young));
+            assert!(of(&old) > 0.98 * raw, "kind {kind}, {frames} frames: the pack's shows them as they are, {} of {raw}", of(&old));
+        }
+        for frames in [7, 8, 14] {
+            let s = Scene::of(SIZE, |x, y| Now { kind, light: grain(x, y, 0), ..NOW }, |_, _| Before { kind, light: 0.5, frames: frames - 1, ..BEFORE });
+            let [young, old] = [&code, &packs].map(|code| s.run(&gpu, code, 1).0);
+            for at in middle() {
+                assert!((s.says(&young, at).0 - s.says(&old, at).0).abs() < 1.0e-5, "kind {kind}, {frames} frames at {at:?}");
+            }
+        }
+    }
+}
+
+/// A road that one looks along: a fifth of its depth from row to row at the far end, so that by depth alone no point has anybody near above or below it.
+#[test]
+fn a_young_light_is_evened_out_on_a_road_one_looks_along() {
+    let (Some(gpu), Some(code)) = (Gpu::get(), ours_young()) else { return };
+    let away = |y: u32| 2.0 / (0.8 - 0.6 * (1.0 - (y as f32 + 0.5) / 32.0 * 2.0));
+    let (now, before) = facing([0.0, -0.6, 0.8]);
+    for frames in [1, 2] {
+        let was = |y| if frames == 1 { 1000.0 } else { away(y) };
+        let mut s = Scene::of(SIZE, |x, y| Now { away: away(y), light: grain(x, y, 0), ..NOW }, |_, y| Before { away: was(y), light: 0.5, frames: 1, ..BEFORE });
+        for i in 0..(SIZE[0] * SIZE[1]) as usize {
+            s.put(NORMAL, i, &now);
+            s.put(PREV_NORMAL, i, &before);
+        }
+        let said = s.run(&gpu, &code, 1).0;
+        let (got, raw) = (rough(middle().map(|at| s.says(&said, at).0)), rough(middle().map(|[x, y]| grain(x, y, 0))) / frames as f32);
+        assert!(s.says(&said, [20, 10]).1 == frames && got < 0.25 * raw, "{frames} frames: {got} of {raw}");
+    }
+}
+
+/// What is thin keeps its light, and gives none to what is behind it or beside it.
+#[test]
+fn a_young_light_stays_on_its_own_side() {
+    let (Some(gpu), Some(code)) = (Gpu::get(), ours_young()) else { return };
+    for frames in [1, 2, 4, 6] {
+        // Posts one point wide before a road.
+        let post = |x: u32| x % 8 == 4;
+        let (away, light) = (|x| if post(x) { 9.0 } else { 10.0 }, |x| if post(x) { 0.1 } else { 0.8 });
+        let was = |x, _| Before { away: away(x), light: light(x), frames: frames - 1, ..BEFORE };
+        let s = Scene::of(SIZE, |x, _| Now { away: away(x), light: light(x), ..NOW }, was);
+        let said = s.run(&gpu, &code, 1).0;
+        for at in middle() {
+            about(s.says(&said, at), light(at[0]), frames, "posts");
+        }
+        // The side of a kerb, three points high, as far away as the road beside it and facing another way.
+        let side = |y: u32| (14..17).contains(&y);
+        let light = |y| if side(y) { 0.1 } else { 0.8 };
+        let mut s = Scene::of(SIZE, |_, y| Now { light: light(y), ..NOW }, |_, y| Before { light: light(y), frames: frames - 1, ..BEFORE });
+        let (now, before) = facing([1.0, 0.0, 0.0]);
+        for i in (0..SIZE[0] * SIZE[1]).filter(|i| side(i / SIZE[0])) {
+            s.put(NORMAL, i as usize, &now);
+            s.put(PREV_NORMAL, i as usize, &before);
+        }
+        let said = s.run(&gpu, &code, 1).0;
+        for at in middle() {
+            about(s.says(&said, at), light(at[1]), frames, "a kerb");
+        }
+    }
+}
+
+/// Where every other point has no light of this frame, what lay in its memory stays there, at any age and at the picture's edge too.
+#[test]
+fn a_young_light_takes_nothing_from_points_left_out() {
+    let (Some(gpu), Some(code)) = (Gpu::get(), ours_young()) else { return };
+    for frames in 1..8 {
+        let s = left_out(|_, _| Now { light: 0.5, ..NOW }, |_, _| Before { light: 0.5, frames: frames - 1, ..BEFORE });
+        let said = s.run(&gpu, &code, 1).0;
+        for [x, y] in (0..SIZE[1]).flat_map(|y| (0..SIZE[0]).map(move |x| [x, y])) {
+            let light = s.says(&said, [x, y]).0;
+            assert!((light - 0.5).abs() < 0.002, "{frames} frames, {x} {y}: {light}");
+        }
+    }
+}
+
+/// Something dark drives over a road, frame by frame, each with what the one before wrote: the road behind it is as bright as the rest of it, in every column
+/// (no ring), and smoother than the pack's.
+#[test]
+fn the_road_behind_what_drives_is_even() {
+    let (Some(gpu), Some(code), Some(packs)) = (Gpu::get(), ours_young(), ours()) else { return };
+    let size = [96u32, 64];
+    for halves in [false, true] {
+        let roughest = [&code, &packs].map(|code| {
+            let mut before: Option<Vec<Vec<u32>>> = None;
+            let mut roughest = 0.0f32;
+            for frame in 0..16 {
+                let car = |x: u32| (4 + 4 * frame..28 + 4 * frame).contains(&x);
+                let now = |x, y| if car(x) { Now { away: 7.0, light: 0.02, ..NOW } } else { Now { light: 0.6 + 0.4 * grain(x, y, frame), ..NOW } };
+                let mut s = Scene::of(size, now, |_, _| Before { away: 100.0, ..BEFORE });
+                s.halves = halves;
+                for (reads, wrote) in before.iter().flat_map(|w| [(PREV_LIGHT, SAYS_LIGHT), (PREV_DEPTH, 2), (PREV_NORMAL, 3), (PREV_META, SAYS_META)].map(|(r, n)| (r, &w[n]))) {
+                    s.read[reads].clone_from(wrote);
+                }
+                let said = s.run(&gpu, code, 1).0;
+                for x in (8..4 + 4 * frame).filter(|_| frame > 7) {
+                    let column = || (0..size[1] - 1).map(|y| s.says(&said, [x, y]).0);
+                    let mean = column().sum::<f32>() / (size[1] - 1) as f32;
+                    assert!((mean - 0.8).abs() < 0.04, "halves {halves}, frame {frame}, column {x}: {mean}");
+                    roughest = roughest.max(rough(column()));
+                }
+                before = Some(said);
+            }
+            roughest
+        });
+        assert!(roughest[0] < 0.8 * roughest[1], "halves {halves}: {roughest:?}");
+    }
 }
 
 /// A scene whose points with an odd sum hold what lay in the memory before: very bright.

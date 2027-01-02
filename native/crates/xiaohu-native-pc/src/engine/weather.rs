@@ -10,9 +10,17 @@
 //! at runtime from the title's own loaded in-memory `SetEntry` / `CycleEntry` /
 //! `DayPattern` tables — no title data tables or asset strings are embedded.
 //!
-//! Opt-in: the fixes are installed only when `XIAOHU_NATIVE_WEATHER_FIX=1` and this
-//! build has a weather hook table (`xiaohu_native_game::hooks::Hooks::weather`). They
-//! are not installed, and no state of theirs is armed, otherwise.
+//! On by itself since 2 Jan 2027 ([`Mode::Careful`]; `XIAOHU_NATIVE_WEATHER_FIX=0`: not installed, and no state
+//! of theirs is armed), for a player's world stayed grey: a script's dull sky that nobody let go. By itself it
+//! does one thing: a weather that began while a mission ran, and still stands after three minutes of free roam, is
+//! let go, by the title's own function for that. Nothing else of the title's is changed: of the eleven places one
+//! is hooked, the one the rain's watch (`rain.rs`) has in every game already. What began in free roam stays: a
+//! storm of the story's, a mod's weather, and what our own tools set can't be told from a stuck one there.
+//! (A save keeps no lock: `weather_clock_save` writes the clock, the season and how far the cycle is shifted.)
+//!
+//! `=1` is the whole of the community's fix, as before, in missions too: all eleven places, every lock in free
+//! roam after two minutes, the season by the story. Where the player chose every weather in turn ("Varied",
+//! `weathers.rs`) there is a mend by `=1` alone.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -28,6 +36,57 @@ const POST_SAVE_GRACE_SEC: f32 = 30.0;
 const FREEROAM_TIMEOUT_SEC: f32 = 120.0;
 const RECENT_WINDOW: Duration = Duration::from_secs(600);
 const CLOCK_RUNNING_WINDOW: Duration = Duration::from_secs(5);
+/// By itself: so long (running, in free roam, in one piece) a weather stays that a mission left. A pause between two parts of a mission is not to count as its end.
+const LEFT_BY_MISSION_SEC: f32 = 180.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Off,
+    /// By itself: see the head.
+    Careful,
+    Whole,
+}
+
+/// Whose a lock of the weather is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Owner {
+    /// It began while the title's own flag said that a mission runs.
+    Mission,
+    /// Photo Mode, a scene or the bench set it.
+    Ours,
+    #[default]
+    Unknown,
+}
+
+/// How long a lock stays in free roam, and why it goes then. Nothing: it stays.
+fn patience(mode: Mode, from: Owner, recent_mission: bool, recent_save: bool) -> Option<(f32, &'static str)> {
+    match (mode, from) {
+        (Mode::Off, _) | (_, Owner::Ours) => None,
+        (Mode::Careful, Owner::Mission) => Some((LEFT_BY_MISSION_SEC, "a mission left it")),
+        (Mode::Careful, Owner::Unknown) => None,
+        (Mode::Whole, _) if recent_mission => Some((POST_MISSION_GRACE_SEC, "post-mission grace elapsed")),
+        (Mode::Whole, _) if recent_save => Some((POST_SAVE_GRACE_SEC, "post-save grace elapsed")),
+        (Mode::Whole, _) => Some((FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed")),
+    }
+}
+
+/// The next lock is this one's, whatever else is known (0: nothing said, else [`Owner`] by its place behind it).
+static SAID: AtomicU32 = AtomicU32::new(0);
+
+/// One of our own tools sets a weather: it stays until that tool sets another.
+pub(crate) fn set_by_us() {
+    SAID.store(1 + Owner::Ours as u32, Ordering::Release);
+}
+
+/// For a test of this (the scene's word `stuck`): the weather that was set just now is as a mission left it, or as a script in free roam set it.
+pub(crate) fn as_if_left(by_a_mission: bool) {
+    let from = if by_a_mission { Owner::Mission } else { Owner::Unknown };
+    SAID.store(1 + from as u32, Ordering::Release);
+}
+
+fn said() -> Option<Owner> {
+    [Owner::Mission, Owner::Ours, Owner::Unknown].into_iter().find(|&from| SAID.load(Ordering::Acquire) == 1 + from as u32)
+}
 
 struct At {
     w: Weather,
@@ -84,6 +143,36 @@ struct WatchdogState {
     lock_accum_sec: f32,
     tracked_lock_type: i32,
     tracked_frozen: u8,
+    /// The lock there is, in a mission too: its type (-1: the weather only stands still), and whose it is.
+    lock: Option<(i32, Owner)>,
+    /// The type that comes in slowly, to stay, and began to while a mission ran.
+    coming: Option<i32>,
+    /// It was let go once already and is still there.
+    tried: bool,
+}
+
+impl WatchdogState {
+    /// Notes the lock there is in this frame (`coming`: the type that comes in slowly and will be one), and says whose it is: a mission's if the title's flag
+    /// for one was up when it began, or began to come.
+    fn owner(&mut self, lock: Option<i32>, coming: Option<i32>, in_mission: bool, said: Option<Owner>) -> Owner {
+        // (What began to come in a mission is that one's until it is there, or something else comes.)
+        let came = self.coming;
+        self.coming = coming.filter(|_| in_mission || came == coming);
+        let Some(force) = lock else {
+            (self.lock, self.tried) = (None, false);
+            return Owner::Unknown;
+        };
+        let from = match (said, self.lock) {
+            (Some(said), _) => said,
+            (None, Some((was, from))) if was == force => from,
+            (None, _) if in_mission || came == Some(force) => Owner::Mission,
+            (None, _) => Owner::Unknown,
+        };
+        if self.lock != Some((force, from)) {
+            (self.lock, self.tried) = (Some((force, from)), false);
+        }
+        from
+    }
 }
 
 impl Default for WatchdogState {
@@ -100,6 +189,9 @@ impl Default for WatchdogState {
             lock_accum_sec: 0.0,
             tracked_lock_type: -2,
             tracked_frozen: 0,
+            lock: None,
+            coming: None,
+            tried: false,
         }
     }
 }
@@ -867,6 +959,35 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     ret
 }
 
+/// By itself a weather is let go as the title's scripts do it, by the function behind `CLEAR_WEATHER_TYPE_PERSIST`: where the season has that kind the cycle goes
+/// on from there, else another comes in slowly. (At its end the title can find itself without a place for that one, and the old lock stands: then, `again`,
+/// without the slow way.) Nothing here runs while a mission's flag is up.
+unsafe fn let_go_as_the_title_does(t: &At, again: bool, reason: &str) {
+    unsafe {
+        t.lock_mutex();
+        let g = &t.w.globals;
+        let (force, frozen) = (get::<i32>(t.g(g.force_type_idx)), get::<u8>(t.g(g.freeze_weather)));
+        put::<u8>(t.g(g.freeze_weather), 0);
+        if force >= 0 && !again {
+            let clear: extern "system" fn() = std::mem::transmute(t.f(t.w.clear_weather_persist.rva));
+            clear();
+        } else if force >= 0 {
+            t.clear_forced_weather();
+        }
+        let how = if force < 0 {
+            "it only stood still"
+        } else if again {
+            "at once, for the slow way did not end it"
+        } else if get::<i32>(t.g(g.force_type_idx)) < 0 {
+            "the season has this kind, and the cycle goes on from it"
+        } else {
+            "the season does not have this kind, and another comes slowly"
+        };
+        t.unlock_mutex();
+        tracing::info!("weather: released orphaned lock (force=#{force}, frozen={frozen}) — {reason}; {how} (XIAOHU_NATIVE_WEATHER_FIX=0: never)");
+    }
+}
+
 unsafe fn release_weather_lock_on_game_thread(t: &At, reason: &str) {
     unsafe {
         t.lock_mutex();
@@ -887,7 +1008,7 @@ unsafe fn release_weather_lock_on_game_thread(t: &At, reason: &str) {
             }
         }
         t.unlock_mutex();
-        tracing::info!("weather: released orphaned lock (force=#{old_force}, frozen={old_freeze}) — {reason}");
+        tracing::info!("weather: released orphaned lock (force=#{old_force}, frozen={old_freeze}) — {reason} (XIAOHU_NATIVE_WEATHER_FIX=0: never)");
     }
 }
 
@@ -926,12 +1047,13 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
 /// (free-roam orphaned-lock watchdog).
 extern "system" fn hook_update_dynamic() {
     let t = at();
+    let whole = mode() == Mode::Whole;
 
     // Fix 3b: Clear expired or mismatched hold timer before dynamic evaluation.
     unsafe {
         let g = &t.w.globals;
         let hold = get::<i32>(t.g(g.hold_until_epoch_sec));
-        if hold > 0 {
+        if whole && hold > 0 {
             let clk = get::<DateTime>(t.g(g.clock));
             if clock_is_valid(&clk) {
                 let mut shifted = clk;
@@ -966,7 +1088,9 @@ extern "system" fn hook_update_dynamic() {
         }
 
         // Prime the runtime `DayPattern` map once tables are populated.
-        let _ = ensure_season_map(t);
+        if whole {
+            let _ = ensure_season_map(t);
+        }
 
         let now = Instant::now();
         let on_mission = get::<u8>(t.g(g.on_mission_flag));
@@ -982,12 +1106,13 @@ extern "system" fn hook_update_dynamic() {
         let cur_ci = get::<u32>(t.g(g.active_cycle_idx));
         let cur_si = get::<u32>(t.g(g.active_season_idx));
         let cur_rank = (cur_ci * 2 + cur_si) as i32;
-        let story_min_rank = query_story_min_rank(t);
+        let story_min_rank = if whole { query_story_min_rank(t) } else { 0 };
 
         let release_in_flight = rel_pending != 0 || (over_type != -1 && pers_after == 0);
         let script_trans_active = script_prev != -1 && script_next != -1;
 
         let mut release_reason: Option<&'static str> = None;
+        let mut again = false;
         let mut sync_target: Option<i32> = None;
 
         if let Ok(mut wd) = watchdog().lock() {
@@ -1023,8 +1148,9 @@ extern "system" fn hook_update_dynamic() {
                 wd.last_story_rank = story_min_rank;
             }
 
-            // Fix 6: Monotonic season reconciliation (never demotes subseasons).
-            if PENDING_SEASON_SYNC.load(Ordering::Acquire) {
+            // Fix 6: Monotonic season reconciliation (never demotes subseasons). Not by itself: a
+            // season that lags behind the story is no stuck weather.
+            if whole && PENDING_SEASON_SYNC.load(Ordering::Acquire) {
                 if story_min_rank <= cur_rank {
                     PENDING_SEASON_SYNC.store(false, Ordering::Release);
                 } else if on_mission == 0
@@ -1041,6 +1167,13 @@ extern "system" fn hook_update_dynamic() {
 
             // Fix 7: Free-roam orphaned-lock / freeze watchdog.
             let has_lock = force_type >= 0 || frozen != 0;
+            let said = if has_lock { said() } else { None };
+            if said.is_some() {
+                SAID.store(0, Ordering::Release);
+            }
+            // (By the mission's flag alone: a mood of a place, a preset, is no mission.)
+            let coming = (over_type != -1 && pers_after == 1).then_some(over_type);
+            let from = wd.owner(has_lock.then_some(force_type), coming, on_mission != 0, said);
             let in_freeroam =
                 on_mission == 0 && active_presets == 0 && !release_in_flight && !script_trans_active;
             if has_lock && in_freeroam {
@@ -1055,14 +1188,7 @@ extern "system" fn hook_update_dynamic() {
                 let recent_save = wd
                     .last_save_at
                     .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
-                let (target_sec, why) = if recent_mission {
-                    (POST_MISSION_GRACE_SEC, "post-mission grace elapsed")
-                } else if recent_save {
-                    (POST_SAVE_GRACE_SEC, "post-save grace elapsed")
-                } else {
-                    (FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed")
-                };
-                if clock_running {
+                if clock_running && let Some((target_sec, why)) = patience(mode(), from, recent_mission, recent_save) {
                     wd.lock_accum_sec += elapsed_sec;
                     if wd.lock_accum_sec >= target_sec {
                         wd.lock_accum_sec = 0.0;
@@ -1070,6 +1196,7 @@ extern "system" fn hook_update_dynamic() {
                         wd.tracked_frozen = 0;
                         wd.mission_ended_at = None;
                         release_reason = Some(why);
+                        again = std::mem::replace(&mut wd.tried, true);
                     }
                 }
             } else {
@@ -1082,8 +1209,10 @@ extern "system" fn hook_update_dynamic() {
         if let Some(target_rank) = sync_target {
             sync_season_on_game_thread(t, target_rank);
         }
-        if let Some(why) = release_reason {
-            release_weather_lock_on_game_thread(t, why);
+        match release_reason {
+            Some(why) if whole => release_weather_lock_on_game_thread(t, why),
+            Some(why) => let_go_as_the_title_does(t, again, why),
+            None => {}
         }
     }
 }
@@ -1092,27 +1221,42 @@ extern "system" fn hook_update_dynamic() {
 // Installation
 // ---------------------------------------------------------------------------
 
-/// Whether `XIAOHU_NATIVE_WEATHER_FIX` asks for the fixes: opt-in, only when it is `1`.
-///
-/// The fixes patch a module of the title in memory and arm a season sync and a
-/// watchdog of their own, so they stay off until the user asks for them.
-fn parse_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+/// What `XIAOHU_NATIVE_WEATHER_FIX` says (`1`: whole, `0` and its like: off), and without a word the careful form, but where
+/// the player chose every weather in turn (`varied`), which changes the same places of the title's.
+fn mode_of(value: Option<&str>, varied: bool) -> Mode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Mode::Whole,
+        Some("0" | "off" | "false" | "no") => Mode::Off,
+        _ if varied => Mode::Off,
+        _ => Mode::Careful,
+    }
+}
+
+/// Which of the places are hooked.
+fn is_placed(whole: bool, name: &str) -> bool {
+    whole || name == "update_dynamic"
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let varied = crate::settings::wanted(xiaohu_native_game::settings::Target::WeatherLook) == Some(2.0);
+        mode_of(std::env::var("XIAOHU_NATIVE_WEATHER_FIX").ok().as_deref(), varied)
+    })
 }
 
 pub(super) fn asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_enabled(std::env::var("XIAOHU_NATIVE_WEATHER_FIX").ok().as_deref()))
+    mode() != Mode::Off
 }
 
-/// Atomically places the 1 byte patch + 10 detours; if ANY site fails to patch
+/// Atomically places the 1 byte patch (if there is one) + the detours (ten, or by itself one); if ANY site fails to patch
 /// or detour, rolls back every previously placed site and clears its original
 /// trampoline pointer so the title is never left half-patched (review fix on
 /// NOTICE#02 PR #3715).
 fn install_all_atomic<FPatch, FDetour, FRestore>(
-    w: Weather,
+    patch: Option<xiaohu_native_game::hooks::Load>,
     base: usize,
-    detours: &[(&str, Function, usize, &AtomicUsize); 10],
+    detours: &[(&str, Function, usize, &AtomicUsize)],
     mut apply_patch: FPatch,
     mut apply_detour: FDetour,
     mut restore_bytes: FRestore,
@@ -1123,9 +1267,10 @@ where
     FRestore: FnMut(usize, &[u8]),
 {
     // Fix 1: 3-byte surgical patch (`mov r8b, 1` -> `mov r8b, bl`).
-    let p = w.overtime_persist_patch;
-    apply_patch(base + p.rva, p.old, p.new)
-        .map_err(|e| format!("overtime persist patch at title+{:#x} failed: {e}", p.rva))?;
+    if let Some(p) = patch {
+        apply_patch(base + p.rva, p.old, p.new)
+            .map_err(|e| format!("overtime persist patch at title+{:#x} failed: {e}", p.rva))?;
+    }
 
     let mut placed_detours: Vec<(usize, &'static [u8], &AtomicUsize)> = Vec::with_capacity(detours.len());
     for &(name, f, hook, original) in detours {
@@ -1135,13 +1280,15 @@ where
                 restore_bytes(addr, orig_bytes);
                 orig_tramp.store(0, Ordering::Release);
             }
-            restore_bytes(base + p.rva, p.old);
+            if let Some(p) = patch {
+                restore_bytes(base + p.rva, p.old);
+            }
             return Err(format!("{name} at title+{:#x} not detoured: {e}; rolled back all weather hooks", f.rva));
         }
         placed_detours.push((base + f.rva, f.entry, original));
     }
 
-    Ok(1 + placed_detours.len())
+    Ok(usize::from(patch.is_some()) + placed_detours.len())
 }
 
 /// Restores original instructions over a patched/detoured site during rollback.
@@ -1162,7 +1309,7 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
 /// Call before the title runs.
 pub(super) fn install(base: usize) {
     if !asked() {
-        tracing::debug!("weather: not installed (XIAOHU_NATIVE_WEATHER_FIX=1 installs the fixes)");
+        tracing::info!("weather: a stuck one stays (XIAOHU_NATIVE_WEATHER_FIX=0, or every weather in turn is chosen)");
         return;
     }
     let Some(w) = xiaohu_native_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.weather) else {
@@ -1264,11 +1411,14 @@ pub(super) fn install(base: usize) {
         ),
     ];
 
+    // (By itself only the title's update of the weather is watched, and no code of its own is another.)
+    let whole = mode() == Mode::Whole;
+    let detours: Vec<_> = detours.into_iter().filter(|&(name, ..)| is_placed(whole, name)).collect();
     match install_all_atomic(
-        w,
+        whole.then_some(w.overtime_persist_patch),
         base,
         &detours,
-        // SAFETY: all 11 sites were verified above before any title thread runs.
+        // SAFETY: all eleven sites were verified above before any title thread runs.
         |addr, old, new| unsafe { xiaohu_native_loader::patch(addr, old, new) }.map_err(|e| e.to_string()),
         |addr, entry, rip_rel, hook, orig| {
             unsafe { xiaohu_native_loader::detour(addr, entry, rip_rel, hook, orig) }.map_err(|e| e.to_string())
@@ -1278,7 +1428,7 @@ pub(super) fn install(base: usize) {
         Ok(placed) => {
             // Publish `AT` ONLY after all 11 hooks succeed atomically.
             let _ = AT.set(At { w, base });
-            tracing::info!("weather: dynamic weather & season fixes installed ({placed}/11 hooks)");
+            tracing::info!("weather: dynamic weather & season fixes installed ({placed} of 11 places, {:?}; XIAOHU_NATIVE_WEATHER_FIX=0: not)", mode());
         }
         Err(why) => {
             tracing::warn!("weather: {why}; weather fix left disabled");
@@ -1288,19 +1438,111 @@ pub(super) fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AT, AtomicUsize, Ordering, install_all_atomic, parse_enabled};
+    use super::{AT, AtomicUsize, Mode, Ordering, Owner, WatchdogState, install_all_atomic, is_placed, mode_of, patience};
 
-    /// The fixes are opt-in: unset, and everything but `1`, leaves the title
-    /// exactly as it is.
+    /// It is there by itself, in its careful form, and a word turns it off or brings the whole of it. Who chose every weather in turn
+    /// has that, unless they say `1`.
     #[test]
-    fn weather_fix_is_opt_in() {
-        assert!(!parse_enabled(None));
-        assert!(!parse_enabled(Some("")));
-        assert!(!parse_enabled(Some("0")));
-        assert!(!parse_enabled(Some("off")));
-        assert!(!parse_enabled(Some("true")));
-        assert!(parse_enabled(Some("1")));
-        assert!(parse_enabled(Some(" 1 ")));
+    fn the_mend_is_there_by_itself_and_goes_with_a_word() {
+        for (said, varied, mode) in [
+            (None, false, Mode::Careful),
+            (Some(""), false, Mode::Careful),
+            (Some("perhaps"), false, Mode::Careful),
+            (Some("0"), false, Mode::Off),
+            (Some(" OFF "), false, Mode::Off),
+            (Some("1"), false, Mode::Whole),
+            (Some(" 1 "), true, Mode::Whole),
+            (None, true, Mode::Off),
+        ] {
+            assert_eq!(mode_of(said, varied), mode, "{said:?} {varied}");
+        }
+    }
+
+    /// By itself one place is hooked and the title's code is its own everywhere else: in missions nothing is another.
+    #[test]
+    fn by_itself_all_but_the_letting_go_is_the_titles() {
+        let w = xiaohu_native_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.weather).expect("weather hook table");
+        let origs: [AtomicUsize; 10] = std::array::from_fn(|_| AtomicUsize::new(0));
+        let all = [
+            ("clear_weather_persist", w.clear_weather_persist, 1, &origs[0]),
+            ("reset_weather_overrides", w.reset_weather_overrides, 2, &origs[1]),
+            ("find_weather_in_season", w.find_weather_in_season, 3, &origs[2]),
+            ("handoff_to_dynamic", w.handoff_to_dynamic, 4, &origs[3]),
+            ("eval_offset_hours", w.eval_offset_hours, 5, &origs[4]),
+            ("get_prev_day_pattern", w.get_prev_day_pattern, 6, &origs[5]),
+            ("update_dynamic", w.update_dynamic, 7, &origs[6]),
+            ("update_overtime", w.update_overtime, 8, &origs[7]),
+            ("weather_clock_save", w.weather_clock_save, 9, &origs[8]),
+            ("weather_clock_load", w.weather_clock_load, 10, &origs[9]),
+        ];
+        for (whole, patches, hooks) in [(false, 0, vec![w.update_dynamic.rva]), (true, 1, all.iter().map(|d| d.1.rva).collect())] {
+            let detours: Vec<_> = all.into_iter().filter(|&(name, ..)| is_placed(whole, name)).collect();
+            let (mut patched, mut hooked) = (0, Vec::new());
+            let placed = install_all_atomic(
+                whole.then_some(w.overtime_persist_patch),
+                0,
+                &detours,
+                |_, _, _| {
+                    patched += 1;
+                    Ok(())
+                },
+                |at, _, _, _, _| {
+                    hooked.push(at);
+                    Ok(())
+                },
+                |_, _| {},
+            );
+            assert_eq!((placed, patched, hooked), (Ok(patches + hooks.len()), patches, hooks.clone()));
+        }
+    }
+
+    /// By itself only what a mission left goes; with the whole fix everything does, but for what we set ourselves.
+    #[test]
+    fn a_weather_that_belongs_there_stays() {
+        let stays = |mode, from| patience(mode, from, false, false).is_none();
+        assert_eq!(patience(Mode::Careful, Owner::Mission, true, true).map(|(seconds, _)| seconds), Some(180.0), "three minutes, however lately the mission ended");
+        assert!(stays(Mode::Careful, Owner::Unknown) && stays(Mode::Careful, Owner::Ours));
+        // (A mission or a save a while ago says nothing of a storm that a script began since.)
+        assert!(patience(Mode::Careful, Owner::Unknown, true, true).is_none());
+        assert!(!stays(Mode::Whole, Owner::Unknown) && stays(Mode::Whole, Owner::Ours));
+        assert!([Owner::Mission, Owner::Unknown].into_iter().all(|from| stays(Mode::Off, from)));
+    }
+
+    /// Frame by frame: a mission sets a dull sky and ends; a script in free roam sets a storm; then Photo Mode sets one.
+    #[test]
+    fn a_lock_is_the_missions_in_which_it_began() {
+        let mut wd = WatchdogState::default();
+        assert_eq!(wd.owner(Some(4), None, true, None), Owner::Mission);
+        assert_eq!(wd.owner(Some(4), None, false, None), Owner::Mission, "the same one, after the mission");
+        // It is let go the title's way, and stands there still: the next time without that.
+        assert!(!std::mem::replace(&mut wd.tried, true));
+        assert_eq!(wd.owner(Some(4), None, false, None), Owner::Mission);
+        assert!(wd.tried);
+        assert_eq!(wd.owner(None, None, false, None), Owner::Unknown);
+        assert!(!wd.tried, "gone, and the next one is a new one");
+        assert_eq!(wd.owner(Some(10), None, false, None), Owner::Unknown, "a storm in free roam");
+        // A mission that begins under it does not make it its own; one it sets itself is.
+        assert_eq!(wd.owner(Some(10), None, true, None), Owner::Unknown);
+        assert_eq!(wd.owner(Some(11), None, true, None), Owner::Mission);
+        assert_eq!(wd.owner(Some(2), None, false, Some(Owner::Ours)), Owner::Ours);
+        assert_eq!(wd.owner(Some(2), None, false, None), Owner::Ours);
+    }
+
+    /// A mission's weather comes in slowly, and the mission ends before it is there. One that comes in free roam is nobody's.
+    #[test]
+    fn a_weather_that_was_on_its_way_when_the_mission_ended_is_the_missions() {
+        let mut wd = WatchdogState::default();
+        wd.owner(None, Some(5), true, None);
+        wd.owner(None, Some(5), false, None);
+        assert_eq!(wd.owner(Some(5), None, false, None), Owner::Mission);
+        let mut wd = WatchdogState::default();
+        wd.owner(None, Some(5), false, None);
+        assert_eq!(wd.owner(Some(5), None, false, None), Owner::Unknown);
+        // Something else came in its place.
+        let mut wd = WatchdogState::default();
+        wd.owner(None, Some(5), true, None);
+        wd.owner(None, Some(6), false, None);
+        assert_eq!(wd.owner(Some(6), None, false, None), Owner::Unknown);
     }
 
     /// If any detour fails mid-install, every previously placed patch/detour
@@ -1329,7 +1571,7 @@ mod tests {
             std::cell::RefCell::new(std::collections::BTreeMap::new());
         let mut detour_calls = 0usize;
         let result = install_all_atomic(
-            w,
+            Some(w.overtime_persist_patch),
             0x1000_0000,
             &detours,
             |addr, _old, new| {

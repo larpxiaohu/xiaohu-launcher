@@ -758,13 +758,27 @@ function Get-TexturesAheadLocalInfo {
             try {
                 foreach ($f in [IO.Directory]::GetFiles($at)) {
                     $n = [IO.Path]::GetFileName($f)
-                    if ($n -ieq 'stop') { continue }
+                    if ($n -ieq 'stop' -or $n -ieq 'asked.bin') { continue }
                     try { $sum += (New-Object IO.FileInfo $f).Length } catch { }
                 }
             } catch { }
         }
         if ($kind -eq [bool]$Packed) { $bytes = $sum } else { $beside = $sum }
     }
+    $extra = [int64]0
+    # (Count runtime-learned world data that --delete removes; exclude archives\ notes/starter lists preserved across --delete.)
+    $worldDir = Join-Path $Folder 'world'
+    if ([IO.Directory]::Exists($worldDir)) {
+        try {
+            $di = New-Object IO.DirectoryInfo $worldDir
+            if (-not ($di.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                foreach ($f in [IO.Directory]::GetFiles($worldDir)) {
+                    try { $extra += (New-Object IO.FileInfo $f).Length } catch { }
+                }
+            }
+        } catch { }
+    }
+    $diskBytes = $bytes + $beside + $extra
     $driveRoot = ''
     try { $driveRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Folder)) } catch { }
     $free = [int64]-1
@@ -783,10 +797,26 @@ function Get-TexturesAheadLocalInfo {
         DriveRoot = $driveRoot
         Bytes     = $bytes
         Beside    = $beside
+        DiskBytes = $diskBytes
         Free      = $free
         Drive     = $drive
-        HasData   = (($bytes + $beside) -gt 0)
+        HasData   = ($diskBytes -gt 0)
     }
+}
+
+# Returns the larger of indexed --state bytes and actual on-disk bytes in the prepared-textures folder
+# (covering orphan part-*.bin files without valid .idx, unsealed tails, .idx headers, packed, and world).
+function Get-TexturesAheadShownBytes {
+    param(
+        [int64]$StateBytes = 0,
+        $LocalInfo = $null
+    )
+    $shown = [Math]::Max([int64]0, $StateBytes)
+    if ($LocalInfo) {
+        $disk = if ($LocalInfo.ContainsKey('DiskBytes')) { [int64]$LocalInfo.DiskBytes } else { [int64]$LocalInfo.Bytes + [int64]$LocalInfo.Beside }
+        if ($disk -gt $shown) { $shown = $disk }
+    }
+    return $shown
 }
 
 # Evaluates whether a start is allowed, enforcing HDD refusal and 20 GB headroom.

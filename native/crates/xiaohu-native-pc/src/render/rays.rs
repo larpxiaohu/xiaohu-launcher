@@ -35,7 +35,7 @@ use super::mapper::Mapper;
 use super::space::buffer_desc;
 use super::views::Mapped;
 use crate::d3d::err;
-use crate::engine::parts::{RAY_BUILDS_FAST, RAY_FAR_BEAT};
+use crate::engine::parts::{RAY_BUILDS_FAST, RAY_FAR_BEAT, RAY_STILL_TRACE};
 use crate::title::get;
 
 /// Addresses for structures; and for what is kept beside them, which programs reach by 32 bits.
@@ -369,6 +369,18 @@ const ROOMY: u64 = 2 * super::card::SHORT;
 thread_local! {
     /// The switch is on for this thread, with so much room on the card.
     pub(super) static TEST_ROOM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for [`RAY_STILL_TRACE`] in unit tests (`None`: follow the part).
+    pub(super) static TEST_STILL_TRACE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`RAY_STILL_TRACE`] is active just now.
+#[inline]
+pub(super) fn still_trace_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_STILL_TRACE.get() {
+        return on;
+    }
+    RAY_STILL_TRACE.on()
 }
 
 /// `XIAOHU_NATIVE_RAY_STILL_TRACED=1` (off until it is measured), beside `XIAOHU_NATIVE_RT_SMALL_FILES=1`: a structure of a file is built to be traced fast and for
@@ -395,9 +407,34 @@ fn room_for_tracing() -> Option<u64> {
     still_ones_traced().then(super::card::room)
 }
 
+/// Room on the card for [`RAY_STILL_TRACE`] file builds, if the part is active.
+fn room_for_still_trace() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(room) = TEST_ROOM.get() {
+        return still_trace_on().then_some(room);
+    }
+    still_trace_on().then(super::card::room)
+}
+
 /// Whether one with these flags is built for tracing alone, with so much `room` on the card.
 fn for_tracing_alone(flags: u32, room: u64) -> bool {
     room >= ROOMY && flags & (ALLOW_UPDATE | ALLOW_COMPACTION | MINIMIZE_MEMORY) == ALLOW_COMPACTION | MINIMIZE_MEMORY
+}
+
+/// Whether a static file structure (`of_file`, with or without compaction) drops `MINIMIZE_MEMORY` while `room` is free.
+fn file_for_tracing_alone(flags: u32, room: u64) -> bool {
+    room >= ROOMY && flags & (ALLOW_UPDATE | MINIMIZE_MEMORY) == MINIMIZE_MEMORY
+}
+
+/// Promotes a long-lived static engine BLAS (`ALLOW_COMPACTION | FAST_BUILD`, no `ALLOW_UPDATE`) to `FAST_TRACE`.
+/// Leaves TLAS (`TOP`), updatable/skinned BLASes (`ALLOW_UPDATE`), static file BLASes (`FAST_TRACE | MINIMIZE_MEMORY`),
+/// and uncompacted `FAST_BUILD` structures untouched.
+fn promote_still_flags(kind: u32, flags: u32, still_trace: bool) -> u32 {
+    if still_trace && kind == BOTTOM && flags & (ALLOW_UPDATE | ALLOW_COMPACTION | FAST_BUILD) == ALLOW_COMPACTION | FAST_BUILD {
+        (flags & !(FAST_BUILD | MINIMIZE_MEMORY)) | FAST_TRACE
+    } else {
+        flags
+    }
 }
 
 /// How far builds, and the programs of ours before them, hold up the rest of the card (`XIAOHU_NATIVE_STRUCTURE_WAITS`, a trial).
@@ -454,11 +491,16 @@ impl Inputs {
         Inputs { kind, flags, count, layout: 0, at }
     }
 
+    /// The flags for the card's builder without [`RAY_STILL_TRACE`] promotion.
+    pub(super) fn wanted_raw(&self) -> u32 {
+        let flags = self.flags & KNOWN & !PERFORM_UPDATE;
+        if self.kind == TOP { Tops::wanted().flags(flags) } else { flags }
+    }
+
     /// The flags for the card's builder. Rays go through the structures of instances many times a frame, and they are small: they are built to
     /// be traced fast, not to be built fast ([`Tops`]).
     pub(super) fn wanted(&self) -> u32 {
-        let flags = self.flags & KNOWN & !PERFORM_UPDATE;
-        if self.kind == TOP { Tops::wanted().flags(flags) } else { flags }
+        promote_still_flags(self.kind, self.wanted_raw(), still_trace_on())
     }
 
     /// The same for a structure that can be made smaller. (Not one that is brought up to date: on some cards it must not be both.)
@@ -485,9 +527,9 @@ impl Inputs {
     }
 
     /// All that the builder goes by when it says how much a structure takes: no address, but whether there is one.
-    fn shape(&self, geometries: &[Geometry], to: &mut Vec<u64>) {
+    fn shape_with(&self, flags: u32, geometries: &[Geometry], to: &mut Vec<u64>) {
         to.clear();
-        to.push(u64::from(self.kind) << 32 | u64::from(self.wanted()));
+        to.push(u64::from(self.kind) << 32 | u64::from(flags));
         to.push(if self.kind == TOP { self.count.into() } else { geometries.len() as u64 });
         for g in geometries {
             let (formats, counts) = if g.of_triangles() { (g.0[2], g.0[3]) } else { (0, g.0[1]) };
@@ -496,10 +538,10 @@ impl Inputs {
     }
 
     /// A number for all that must be the same for a structure to be brought up to date and not built anew.
-    pub(super) fn sum(&self, geometries: &[Geometry]) -> u64 {
+    pub(super) fn sum_with(&self, flags: u32, geometries: &[Geometry]) -> u64 {
         let mut sum = Sum::default();
         sum.write_u32(self.kind);
-        sum.write_u32(self.wanted());
+        sum.write_u32(flags);
         // (Instances come and go: a structure of them is always built.)
         sum.write_u32(if self.kind == TOP { 0 } else { self.count });
         for g in geometries {
@@ -507,6 +549,11 @@ impl Inputs {
             [kind, u64::from(transform != 0), formats, counts].iter().for_each(|&w| sum.write_u64(w));
         }
         sum.finish()
+    }
+
+    #[cfg(test)]
+    pub(super) fn sum(&self, geometries: &[Geometry]) -> u64 {
+        self.sum_with(self.wanted(), geometries)
     }
 }
 
@@ -1131,6 +1178,8 @@ struct Taken {
     unpacked_ibs: Vec<Option<CachedIb>>,
     /// Of each packed list of triangles it is built of: [`Geometry::packed_key`] and its bytes ([`Rays::packed_are`]).
     packed: Vec<[u64; 3]>,
+    /// Memory was sized for a static file structure without `MINIMIZE_MEMORY` (`RAY_STILL_TRACE`).
+    no_minimize: bool,
 }
 
 impl Taken {
@@ -1216,7 +1265,16 @@ pub(crate) struct Counts {
     alone: AtomicU64,
     /// Of the engine's own that are never brought up to date: built to be traced fast, to be built fast, or neither.
     pub(super) still: [AtomicU64; 3],
+    /// Static file BLASes stripped of `MINIMIZE_MEMORY`, static compacted engine BLASes promoted from `FAST_BUILD` to `FAST_TRACE`,
+    /// and promoted builds that fell back to engine flags when an earlier off-turn allocation was smaller (`RAY_STILL_TRACE`).
+    pub(super) still_trace_files: AtomicU64,
+    pub(super) still_trace_promoted: AtomicU64,
+    pub(super) still_trace_fallback: AtomicU64,
     pub(super) unpacked: AtomicU64,
+    /// Packed index buffers reused from `ib_cache` on dynamic refits without re-unpacking (`RAY_BUILDS_FAST`).
+    pub(super) ib_cached: AtomicU64,
+    /// Unpack dispatches skipped by reusing an identical unpack in the same batch (`RAY_BUILDS_FAST` / `RAY_UNPACK_ONCE`).
+    pub(super) unpacked_shared: AtomicU64,
     pub(super) triangles: AtomicU64,
     /// The buffers builds work in, one of each recorder that has built, and their bytes. They stay.
     pub(super) benches: AtomicU64,
@@ -1733,11 +1791,11 @@ impl Rays {
         };
         let pool = Field::new(device, mapper, POOL, false)?;
         let refit_cache_static = refit_cache_wanted();
-        let fast_builds = RAY_BUILDS_FAST.wanted();
+        let fast_builds = on && RAY_BUILDS_FAST.wanted();
         if fast_builds {
             RAY_BUILDS_FAST.is_there("ray-structure builds use narrow waits, shared unpacks, and cached sizes/refits");
         }
-        let ib_cache = if refit_cache_static || fast_builds {
+        let ib_cache = if on && (refit_cache_static || fast_builds) {
             tracing::info!("PC renderer: caching dynamic BLAS refit scratch and unpacked index buffers ({REFIT_CACHE}=1 or XIAOHU_NATIVE_PC_RAY_BUILDS_FAST=1)");
             Some(Field::new(device, mapper, 128 << 20, false)?)
         } else {
@@ -1967,23 +2025,28 @@ impl Rays {
 
     /// How big a structure gets.
     pub(super) fn sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
+        self.sizes_with(of, of.wanted(), geometries)
+    }
+
+    /// How big a structure gets when built with explicit `flags`.
+    pub(super) fn sizes_with(&self, of: &Inputs, flags: u32, geometries: &[Geometry]) -> [u64; 3] {
         self.counts.asked.fetch_add(1, Relaxed);
         if !self.builds {
             return [NOBODY; 3];
         }
         if !keeps_sizes() && !RAY_BUILDS_FAST.on() {
-            return self.asks(of, geometries);
+            return self.asks_with(of, flags, geometries);
         }
         thread_local! {
             static SHAPE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         SHAPE.with_borrow_mut(|shape| {
-            of.shape(geometries, shape);
+            of.shape_with(flags, geometries, shape);
             if let Some(&said) = self.answers.read().unwrap_or_else(PoisonError::into_inner).get(&shape[..]) {
                 self.counts.known.fetch_add(1, Relaxed);
                 return said;
             }
-            let said = self.asks(of, geometries);
+            let said = self.asks_with(of, flags, geometries);
             let mut answers = self.answers.write().unwrap_or_else(PoisonError::into_inner);
             if answers.len() >= ANSWERS {
                 answers.clear();
@@ -1993,12 +2056,12 @@ impl Rays {
         })
     }
 
-    /// The same from the builder.
-    fn asks(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
+    /// The same from the builder, with explicit `flags`.
+    fn asks_with(&self, of: &Inputs, flags: u32, geometries: &[Geometry]) -> [u64; 3] {
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
         let all: Vec<_> = geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])).collect();
-        ask(&self.device, &inputs(of.kind, of.wanted(), if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
+        ask(&self.device, &inputs(of.kind, flags, if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
     }
 
     /// The same for a description of the engine's. Where none are built those of geometry take nothing: that is the engine's own word for none, and it
@@ -2029,8 +2092,10 @@ impl Rays {
     /// The same for the one that goes by `address`: with the flags its memory was taken for.
     pub(super) fn of_file_at(&self, address: u64, of: Inputs) -> Inputs {
         let of = self.of_file(of);
-        let alone = self.names().alone.contains(&address.wrapping_sub(self.structures.va));
-        if alone { Inputs { flags: of.flags & !MINIMIZE_MEMORY, ..of } } else { of }
+        let at = address.wrapping_sub(self.structures.va);
+        let alone = self.names().alone.contains(&at);
+        let no_minimize = !alone && self.taken().get(&at).is_some_and(|t| t.no_minimize);
+        if alone || no_minimize { Inputs { flags: of.flags & !MINIMIZE_MEMORY, ..of } } else { of }
     }
 
     /// Memory for a structure of one of the game's files, by the description in its record: the address it goes by.
@@ -2044,21 +2109,39 @@ impl Rays {
             (of, of.geometries())
         };
         let name = if self.files_small.load(Relaxed) && of.goes_small() { self.names().free.pop() } else { None };
-        // (Not without a name: it would keep for good what it takes more.)
-        if let Some(name) = name
-            && let Some(room) = room_for_tracing()
-        {
-            if for_tracing_alone(of.flags, room) {
+        let mut strip_file = false;
+        // (Not without a name for `XIAOHU_NATIVE_RAY_STILL_TRACED`: it expects compaction. `RAY_STILL_TRACE` drops `MINIMIZE_MEMORY` directly while `ROOMY` is free.)
+        if let Some(name) = name {
+            let by_part = still_trace_on();
+            if let Some(room) = room_for_tracing().or_else(room_for_still_trace)
+                && for_tracing_alone(of.flags, room)
+            {
                 of.flags &= !MINIMIZE_MEMORY;
                 self.counts.alone.fetch_add(1, Relaxed);
+                if by_part {
+                    self.counts.still_trace_files.fetch_add(1, Relaxed);
+                }
                 self.names().alone.insert(name);
             } else {
+                // Recycled names keep their prior `alone` bit unless cleared even when `RAY_STILL_TRACE` is toggled off live (e.g. Photo Mode).
                 self.names().alone.remove(&name);
             }
+        } else if room_for_still_trace().is_some_and(|room| file_for_tracing_alone(of.flags, room)) {
+            of.flags &= !MINIMIZE_MEMORY;
+            strip_file = true;
         }
         let [bytes, ..] = self.sizes(&of, &geometries);
         // (Without a name to spare it lies where its address says, as big as it is.)
-        let Some(name) = name else { return self.take(bytes) };
+        let Some(name) = name else {
+            let va = self.take(bytes)?;
+            if strip_file {
+                if let Some(t) = self.taken().get_mut(&(va - self.structures.va)) {
+                    t.no_minimize = true;
+                }
+                self.counts.still_trace_files.fetch_add(1, Relaxed);
+            }
+            return Some(va);
+        };
         match self.structures.take(bytes) {
             Ok(place) => {
                 let id = self.counts.taken.fetch_add(1, Relaxed) + 1;
@@ -2712,6 +2795,34 @@ impl Rays {
         ready
     }
 
+    /// Checks which packed sub-geometries of `address` already have a ready unpacked 16-bit index buffer
+    /// in `ib_cache` under a single `taken` lock so refits can skip `packed_input_bytes`, `on_card`, and `bench`.
+    pub(super) fn cached_ib_hits(&self, address: u64, geometries: &[Geometry], list: u64) -> Vec<Option<u64>> {
+        let mut hits = vec![None; geometries.len()];
+        let Some(ib_cache) = self.ib_cache.as_ref() else { return hits };
+        if !self.holds(address) {
+            return hits;
+        }
+        let at = address - self.structures.va;
+        let taken = self.taken();
+        let Some(t) = taken.get(&at) else { return hits };
+        for (i, g) in geometries.iter().enumerate() {
+            let bytes = g.unpacked()[0];
+            if bytes == 0 {
+                continue;
+            }
+            let key = (g.numbers_at(), g.triangles(), g.counts().1, g.turned());
+            if let Some(Some(entry)) = t.unpacked_ibs.get(i)
+                && entry.key == key
+                && entry.bytes >= bytes
+                && (entry.ready.load(Acquire) || entry.list == list)
+            {
+                hits[i] = Some(ib_cache.va + entry.off);
+            }
+        }
+        hits
+    }
+
     /// Returns `(gpu_va, hit)` for an unpacked 16-bit index buffer belonging to `address` sub-geometry
     /// `geom_idx`. When `allow_hit` is true, `key` matches, and the recording list has been handed over
     /// to a queue ([`ran`]) — or is `list` itself — returns `(va, true)` so `Step::Triangles` can be skipped.
@@ -2738,7 +2849,11 @@ impl Rays {
         if let Some(old) = t.unpacked_ibs[geom_idx].take() {
             ib_cache.leave(old.off, old.bytes, now);
         }
-        let off = ib_cache.take(bytes).ok()?;
+        // Optional cache called under `self.taken()`: never stall 525 ms in `Field::take` or pin new 2 MiB heaps when VRAM is short.
+        if super::card::short() {
+            return None;
+        }
+        let off = ib_cache.take_now(bytes).ok()?;
         let ready = pending_ib_ready(list);
         t.unpacked_ibs[geom_idx] = Some(CachedIb { key, off, bytes, list, ready });
         Some((ib_cache.va + off, false))
@@ -3100,10 +3215,30 @@ impl Rays {
             kept => format!(" ({kept} lengths of packed triangles kept and not looked up)"),
         };
         let rested = self.beat.line();
+        let skipped_unpacks = match (n(&c.ib_cached), n(&c.unpacked_shared)) {
+            (0, 0) => String::new(),
+            (ib, 0) => format!(" ({ib} cached indices reused)"),
+            (0, shared) => format!(" ({shared} shared in batch)"),
+            (ib, shared) => format!(" ({ib} cached indices reused, {shared} shared in batch)"),
+        };
+        let still_trace = if RAY_STILL_TRACE.is_in_place()
+            || n(&c.still_trace_files) != 0
+            || n(&c.still_trace_promoted) != 0
+            || n(&c.still_trace_fallback) != 0
+        {
+            format!(
+                " (still_trace: {} files without minimize-memory, {} static fast-build->fast-trace, {} kept for room)",
+                n(&c.still_trace_files),
+                n(&c.still_trace_promoted),
+                n(&c.still_trace_fallback),
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date{lengths}{rested}, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
+            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date{lengths}{rested}, {} of instances ({} instances), {} made smaller; {} buffers unpacked{skipped_unpacks}, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked{}, {} taken, {} given back, {} without memory; {} of files copied to where they stay, {} MiB less, {} times there was no room for that{of_files}; still ones of the engine's: {} to be traced fast, {} to be built fast, {} neither; {} times one was named before it was built; at most in a frame since the last line: \
+             {} sizes asked{}, {} taken, {} given back, {} without memory; {} of files copied to where they stay, {} MiB less, {} times there was no room for that{of_files}; still ones of the engine's: {} to be traced fast, {} to be built fast, {} neither{still_trace}; {} times one was named before it was built; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
              {} times a new one of files waited for room, at most {} in a frame; \
              the builds work in {} buffers of {} MiB{small}{}{}{}",

@@ -326,7 +326,12 @@ fn take_with(s: &mut State, results: Option<String>) {
                 if let Err(e) = super::save(&offer_file(s), results.as_deref().unwrap_or_default()) {
                     tracing::warn!("settings       menu: tune my PC: the nearest settings could not be kept: {e}");
                 }
-            } else if let Err(why) = put_on(s, &planned) {
+            }
+            // (Before anything is put on: it says what the player has.)
+            let steps = steps_of(s, &found);
+            if kind != Kind::Offer
+                && let Err(why) = put_on(s, &planned)
+            {
                 done(s);
                 note_result(s, "failed", &[]);
                 let why = fmt("tune.not_saved", &[&why]);
@@ -336,7 +341,7 @@ fn take_with(s: &mut State, results: Option<String>) {
             done(s);
             note_result(s, result_word(&found, kind), &numbers_for_state(&found, planned.len()));
             let changes = changes_of(s, &planned);
-            let rows = card(&found, &changes, &around(s, &found), kind);
+            let rows = card(&found, &changes, &Around { steps, ..around(s, &found) }, kind);
             tracing::info!("settings       menu: tune my PC: {}", told(&found, kind, changes.len()));
             say(s, format!("{} {}", brief(&found, kind, changes.len()), tr("tune.card_comes")));
             opens_later(s, rows, kind);
@@ -426,6 +431,8 @@ struct Around {
     higher: Option<u32>,
     when: String,
     pc: String,
+    /// What each change brought ([`steps_of`]): rows of their own behind all others.
+    steps: Vec<(String, String)>,
 }
 
 fn around(s: &State, found: &Found) -> Around {
@@ -433,11 +440,68 @@ fn around(s: &State, found: &Found) -> Around {
     let (pc, hz) = pc(s);
     Around {
         kept: left(&labels(found.kept.iter().map(String::as_str)), &labels(found.held.iter().map(String::as_str)), sixty),
-        hand: labels(found.kept.iter().map(String::as_str).filter(|key| bench::tune::relieves(key, found.limit))),
+        hand: labels(found.kept.iter().map(String::as_str).filter(|key| bench::tune::relieves(key, found.limit, &found.known))),
         higher: goals(hz).into_iter().map(|(_, fps)| fps).filter(|&fps| fps > found.goal).min(),
         when: when(),
         pc,
+        steps: Vec::new(),
     }
+}
+
+/// The list of what each change brought, for a player who puts together a preset of their own: a row for each one that was measured, with its settings from
+/// and to, and the frames a second and the 1% low before it and with it. Asked before the run's settings are put on: what the player has is in it.
+fn steps_of(s: &State, found: &Found) -> Vec<(String, String)> {
+    let named = |[key, from, to]: &[String; 3]| {
+        let Some(opt) = s.opts.iter().find(|o| o.def.key == *key) else { return (key.clone(), format!("{from} \u{2192} {to}")) };
+        let value = |text: &str| match super::parse(opt.def, text).flatten() {
+            _ if text == bench::tune::OWN => opt.display_text(opt.wanted),
+            Some(i) => super::display_choice(opt.def.target, opt.def.choices[i].text),
+            None => text.to_owned(),
+        };
+        (menu::setting_label(opt.def).to_owned(), format!("{} \u{2192} {}", value(from), value(to)))
+    };
+    let row = |went: &bench::tune::Went| {
+        let (label, way) = step_names(&went.what.iter().map(named).collect::<Vec<_>>());
+        (label, format!("{way} \u{2022} {}", step_value(found, went)))
+    };
+    found.went.iter().map(row).collect()
+}
+
+/// The settings that were changed together, and the way they went. That stands in the row's value: a name is cut where the menu is a column, a value is
+/// broken into lines. Those that went the same way have it said once: the people and the cars.
+fn step_names(what: &[(String, String)]) -> (String, String) {
+    let mut ways: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (label, way) in what {
+        match ways.iter_mut().find(|(of, _)| *of == way.as_str()) {
+            Some((_, labels)) => labels.push(label.as_str()),
+            None => ways.push((way.as_str(), vec![label.as_str()])),
+        }
+    }
+    let names = what.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>().join(" + ");
+    let way = match &ways[..] {
+        [(way, _)] => (*way).to_owned(),
+        ways => ways.iter().map(|(way, labels)| format!("{}: {way}", labels.join(" + "))).collect::<Vec<_>>().join("; "),
+    };
+    (names, way)
+}
+
+/// What it brought. A difference that two measures of the same settings may have is no gain and no loss, and that is said before the numbers.
+fn step_value(found: &Found, went: &bench::tune::Went) -> String {
+    let ([fps, low], [fps_to, low_to]) = (went.from, went.to);
+    let (rate, slow) = (found.changes(fps, fps_to), found.low_changes(low, low_to));
+    let kept = tr(if went.took { "tune.step.kept" } else { "tune.step.back" });
+    let pair = |key: &'static str, from: f32, to: f32| fmt(key, &[&format!("{from:.0}"), &format!("{to:.0}")]);
+    let (rates, lows) = (pair("tune.step.fps", fps, fps_to), pair("tune.step.low", low, low_to));
+    let small = tr("tune.step.same");
+    let with = |text: String, change: Change, from: f32, to: f32| match change {
+        Change::Same => format!("{text} ({small})"),
+        _ => format!("{text} ({:+.0}%)", 100.0 * (to / from - 1.0)),
+    };
+    let parts = match (rate, slow) {
+        (Change::Same, Change::Same) => [small.to_owned(), rates, lows, kept.to_owned()].to_vec(),
+        _ => vec![with(rates, rate, fps, fps_to), with(lows, slow, low, low_to), kept.to_owned()],
+    };
+    parts.join(" \u{2022} ")
 }
 
 /// One setting that gets another value: which it is, its new choice, the word that makes it what it was, and for the card its name, what it was and
@@ -502,6 +566,7 @@ pub(super) fn take_offer(s: &mut State) {
     };
     let planned = plan(s, &found.sets);
     let changes = changes_of(s, &planned);
+    let steps = steps_of(s, &found);
     let went = put_on(s, &planned);
     let _ = std::fs::remove_file(job_file(s));
     if let Err(why) = went {
@@ -510,7 +575,7 @@ pub(super) fn take_offer(s: &mut State) {
     }
     let _ = std::fs::remove_file(file);
     let kind = if planned.is_empty() { Kind::Plain } else { Kind::Restore };
-    let rows = card(&found, &changes, &around(s, &found), kind);
+    let rows = card(&found, &changes, &Around { steps, ..around(s, &found) }, kind);
     studio::show_results(s, &rows);
     studio::results_cursor(s, kind);
     note_state(s, &[("result", "nearest".to_owned())]);
@@ -586,7 +651,10 @@ fn card_after_undo(text: &str, undone: &[[String; 3]], was: &[(String, String)])
     let mut rows = vec![first_line(Kind::Plain).to_owned(), format!("{}\t{text}", tr("tune.result.label"))];
     rows.extend(undone.iter().map(|[label, now, then]| format!("{}\t{now} \u{2192} {then}", fmt("tune.change.back", &[label]))));
     let stays = ["tune.before", "tune.after", "bench.results.goal", "tune.how.label", "tune.when", "tune.pc"].map(tr);
-    rows.extend(was.iter().filter(|(label, _)| stays.contains(&label.as_str())).map(|(label, value)| format!("{label}\t{value}")));
+    // (The list of what each change brought is the last of it, and stays whole.)
+    let list = was.iter().position(|(label, _)| label == tr("tune.steps.label")).unwrap_or(was.len());
+    let (was, list) = was.split_at(list);
+    rows.extend(was.iter().filter(|(label, _)| stays.contains(&label.as_str())).chain(list).map(|(label, value)| format!("{label}\t{value}")));
     rows.join("\n") + "\n"
 }
 
@@ -739,6 +807,10 @@ fn card(found: &Found, changes: &[Changed], around: &Around, kind: Kind) -> Stri
             row(tr(label), value.clone());
         }
     }
+    if !around.steps.is_empty() {
+        row(tr("tune.steps.label"), tr("tune.steps.about").to_owned());
+        around.steps.iter().for_each(|(label, value)| row(label, value.clone()));
+    }
     rows.join("\n") + "\n"
 }
 
@@ -783,14 +855,54 @@ fn pc(s: &State) -> (String, u32) {
 
 // ---- The card as a picture ---------------------------------------------------------------------------------------------------------------
 
-/// The card's button: the card as a PNG file beside the settings.
+/// The card as text, to be sent to somebody or read again.
+fn as_text(title: &str, rows: &[(String, String)]) -> String {
+    let rows: String = rows.iter().map(|(label, value)| format!("{label}: {value}\r\n")).collect();
+    format!("{title}, Xiaohu Native {}\r\n\r\n{rows}", crate::panels::brand::version())
+}
+
+/// The card's rows for a file that goes to others. An ordinary card has nothing of the player's; that of a run that stopped has the error's own words, and
+/// those may name a folder, with the player's Windows name in it.
+fn for_others(rows: &[(String, String)]) -> Vec<(String, String)> {
+    rows.iter().map(|(label, value)| (label.clone(), without_folders(value))).collect()
+}
+
+/// The text with "..." in the place of every folder and file with its drive. A name may have spaces, commas and strokes in it, so such a place goes on to a
+/// mark that Windows lets into no name, which a colon with a space behind it is too, as errors are put together; else to the end. Rather too much goes.
+fn without_folders(text: &str) -> String {
+    let begins = |at: usize| {
+        let rest = &text.as_bytes()[at..];
+        let alone = at == 0 || !text.as_bytes()[at - 1].is_ascii_alphanumeric();
+        rest.starts_with(br"\\") || (alone && rest.len() > 2 && rest[0].is_ascii_alphabetic() && rest[1] == b':' && matches!(rest[2], b'\\' | b'/'))
+    };
+    let (mut out, mut at) = (String::new(), 0);
+    while let Some(letter) = text[at..].chars().next() {
+        if !begins(at) {
+            out.push(letter);
+            at += letter.len_utf8();
+            continue;
+        }
+        out += "...";
+        // (Behind the drive, or the two strokes: that colon is the place's own. "\\?\C:\" has one more.)
+        let behind = at + 2;
+        let ends = |(n, c): (usize, char)| {
+            let here = &text[behind + n..];
+            (matches!(c, '"' | '<' | '>' | '|' | '*') || here.starts_with(": ")).then_some(behind + n)
+        };
+        at = text[behind..].char_indices().find_map(ends).unwrap_or(text.len());
+    }
+    out
+}
+
+/// The card's button: the card as a PNG file beside the settings, and the same as a text file of the same name.
 pub(super) fn save_picture(s: &mut State) {
-    let (rows, _) = studio::results(s);
+    let rows = for_others(studio::results(s).0);
     let stamp: String = crate::player::save_share::stamp().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let file = s.path.with_file_name(format!("tune-my-pc-{stamp}.png"));
-    let saved = picture(tr("look.tune.label"), rows).ok_or_else(|| "no picture".to_owned()).and_then(|(size, texels)| std::fs::write(&file, crate::render::pictures::png(size, &texels)).map_err(|e| e.to_string()));
-    s.menu.note = Some(match saved {
-        Ok(()) => fmt("tune.saved", &[&file.display()]),
+    let text = std::fs::write(file.with_extension("txt"), as_text(tr("look.tune.label"), &rows)).map_err(|e| e.to_string());
+    let saved = picture(tr("look.tune.label"), &rows).ok_or_else(|| "no picture".to_owned()).and_then(|(size, texels)| std::fs::write(&file, crate::render::pictures::png(size, &texels)).map_err(|e| e.to_string()));
+    s.menu.note = Some(match saved.and(text) {
+        Ok(()) => fmt("tune.saved", &[&format!("{} (+ .txt)", file.display())]),
         Err(why) => fmt("tune.not_saved", &[&why]),
     });
 }
@@ -866,12 +978,22 @@ pub(super) fn runs_are_taken_kept_and_undone(output: [u32; 2], pictures: Option<
     };
     let head = |reached: &str, before: &str, after: &str| format!("# tune 60\nlimit = card\nnoise = 2.00\nreached = {reached}\nsteady = yes\nbefore = {before} 24.00 30.00 6100 7300\nafter = {after} 19.00 25.00 5300 7300\nspread = 2.10\n");
     // It worked: both settings are on, the card names them, and the button puts them back.
-    takes(Some(&format!("{}set upscaler_mode = performance\nset draw_distance = 60%\nwon draw_distance = 48.00 52.00\nwon upscaler_mode = 52.00 62.00\ntried draw_distance = 60%: 52.00 taken\ntried upscaler_mode = performance: 62.00 taken\n", head("yes", "48.00", "62.00"))));
+    takes(Some(&format!("{}set upscaler_mode = performance\nset draw_distance = 60%\nlow_spread = 4.00\nstep back 48.00 41.00 48.50 41.50 = crowd_density:own>65%;traffic_density:own>65%\nstep kept 48.00 41.00 52.00 42.00 = draw_distance:own>60%\nstep kept 52.00 42.00 62.00 52.00 = upscaler_mode:own>performance\nwon draw_distance = 48.00 52.00\nwon upscaler_mode = 52.00 62.00\ntried draw_distance = 60%: 52.00 taken\ntried upscaler_mode = performance: 62.00 taken\n", head("yes", "48.00", "62.00"))));
     assert_eq!((on("upscaler_mode"), on("draw_distance")), (Some("performance"), Some("60%")));
     let worked = rows();
     assert!(worked[0].1.contains("48") && worked[0].1.contains("62") && worked[0].1.contains(&fmt("tune.result.on", &[&2])), "{worked:?}");
     assert!(worked[1].1.contains(&fmt("tune.change.fps", &[&"10"])) && worked[2].1.contains(&fmt("tune.change.fps", &[&"4"])), "{worked:?}");
     paints("1-worked");
+    // The list stands last, with what the player had: written before the settings were put on.
+    let list = worked.iter().position(|row| row.0 == tr("tune.steps.label")).expect("the card has the list");
+    let list = &worked[list + 1..];
+    assert!(list.len() == 3 && list[1].0 == labels(std::iter::once("draw_distance")) && list[1].1.contains("\u{2192} 60% \u{2022} "), "{list:?}");
+    assert!(!list[1].1.starts_with("60%") && list[2].1.contains("(+19%)"), "{list:?}");
+    with(&mut |s| {
+        let last = studio::results(s).0.len() + 1;
+        studio::on_row(s, last);
+    });
+    paints("1-worked-list");
     // A benchmark's results do not take its place, and a later start reads it from its file, with the way back.
     with(&mut |s| {
         studio::keep_results(s, "#slot 1\nGoal\tStable 30\n");
@@ -893,7 +1015,7 @@ pub(super) fn runs_are_taken_kept_and_undone(output: [u32; 2], pictures: Option<
     act(menu::CONFIRM);
     assert_eq!((on("upscaler_mode"), on("draw_distance")), (None, None));
     let back = rows();
-    assert!(back[0].1 == tr("tune.result.back") && back.len() > 3 && super::state().as_ref().is_some_and(|s| way_back(s).is_empty()), "{back:?}");
+    assert!(back[0].1 == tr("tune.result.back") && back.len() > 3 && back.ends_with(list) && super::state().as_ref().is_some_and(|s| way_back(s).is_empty()), "{back:?}");
     paints("3-put-back");
     // Nothing was changed, and why.
     takes(Some(&format!("{}kept draw_distance\ntried upscaler_mode = performance: 50.10 put back\n", head("no", "50.00", "50.00"))));
@@ -1049,6 +1171,51 @@ mod tests {
     }
 
     #[test]
+    fn each_change_has_a_row_with_what_it_brought() {
+        let _words = crate::panels::WORDS.read();
+        let found = Found::parse(WHOLE).unwrap();
+        let went = |from, to, took| bench::tune::Went { what: Vec::new(), from, to, took };
+        let (kept, back, small) = (tr("tune.step.kept"), tr("tune.step.back"), tr("tune.step.same"));
+        let fps = |a: &str, b: &str| fmt("tune.step.fps", &[&a, &b]);
+        let low = |a: &str, b: &str| fmt("tune.step.low", &[&a, &b]);
+        // Both are more than two measures of the same settings may differ by; one is; neither.
+        assert_eq!(step_value(&found, &went([50.0, 40.0], [55.0, 48.0], true)), format!("{} (+10%) \u{2022} {} (+20%) \u{2022} {kept}", fps("50", "55"), low("40", "48")));
+        // In a run with hitches the 1% low says nothing in any row.
+        let hitchy = Found { hitches: 0.5, ..found.clone() };
+        assert_eq!(step_value(&hitchy, &went([50.0, 40.0], [55.0, 48.0], true)), format!("{} (+10%) \u{2022} {} ({small}) \u{2022} {kept}", fps("50", "55"), low("40", "48")));
+        assert_eq!(step_value(&found, &went([50.0, 40.0], [55.0, 41.0], true)), format!("{} (+10%) \u{2022} {} ({small}) \u{2022} {kept}", fps("50", "55"), low("40", "41")));
+        assert_eq!(step_value(&found, &went([50.0, 40.0], [51.0, 42.0], false)), format!("{small} \u{2022} {} \u{2022} {} \u{2022} {back}", fps("50", "51"), low("40", "42")));
+        assert!(step_value(&found, &went([50.0, 40.0], [45.0, 40.0], false)).contains("(-10%)"));
+        // The people and the cars go together, and the way they go is said once; another setting beside them has its own. The names stand alone.
+        let one = |label: &str, way: &str| (label.to_owned(), way.to_owned());
+        assert_eq!(step_names(&[one("Crowd", "100% > 65%"), one("Traffic", "100% > 65%")]), one("Crowd + Traffic", "100% > 65%"));
+        assert_eq!(step_names(&[one("Crowd", "100% > 65%"), one("Traffic", "100% > 65%"), one("Scale", "a > b")]), one("Crowd + Traffic + Scale", "Crowd + Traffic: 100% > 65%; Scale: a > b"));
+        // On the card they come last, and the box under the result has none of them; a run without them has no such rows.
+        let steps = vec![one("Crowd", "100% > 65%: nothing")];
+        let rows = rows_of(&card(&found, &[], &Around { steps: steps.clone(), ..Around::default() }, Kind::Plain));
+        assert!(rows.ends_with(&steps) && rows[rows.len() - 2].0 == tr("tune.steps.label") && !whole(&rows).contains("Crowd"));
+        assert!(rows_of(&card(&found, &[], &Around::default(), Kind::Plain)).iter().all(|row| row.0 != tr("tune.steps.label")));
+        // As text: the program's name, and a line for each row.
+        let text = as_text("Tune my PC", &rows);
+        assert!(text.starts_with("Tune my PC, Xiaohu Native ") && text.ends_with("Crowd: 100% > 65%: nothing\r\n") && text.lines().count() == rows.len() + 2);
+    }
+
+    #[test]
+    fn what_goes_to_others_names_no_folder() {
+        let none = |text: &str| without_folders(text);
+        assert_eq!(none(r"The run stopped: C:\Users\Some Body\AppData\x y.txt: Access is denied. Nothing was changed."), "The run stopped: ...: Access is denied. Nothing was changed.");
+        assert_eq!(none(r#"reading "D:/My Games/a.bin" (2)"#), r#"reading "..." (2)"#);
+        assert_eq!(none(r"\\?\C:\Users\Some Body\a.txt"), "...");
+        assert_eq!(none(r"no room at \\server\O'Body, Some (1)\x: full, and C:\x"), "no room at ...: full, and ...");
+        // Everything else on a card stays as it is.
+        for text in ["", "100% \u{2192} 65% \u{2022} 50 \u{2192} 55 fps (+10%)", "F1 > Tune my PC: 2027-01-01 13:05", "a: b", "https://example.org/x", "\u{5df2}\u{66f4}\u{6539}\u{ff1a}C"] {
+            assert_eq!(none(text), text);
+        }
+        let rows = for_others(&[("Result".to_owned(), r"E:\Some Body".to_owned())]);
+        assert_eq!(rows, [("Result".to_owned(), "...".to_owned())]);
+    }
+
+    #[test]
     fn what_is_within_the_error_is_never_called_a_gain() {
         let _words = crate::panels::WORDS.read();
         let small = WHOLE.replace("before = 50.00", "before = 61.00").replace("noise = 2.00", "noise = 4.00") + "won upscaler_mode = 58.00 64.00\n";
@@ -1184,6 +1351,7 @@ mod tests {
             "tune.result.missed", "tune.result.faster", "tune.result.same", "tune.result.slower", "tune.result.on", "tune.result.low", "tune.result.untried", "tune.result.first_row", "tune.result.back",
             "tune.change.did", "tune.change.would", "tune.change.back", "tune.change.fps", "tune.change.together", "tune.change.memory", "tune.changed.label", "tune.changed.none", "tune.now",
             "tune.when", "tune.how.label", "tune.how.value", "tune.next.label", "tune.next.hand", "tune.next.higher", "tune.card_comes", "tune.card_stays", "tune.last.none", "tune.restore_again",
+            "tune.steps.label", "tune.steps.about", "tune.step.fps", "tune.step.low", "tune.step.same", "tune.step.kept", "tune.step.back",
         ];
         for key in keys {
             assert!(i18n::lookup(key).is_some(), "{key}");

@@ -4,8 +4,9 @@
 //! A pass is known by the sums of its programs ([`super::created::hash`]). One that is left out is not recorded, and what it writes stays as it was, so
 //! a change counts from the next frame on. Which programs these are, and that a picture goes on without them, is from Xiaohu Native's `lighting_passes.rs` and
 //! `rt_mode.rs` (GPL-3.0-or-later).
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
+use std::time::Instant;
 
 use xiaohu_native_game::settings::Light;
 
@@ -22,8 +23,67 @@ const PASSES: u8 = 4;
 /// (30 Dec 2026), so [`ENLARGED_REST`] leaves it out: a part of its own, which can take turns and be held in a scene for two pictures of one moment. (16 is
 /// spoken for.)
 const ENLARGED: u8 = 32;
+pub(super) const ENLARGES: u64 = 0x53bf_43a0_abcc_da0e;
+/// How many points each of its groups writes.
+pub(super) const ENLARGED_BY: [u32; 3] = [8, 8, 1];
 /// How often it was left out since the last line.
 static ENLARGED_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+/// How long a reader of the enlarged depth keeps `CS_DepthUpscale` running after it was last seen (1 second).
+const ENLARGED_HOLD_US: u64 = 1_000_000;
+
+/// The enlarged depth texture watched for late SRV/DSV readers in a frame where `enlarged_rest` is in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EnlargedTarget {
+    pub(super) id: u32,
+    pub(super) object: usize,
+}
+
+static ENLARGED_WATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+static ENLARGED_WATCH_FRAME: AtomicU64 = AtomicU64::new(0);
+static ENLARGED_WATCH_TEX: AtomicU32 = AtomicU32::new(0);
+static ENLARGED_WATCH_OBJECT: AtomicUsize = AtomicUsize::new(0);
+static ENLARGED_HOLD_UNTIL_US: AtomicU64 = AtomicU64::new(0);
+
+struct EnlargedReaders {
+    reads: u64,
+    who: String,
+    phase: Option<u32>,
+    kind: &'static str,
+}
+
+impl EnlargedReaders {
+    const fn new() -> Self {
+        Self { reads: 0, who: String::new(), phase: None, kind: "" }
+    }
+
+    fn record(&mut self, kind: &'static str, who: &str, phase: Option<u32>) {
+        self.reads += 1;
+        self.kind = kind;
+        self.phase = phase;
+        self.who.clear();
+        self.who.push_str(who);
+    }
+
+    fn take(&mut self) -> (u64, &'static str, String, Option<u32>) {
+        let reads = std::mem::take(&mut self.reads);
+        let kind = std::mem::take(&mut self.kind);
+        let who = std::mem::take(&mut self.who);
+        let phase = self.phase.take();
+        (reads, kind, who, phase)
+    }
+}
+
+static ENLARGED_READERS: Mutex<EnlargedReaders> = Mutex::new(EnlargedReaders::new());
+
+fn enlarged_now_us() -> u64 {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+fn enlarged_hold_active(now_us: u64, until_us: u64) -> bool {
+    until_us != 0 && now_us < until_us
+}
+
 /// What the frames before had of the layer one sees through: without rays glasses glowed indoors with it. It writes the picture windows take all their
 /// reflections from, so without it they show none, not even of what is on the screen. The glow is likely to have been the sky, which rays without a hit
 /// left there; those reflect nothing now (`Role::Misses` in `estimate.rs`), so it may stay ([`GLASS_SEES`]).
@@ -57,7 +117,7 @@ const PARTS: [(u64, u8); 10] = [
     (0x0238_4a60_fda6_f2d0, PASSES),
     (0x731a_3917_1b56_8298, PASSES),
     (0x3499_2f2b_65a7_89a5, GLASS),
-    (0x53bf_43a0_abcc_da0e, ENLARGED),
+    (ENLARGES, ENLARGED),
 ];
 
 /// Which of them the player leaves out.
@@ -81,7 +141,7 @@ pub(crate) fn set(of: Light, value: Option<f64>) {
 }
 
 /// Whether the player wants them, whatever the card can. (Of his settings, once they are read.)
-pub(super) fn wanted() -> bool {
+pub(crate) fn wanted() -> bool {
     RAYS.load(Relaxed) && std::env::var("XIAOHU_NATIVE_PC_RENDER_RAYS").map_or(true, |v| v.trim() != "0")
 }
 
@@ -123,7 +183,115 @@ pub(super) fn left_out(part: u8) -> bool {
         && (part & WITHOUT.load(Relaxed) != 0 && !sees(part, || GLASS_SEES.on())
             || rests(part, rays, || HITS_REST.on())
             || part & SORTS != 0 && sorts_rest()
-            || enlarged_skipped(part, || POST_REST.on() || ENLARGED_REST.on()))
+            || enlarged_skipped(part, || POST_REST.on()))
+}
+
+/// Whether the depth is not made as large as the output now ([`ENLARGED_REST`]). The recorder asks it, and not [`left_out`], for the depth's two copies around
+/// that one dispatch are to go with it. Not with the engine's own upscaler, and not while something is looked at closely (a scope, the phone's camera, photo mode,
+/// one of the title's scenes): there nobody has looked who reads it.
+fn enlarged_may_rest(
+    wanted: impl FnOnce() -> bool,
+    own_upscaler: impl FnOnce() -> bool,
+    held: impl FnOnce() -> bool,
+    close: impl FnOnce() -> bool,
+    aim_or_rain: impl FnOnce() -> bool,
+) -> bool {
+    wanted() && !own_upscaler() && !held() && !close() && !aim_or_rain()
+}
+
+pub(super) fn enlarged_rests() -> bool {
+    enlarged_may_rest(
+        || ENLARGED_REST.on(),
+        super::upscaler::will_be_own,
+        || enlarged_hold_active(enlarged_now_us(), ENLARGED_HOLD_UNTIL_US.load(Acquire)),
+        crate::engine::is_looked_at_closely,
+        crate::engine::is_aiming_or_raining,
+    )
+}
+
+/// Whether `enlarged_rest` is currently held off by its reader tripwire and should keep watching for the reader in this frame.
+pub(super) fn enlarged_watches_hold() -> bool {
+    ENLARGED_REST.on()
+        && !super::upscaler::will_be_own()
+        && enlarged_hold_active(enlarged_now_us(), ENLARGED_HOLD_UNTIL_US.load(Acquire))
+}
+
+/// Arms the tripwire for the rest of `frame` (after `CS_DepthUpscale` is skipped, or while held by an active reader).
+pub(super) fn enlarged_arm(frame: u64, target: EnlargedTarget) {
+    if frame == 0 || target.id == 0 {
+        return;
+    }
+    let seq = ENLARGED_WATCH_SEQ.load(Relaxed);
+    // Odd sequence marks an in-progress update so readers never observe a torn (frame, id, object).
+    ENLARGED_WATCH_SEQ.store(seq.wrapping_add(1) | 1, Relaxed);
+    fence(Release);
+    ENLARGED_WATCH_TEX.store(target.id, Relaxed);
+    ENLARGED_WATCH_OBJECT.store(target.object, Relaxed);
+    ENLARGED_WATCH_FRAME.store(frame, Relaxed);
+    fence(Release);
+    ENLARGED_WATCH_SEQ.store(seq.wrapping_add(2) & !1, Release);
+}
+
+/// Disarms the tripwire when `CS_DepthUpscale` runs unheld (fresh enlarged depth is written).
+pub(super) fn enlarged_disarm() {
+    if ENLARGED_WATCH_FRAME.load(Relaxed) == 0 {
+        return;
+    }
+    let seq = ENLARGED_WATCH_SEQ.load(Relaxed);
+    ENLARGED_WATCH_SEQ.store(seq.wrapping_add(1) | 1, Relaxed);
+    fence(Release);
+    ENLARGED_WATCH_FRAME.store(0, Relaxed);
+    ENLARGED_WATCH_TEX.store(0, Relaxed);
+    ENLARGED_WATCH_OBJECT.store(0, Relaxed);
+    fence(Release);
+    ENLARGED_WATCH_SEQ.store(seq.wrapping_add(2) & !1, Release);
+}
+
+#[inline]
+fn enlarged_watch_within(frame: impl FnOnce() -> u64, max_ahead: u64) -> Option<EnlargedTarget> {
+    let watched = ENLARGED_WATCH_FRAME.load(Acquire);
+    if watched == 0 {
+        return None;
+    }
+    let frame = frame();
+    if frame == 0 || frame < watched || frame - watched > max_ahead {
+        return None;
+    }
+    let s1 = ENLARGED_WATCH_SEQ.load(Acquire);
+    if s1 & 1 != 0 {
+        return None;
+    }
+    let f = ENLARGED_WATCH_FRAME.load(Relaxed);
+    let id = ENLARGED_WATCH_TEX.load(Relaxed);
+    let object = ENLARGED_WATCH_OBJECT.load(Relaxed);
+    fence(Acquire);
+    let s2 = ENLARGED_WATCH_SEQ.load(Acquire);
+    (s1 == s2 && f != 0 && frame >= f && frame - f <= max_ahead && id != 0).then_some(EnlargedTarget { id, object })
+}
+
+/// Returns the watched enlarged depth target only on draws/dispatches recorded after `CS_DepthUpscale` in the same frame.
+#[inline]
+pub(super) fn enlarged_watch_for(frame: impl FnOnce() -> u64) -> Option<EnlargedTarget> {
+    enlarged_watch_within(frame, 0)
+}
+
+/// Returns the watched enlarged depth target through the next frame as well (`frame == watched || frame == watched + 1`),
+/// for low-frequency paths (`Recorder::aside`, texture copies) that may run before the next `CS_DepthUpscale`.
+#[inline]
+pub(super) fn enlarged_watch_next(frame: impl FnOnce() -> u64) -> Option<EnlargedTarget> {
+    enlarged_watch_within(frame, 1)
+}
+
+/// Records a reader of the enlarged depth and holds `CS_DepthUpscale` enabled for [`ENLARGED_HOLD_US`] from now.
+pub(super) fn enlarged_was_read(kind: &'static str, who: &str, phase: Option<u32>) {
+    let until = enlarged_now_us().saturating_add(ENLARGED_HOLD_US);
+    ENLARGED_HOLD_UNTIL_US.fetch_max(until, Release);
+    ENLARGED_READERS.lock().unwrap_or_else(PoisonError::into_inner).record(kind, who, phase);
+}
+
+/// It was left out of a frame.
+pub(super) fn enlarged_is_left_out() {
+    counts(ENLARGED);
 }
 
 /// A pass of this kind was left out of a frame. (Said once for each, where its pipeline is asked for.)
@@ -133,15 +301,26 @@ pub(super) fn counts(part: u8) {
     }
 }
 
-/// For the log: how often the depth was not made as large as the output since the last time.
-pub(super) fn line() -> Option<String> {
-    let times = ENLARGED_LEFT_OUT.swap(0, Relaxed);
+fn format_enlarged_line(times: u64, reads: u64, kind: &str, who: &str, phase: Option<u32>) -> Option<String> {
+    if reads > 0 {
+        let phase = phase.map_or_else(|| "no phase".to_owned(), crate::engine::order::phase_name);
+        let who = if who.is_empty() { "unknown" } else { who };
+        let prefix = if times > 0 { format!("left out {times} times; ") } else { String::new() };
+        return Some(format!("the enlarged depth: {prefix}read {reads} times as {kind} by {who} in {phase} (held made for 1 s)"));
+    }
     (times > 0).then(|| {
         format!(
             "the enlarged depth: left out {times} times; no program was seen to read it (XIAOHU_NATIVE_PC_ENLARGED_REST, XIAOHU_NATIVE_PC_POST_REST or \
              XIAOHU_NATIVE_DEPTH_ENLARGED=0)"
         )
     })
+}
+
+/// For the log: how often the depth was not made as large as the output since the last time.
+pub(super) fn line() -> Option<String> {
+    let times = ENLARGED_LEFT_OUT.swap(0, Relaxed);
+    let (reads, kind, who, phase) = ENLARGED_READERS.lock().unwrap_or_else(PoisonError::into_inner).take();
+    format_enlarged_line(times, reads, kind, &who, phase)
 }
 
 /// Whether the light caches' hits are not sorted now: there are none, and nobody would read it.
@@ -167,7 +346,7 @@ pub(super) fn before_sorts(title: &str) -> Option<Before> {
     sorts_rest().then_some(it)
 }
 
-/// Whether it is `CS_DepthUpscale` and `POST_REST` or `ENLARGED_REST` is on.
+/// Whether it is `CS_DepthUpscale` and `POST_REST` is on. (Of [`ENLARGED_REST`] the recorder asks: [`enlarged_rests`].)
 fn enlarged_skipped(part: u8, wanted: impl Fn() -> bool) -> bool {
     part & ENLARGED != 0 && wanted()
 }
@@ -245,6 +424,62 @@ mod tests {
         let said = line().unwrap();
         assert!(said.starts_with("the enlarged depth: left out 4 times"), "{said}");
         assert_eq!(line(), None);
+    }
+
+    #[test]
+    fn enlarged_tripwire_holds_for_a_second_and_reports_reader() {
+        // Guards block resting for native upscaler, close view, aiming/rain, or active hold.
+        assert!(enlarged_may_rest(|| true, || false, || false, || false, || false));
+        assert!(!enlarged_may_rest(|| false, || unreachable!(), || unreachable!(), || unreachable!(), || unreachable!()));
+        assert!(!enlarged_may_rest(|| true, || true, || false, || false, || false));
+        assert!(!enlarged_may_rest(|| true, || false, || true, || false, || false));
+        assert!(!enlarged_may_rest(|| true, || false, || false, || true, || false));
+        assert!(!enlarged_may_rest(|| true, || false, || false, || false, || true));
+        // Hold lasts ENLARGED_HOLD_US and refreshes while a reader keeps showing up, then expires.
+        assert!(!enlarged_hold_active(0, 0));
+        let until = 5_000_000u64 + ENLARGED_HOLD_US;
+        assert!(enlarged_hold_active(5_000_000, until));
+        assert!(enlarged_hold_active(5_999_999, until));
+        assert!(!enlarged_hold_active(6_000_000, until));
+        let refreshed = 5_500_000u64 + ENLARGED_HOLD_US;
+        assert!(enlarged_hold_active(6_499_999, refreshed));
+        assert!(!enlarged_hold_active(6_500_000, refreshed));
+        // One log line reports reader, phase, kind, and count; unchanged when unread.
+        let mut readers = EnlargedReaders::new();
+        readers.record("SRV", "PS_CompositeNMB", Some(15));
+        readers.record("DSV", "PS_CompositeNMB", Some(15));
+        let (reads, kind, who, phase) = readers.take();
+        let msg = format_enlarged_line(12, reads, kind, &who, phase).unwrap();
+        assert_eq!(msg, "the enlarged depth: left out 12 times; read 2 times as DSV by PS_CompositeNMB in phase 15 (held made for 1 s)");
+        assert_eq!(format_enlarged_line(0, 0, "", "", None), None);
+    }
+
+    #[test]
+    fn enlarged_watch_spans_next_frame_until_disarmed() {
+        enlarged_disarm();
+        assert_eq!(enlarged_watch_for(|| 100), None);
+        assert_eq!(enlarged_watch_next(|| 100), None);
+
+        let target = EnlargedTarget { id: 449, object: 0x1f30_e072_c70 };
+        enlarged_arm(100, target);
+        assert_eq!(enlarged_watch_for(|| 99), None);
+        assert_eq!(enlarged_watch_for(|| 100), Some(target));
+        assert_eq!(enlarged_watch_for(|| 101), None);
+        assert_eq!(enlarged_watch_next(|| 99), None);
+        assert_eq!(enlarged_watch_next(|| 100), Some(target));
+        assert_eq!(enlarged_watch_next(|| 101), Some(target));
+        assert_eq!(enlarged_watch_next(|| 102), None);
+
+        enlarged_disarm();
+        assert_eq!(enlarged_watch_for(|| 100), None);
+        assert_eq!(enlarged_watch_next(|| 100), None);
+        assert_eq!(enlarged_watch_next(|| 101), None);
+
+        let mut readers = EnlargedReaders::new();
+        readers.record("aside", "Recorder::aside", Some(15));
+        let (reads, kind, who, phase) = readers.take();
+        let msg = format_enlarged_line(3, reads, kind, &who, phase).unwrap();
+        assert_eq!(msg, "the enlarged depth: left out 3 times; read 1 times as aside by Recorder::aside in phase 15 (held made for 1 s)");
     }
 
     #[test]

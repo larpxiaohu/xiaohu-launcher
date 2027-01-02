@@ -138,6 +138,7 @@ function Get-NuPlayXaml {
           </StackPanel>
         </RadioButton>
       </UniformGrid>
+      <TextBlock x:Name="NuPlayStays" Style="{StaticResource NuMuted}" FontSize="15.5" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed"/>
 
       <TextBlock x:Name="NuPlayNewTitle" Style="{StaticResource NuH2}" Margin="0,24,0,12" Text="@@play.new.title@@"/>
       <UniformGrid x:Name="NuPlayNew" Columns="3" Margin="0,0,-16,0">
@@ -221,6 +222,7 @@ function New-NuPlayFacts {
         Last = $null            # Said, Fps, Minutes, Crash, Log: the player's own last session
         Wish = ''               # the look that is chosen: fps, balanced, picture, or ''
         Looks = $null           # fps, balanced, picture: each the tags of what it turns on
+        Stays = ''              # what of the chosen look does not come, as the player chose it: a sentence of today's, or ''
         Before = ''             # ask: Play asks first; kept: the choice is remembered; '': nothing to say
     }
 }
@@ -249,6 +251,8 @@ function Step-NuPlayLooks([switch]$Before) {
     if (-not $Before) {
         $s.Looks.Tags = $null
         try { $s.Looks.Tags = Read-NuPlayLooks } catch { Write-Host "new face: the three looks could not be reckoned: $($_.Exception.Message)" }
+        $s.Looks.Stays = ''
+        try { if ($s.Looks.Tags -and $s.Looks.Wish -and (Get-Command Get-AskStaysLine -ErrorAction SilentlyContinue)) { $s.Looks.Stays = [string](Get-AskStaysLine $s.Looks.Wish (Get-AskNow) (Get-AskLanguage)) } } catch { }
         return
     }
     $say = ''
@@ -272,8 +276,11 @@ function Read-NuPlayNow {
         if ([int64]$r.CardMB -gt 0) { $f.CardGB = [int][Math]::Round([int64]$r.CardMB / 1024.0) }
     }
     # What today's launcher has to say of this PC: the first of its notices that is up, with its one button.
-    if (Test-OldShown 'DriverNoticeCard') { $f.Notice = @{ Text = (Get-OldText 'DriverNoticeText'); Button = (Get-OldText 'DriverDownloadBtn'); Press = 'DriverDownloadBtn'; Quiet = (Get-OldText 'DriverSuppressChk') } }
-    elseif (Test-OldShown 'DlssNoticeCard') { $f.Notice = @{ Text = (Get-OldText 'DlssNoticeText'); Button = (Get-OldText 'DlssNoticeGetBtn'); Press = 'DlssNoticeGetBtn' } }
+    # Before all of them: without the game, or with half of it, nothing starts.
+    if ($r -and (-not "$($r.GameDir)" -or "$($r.GameExeState)" -eq 'missing')) { $f.Notice = @{ Text = (Get-NuText 'before.nogame'); Button = (Get-NuText 'before.nogame.btn'); Press = 'GameBrowse' } }
+    elseif ($r -and "$($r.GameExeState)" -in 'cloud', 'incomplete' -and (Get-Command Get-NativeText -ErrorAction SilentlyContinue)) { $f.Notice = @{ Text = (Get-NativeText $(if ("$($r.GameExeState)" -eq 'cloud') { 'pc_cloud' } else { 'pc_incomplete' }) @('game_scarlett_master.exe') (Get-AskLanguage)); Button = (Get-NuText 'before.nogame.btn'); Press = 'GameBrowse' } }
+    elseif (Test-OldShown 'DriverNoticeCard') { $f.Notice = @{ Text = (Get-OldText 'DriverNoticeText'); Button = (Get-OldText 'DriverDownloadBtn'); Press = 'DriverDownloadBtn'; Quiet = (Get-OldText 'DriverSuppressChk') } }
+    elseif (Test-OldShown 'DlssNoticeCard') { $dlssBtn = Test-OldShown 'DlssNoticeGetBtn'; $f.Notice = @{ Text = (Get-OldText 'DlssNoticeText'); Button = $(if ($dlssBtn) { Get-OldText 'DlssNoticeGetBtn' } else { '' }); Press = $(if ($dlssBtn) { 'DlssNoticeGetBtn' } else { '' }) } }
     elseif (Test-OldShown 'HungLauncherCard') { $f.Notice = @{ Text = (Get-OldText 'HungLauncherText'); Button = (Get-OldText 'HungLauncherCloseBtn'); Press = 'HungLauncherCloseBtn' } }
     elseif (Test-OldShown 'WeakCpuCard') { $f.Notice = @{ Text = (Get-OldText 'WeakCpuText'); Button = (Get-OldText 'WeakCpuUseBtn'); Press = 'WeakCpuUseBtn'; Quiet = (Get-OldText 'WeakCpuLaterBtn') } }
     if ($f.Notice -and -not "$($f.Notice.Text)".Trim()) { $f.Notice = $null }
@@ -297,12 +304,12 @@ function Read-NuPlayNow {
         $same = $at -and $s.Looks -and $s.LooksFor -ceq $for -and $s.LooksAt -ceq $at
         $s.Dirty = $false; $s.LooksFor = $for; $s.LooksAt = $at
         if (-not $same) {
-            $s.Looks = @{ Wish = ''; Tags = $(if ($s.Looks) { $s.Looks.Tags } else { $null }); Before = $(if ($s.Looks) { [string]$s.Looks.Before } else { '' }) }
+            $s.Looks = @{ Wish = ''; Stays = ''; Tags = $(if ($s.Looks) { $s.Looks.Tags } else { $null }); Before = $(if ($s.Looks) { [string]$s.Looks.Before } else { '' }) }
             try { $s.Looks.Wish = "$((Read-LauncherIni $script:SettingsDir)['wish'])" } catch { }
             if (-not (Start-NuSoon { Step-NuPlayLooks; if (-not (Start-NuSoon { Step-NuPlayLooks -Before; Request-NuRefresh 'Play' })) { Step-NuPlayLooks -Before } })) { Step-NuPlayLooks; Step-NuPlayLooks -Before }
         }
     }
-    if ($s.Looks) { $f.Wish = [string]$s.Looks.Wish; $f.Looks = $s.Looks.Tags; $f.Before = [string]$s.Looks.Before }
+    if ($s.Looks) { $f.Wish = [string]$s.Looks.Wish; $f.Looks = $s.Looks.Tags; $f.Stays = [string]$s.Looks.Stays; $f.Before = [string]$s.Looks.Before }
     return $f
 }
 
@@ -352,6 +359,7 @@ function Connect-NuPlay {
             switch ([string]$script:NuPlayState.NoticePress) {
                 'DriverDownloadBtn' { [void](Invoke-OldClick 'DriverDownloadBtn') }
                 'DlssNoticeGetBtn' { [void](Invoke-OldClick 'DlssNoticeGetBtn') }
+                'GameBrowse' { if (-not (Invoke-OldClick 'GameBrowse')) { Set-Status (Get-NuText 'set.folder.cannot') } }
                 'HungLauncherCloseBtn' { [void](Invoke-OldClick 'HungLauncherCloseBtn') }
                 'WeakCpuUseBtn' { [void](Invoke-OldClick 'WeakCpuUseBtn') }
             }
@@ -431,7 +439,7 @@ function Update-NuPlay {
     $looks = if ($f.Looks) { "$(@($f.Looks.fps) -join ',')/$(@($f.Looks.balanced) -join ',')/$(@($f.Looks.picture) -join ',')" } else { '-' }
     # The drawings of the three tiles: where the window is high enough for all of the page with them.
     $art = -not $script:NuSmall -and $script:NuRoot -and $script:NuRoot.ActualHeight -ge $(790 + $(if ($f.Update) { 70 } else { 0 }) + $(if ($f.Notice) { 40 } else { 0 })) -and -not (Test-OldShown 'EngineFailCard')
-    $stamp = @($script:NuLang, $script:NuSmall, $art, $f.Ready, $f.Gpu, $f.CardGB, $f.CanPlay, $f.ReadOnly, $notice, $update, $last, $f.Wish, $looks, $f.Before) -join '|'
+    $stamp = @($script:NuLang, $script:NuSmall, $art, $f.Ready, $f.Gpu, $f.CardGB, $f.CanPlay, $f.ReadOnly, $notice, $update, $last, $f.Wish, $looks, $f.Stays, $f.Before) -join '|'
     if ($stamp -cne $s.Stamp) {
         $s.Stamp = $stamp
         $s.Applied = [int]$s.Applied + 1
@@ -499,6 +507,9 @@ function Update-NuPlay {
             $nu["NuPlayTags$look"].MinHeight = $(if ($f.Looks) { 0 } else { 28 })   # (the room of one line of them, until they are known)
         }
 
+        $nu.NuPlayStays.Text = [string]$f.Stays
+        Set-NuPlaySeen 'NuPlayStays' ([bool]$f.Stays)
+
         foreach ($n in 'NuPlayReplayArt', 'NuPlayPhotoArt', 'NuPlayTuneArt') { Set-NuPlaySeen $n $art }
         # In a low or narrow window: no second lines.
         foreach ($n in 'NuPlayReplaySaid', 'NuPlayPhotoSaid', 'NuPlayTuneSaid') { Set-NuPlaySeen $n (-not $script:NuSmall) }
@@ -530,6 +541,7 @@ function Get-NuPlayShots {
         @{ Name = 'ready'; Set = { $script:NuPlayState.Facts = New-NuPlaySample @{ Before = 'kept'; Last = @{ Said = 'Last run ended normally.'; Fps = 71; Minutes = 48; Crash = $false; Log = 'a.log' } } } },
         @{ Name = 'pc-speaks-up'; Set = { $script:NuPlayState.Facts = New-NuPlaySample @{ Notice = @{ Text = 'Your graphics driver is two years old, and the game runs faster with a new one.'; Button = 'Get the new driver'; Press = 'DriverDownloadBtn'; Quiet = 'Do not remind me for this driver version' } } } },
         @{ Name = 'update'; Set = { $script:NuPlayState.Facts = New-NuPlaySample @{ Update = @{ Title = 'Xiaohu 4.3.2 is here.'; Sub = 'Your saves, mods and settings stay as they are.'; CanNow = $true; CanLater = $true } } } },
+        @{ Name = 'stays'; Set = { $script:NuPlayState.Facts = New-NuPlaySample @{ Wish = 'fps'; Stays = $(if (Get-Command Get-WishStaysLine -ErrorAction SilentlyContinue) { Get-WishStaysLine @('mode', 'scale', 'fg', 'rt', 'cap') $script:NuLang } else { 'The mode stays.' }) } } },
         @{ Name = 'not-read-yet'; Set = { $script:NuPlayState.Facts = @{ Ready = $false; CanPlay = $true } } }
     )
 }
@@ -583,6 +595,16 @@ function Test-NuPlay([scriptblock]$check) {
         }
         & $check ((& $seen 'NuPlayPcBox') -and -not (& $seen 'NuPlayPcLine') -and $nu.NuPlayPcSaid.Text -ceq 'The driver is old.' -and "$($nu.NuPlayPcBtn.Content)" -ceq 'Get the new driver' -and $told.Old -ceq 'DriverDownloadBtn') "page Play: when this PC has something to say it is one sentence and one button, which presses today's ($($told.Old))"
 
+        # Without the game, or with half of it, this PC is not ready: said at once, with the way to choose the folder.
+        $s.Facts = $null
+        $none = foreach ($c in @('', ''), @('D:\Games\Game', 'incomplete'), @('D:\Games\Game', 'ok')) {
+            $script:Readings = @{ GpuName = 'NVIDIA GeForce RTX 4070'; CardMB = 12282; GameDir = $c[0]; GameExeState = $c[1] }; $s.Stamp = ''
+            & { if (-not (Get-Command Get-NativeText -ErrorAction SilentlyContinue)) { function Get-NativeText { 'half a game' }; function Get-AskLanguage { 'en' } }; function Test-OldShown { $false }; function Start-NuSoon { $true }; function Invoke-OldClick([string]$Name) { $told.Old = $Name; return $true }; $told.Old = ''; Update-NuPlay; if (& $seen 'NuPlayPcBox') { & $click $nu.NuPlayPcBtn } }
+            "$(& $seen 'NuPlayPcLine') $($nu.NuPlayPcSaid.Text -ceq (Get-NuText 'before.nogame')) $($told.Old)"
+        }
+        $script:Readings = $wasReadings
+        & $check (($none -join '|') -ceq 'False True GameBrowse|False False GameBrowse|True False ') "page Play: without the game, or with half of it, it does not say that this PC is ready, and offers to choose the folder ($($none -join '|'))"
+
         # An update: said, with today's two buttons.
         $s.Facts = New-NuPlaySample @{ Update = @{ Title = 'Xiaohu 4.3.2 is here.'; Sub = ''; CanNow = $true; CanLater = $true } }; Update-NuPlay
         & {
@@ -617,6 +639,10 @@ function Test-NuPlay([scriptblock]$check) {
             & $click $nu.NuPlayLookFps
         }
         & $check ($told.Ask -ceq 'wish:fps') "page Play: a look is today's answer to what matters more ($($told.Ask))"
+
+        # What of the look stays as the player chose it stands under the three, and only then.
+        $stays = foreach ($t in 'The mode stays.', '') { $s.Facts = New-NuPlaySample @{ Stays = $t }; Update-NuPlay; "$(& $seen 'NuPlayStays') $($nu.NuPlayStays.Text)" }
+        & $check (($stays -join '|') -ceq 'True The mode stays.|False ') "page Play: under the looks stands what stays as the player chose it ($($stays -join '|'))"
 
         # The tiles say their key and explain themselves in one press.
         & $click $nu.NuPlayPhotoBtn

@@ -1,6 +1,7 @@
-//! What [`super`] makes, as files to look at: `XIAOHU_NATIVE_MVFG_SHOTS=<n>` writes a set of pictures (PNG) every so many frames, four sets at the most,
-//! into the folder `XIAOHU_NATIVE_CAPTURE` names: `mvfg-<frame>-0-real.png`, the generated ones in their order, and the engine's next. The other pictures
-//! of a run never show a generated one: a frame somebody wants a picture of is shown as it is.
+//! What a frame generator makes, as files to look at: `XIAOHU_NATIVE_MVFG_SHOTS=<n>` (or `XIAOHU_NATIVE_FSR_SHOTS=<n>`, `fsr-` in front, no twins)
+//! writes a set of pictures (PNG) every so many frames, four sets at the most, into the folder `XIAOHU_NATIVE_CAPTURE` names:
+//! `mvfg-<frame>-0-real.png`, the generated ones in their order, and the engine's next. The other pictures of a run never show a generated one:
+//! a frame somebody wants a picture of is shown as it is.
 //!
 //! `XIAOHU_NATIVE_MVFG_SHOTS_TWIN=1` with it: each set has its generated pictures a second time, made of the very same two frames with all mends where the
 //! game goes without, and without where it has some (`mvfg-<frame>-1-made-of-2-with-mends.png`). What is shown stays as it was asked for.
@@ -15,7 +16,9 @@ use crate::d3d::err;
 
 const SETS: u32 = 4;
 
-pub(super) struct Shots {
+pub(in super::super) struct Shots {
+    prefix: &'static str,
+    who: &'static str,
     folder: PathBuf,
     every: u64,
     frames: u64,
@@ -27,6 +30,7 @@ pub(super) struct Shots {
 
 /// A picture in memory of the processor's.
 struct One {
+    who: &'static str,
     file: PathBuf,
     memory: ID3D12Resource,
     lies: D3D12_SUBRESOURCE_FOOTPRINT,
@@ -38,9 +42,9 @@ pub(super) fn twins() -> bool {
 }
 
 /// What a set's pictures are called.
-fn names(frame: u64, made: usize) -> Vec<String> {
-    let middle = (1..=made).map(|k| format!("mvfg-{frame}-{k}-made-of-{made}.png"));
-    std::iter::once(format!("mvfg-{frame}-0-real.png")).chain(middle).chain([format!("mvfg-{frame}-{}-real.png", made + 1)]).collect()
+fn names(prefix: &str, frame: u64, made: usize) -> Vec<String> {
+    let middle = (1..=made).map(|k| format!("{prefix}-{frame}-{k}-made-of-{made}.png"));
+    std::iter::once(format!("{prefix}-{frame}-0-real.png")).chain(middle).chain([format!("{prefix}-{frame}-{}-real.png", made + 1)]).collect()
 }
 
 /// And the generated ones once more, in the other form.
@@ -52,19 +56,32 @@ fn twin_names(frame: u64, made: usize, mended: bool) -> Vec<String> {
 impl Shots {
     /// None: nobody wants any.
     pub(super) fn wanted() -> Option<Shots> {
-        let every = std::env::var("XIAOHU_NATIVE_MVFG_SHOTS").ok()?.trim().parse().ok().filter(|&n: &u64| n > 0)?;
-        let folder = std::env::var_os("XIAOHU_NATIVE_CAPTURE").map(PathBuf::from).filter(|f| f.is_dir());
-        let Some(folder) = folder else {
-            tracing::warn!("MVFG: no pictures of what it makes: XIAOHU_NATIVE_CAPTURE names no folder");
-            return None;
-        };
-        let twin = twins();
-        tracing::info!("MVFG: what it makes is written down every {every} frames, {SETS} times{}", if twin { ", each with and without the mends" } else { "" });
-        Some(Shots { twin, ..Shots::to(folder, every) })
+        Self::wanted_with("XIAOHU_NATIVE_MVFG_SHOTS", "mvfg", "MVFG", twins())
     }
 
+    /// As [`Self::wanted`], for another generator (`switch` names the env var, `prefix` the files, `who` the log; no twins).
+    pub(in super::super) fn wanted_for(switch: &str, prefix: &'static str, who: &'static str) -> Option<Shots> {
+        Self::wanted_with(switch, prefix, who, false)
+    }
+
+    fn wanted_with(switch: &str, prefix: &'static str, who: &'static str, twin: bool) -> Option<Shots> {
+        let every = std::env::var(switch).ok()?.trim().parse().ok().filter(|&n: &u64| n > 0)?;
+        let folder = std::env::var_os("XIAOHU_NATIVE_CAPTURE").map(PathBuf::from).filter(|f| f.is_dir());
+        let Some(folder) = folder else {
+            tracing::warn!("{who}: no pictures of what it makes: XIAOHU_NATIVE_CAPTURE names no folder");
+            return None;
+        };
+        tracing::info!("{who}: what it makes is written down every {every} frames, {SETS} times{}", if twin { ", each with and without the mends" } else { "" });
+        Some(Shots { twin, ..Shots::to_as(prefix, who, folder, every) })
+    }
+
+    #[cfg(test)]
     fn to(folder: PathBuf, every: u64) -> Shots {
-        Shots { folder, every, frames: 0, sets: 0, twin: false, waits: Vec::new() }
+        Self::to_as("mvfg", "MVFG", folder, every)
+    }
+
+    pub(in super::super) fn to_as(prefix: &'static str, who: &'static str, folder: PathBuf, every: u64) -> Shots {
+        Shots { prefix, who, folder, every, frames: 0, sets: 0, twin: false, waits: Vec::new() }
     }
 
     #[cfg(test)]
@@ -78,24 +95,30 @@ impl Shots {
     }
 
     /// A frame is recorded. Whether its pictures are wanted. (Sets the card is through with are written by a thread of their own.)
-    pub(super) fn goes_on(&mut self) -> bool {
+    pub(in super::super) fn goes_on(&mut self) -> bool {
         self.frames += 1;
         self.waits.iter_mut().for_each(|(left, _)| *left = left.saturating_sub(1));
         for (_, set) in self.waits.extract_if(.., |(left, _)| *left == 0) {
-            if let Err(e) = std::thread::Builder::new().name("pc-mvfg-shots".into()).spawn(move || set.iter().for_each(One::write)) {
-                tracing::warn!("MVFG: a set of pictures is not written: {e}");
+            let name = format!("pc-{}-shots", self.prefix);
+            if let Err(e) = std::thread::Builder::new().name(name).spawn(move || set.iter().for_each(One::write)) {
+                tracing::warn!("{}: a set of pictures is not written: {e}", self.who);
             }
         }
         self.sets < SETS && self.frames.is_multiple_of(self.every)
+    }
+
+    /// Whether the next frame will want a set of pictures (used by generators that keep a previous picture only on demand).
+    pub(in super::super) fn next_wanted(&self) -> bool {
+        self.sets < SETS && (self.frames + 1).is_multiple_of(self.every)
     }
 
     /// The set of this frame: the engine's picture before, those made, and its next. `runs`: that many frames later the list has run.
     ///
     /// # Safety
     /// `list` is open; the pictures are at home and live until it has run.
-    pub(super) unsafe fn take(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, pictures: &[&ID3D12Resource], runs: u32) {
+    pub(in super::super) unsafe fn take(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, pictures: &[&ID3D12Resource], runs: u32) {
         self.sets += 1;
-        let files = names(self.frames, pictures.len().saturating_sub(2));
+        let files = names(self.prefix, self.frames, pictures.len().saturating_sub(2));
         // SAFETY: the caller's.
         unsafe { self.copies(device, list, pictures, files, runs) }
     }
@@ -113,11 +136,15 @@ impl Shots {
     /// # Safety
     /// As [`Self::take`].
     unsafe fn copies(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, pictures: &[&ID3D12Resource], files: Vec<String>, runs: u32) {
+        let who = self.who;
         // SAFETY: the caller's.
-        let set = pictures.iter().zip(files).map(|(picture, file)| unsafe { back(device, list, picture) }.map(|(memory, lies)| One { file: self.folder.join(file), memory, lies }));
+        let set = pictures
+            .iter()
+            .zip(files)
+            .map(|(picture, file)| unsafe { back(device, list, picture) }.map(|(memory, lies)| One { who, file: self.folder.join(file), memory, lies }));
         match set.collect() {
             Ok(set) => self.waits.push((runs, set)),
-            Err(why) => tracing::warn!("MVFG: a set of pictures is not taken: {why}"),
+            Err(why) => tracing::warn!("{who}: a set of pictures is not taken: {why}"),
         }
     }
 }
@@ -168,8 +195,8 @@ fn texels(all: &[u8], format: DXGI_FORMAT, [width, height]: [usize; 2], pitch: u
 impl One {
     fn write(&self) {
         match self.png().and_then(|png| std::fs::write(&self.file, png).map_err(|e| e.to_string())) {
-            Ok(()) => tracing::info!("MVFG: {} written", name(&self.file)),
-            Err(why) => tracing::warn!("MVFG: {}: {why}", name(&self.file)),
+            Ok(()) => tracing::info!("{}: {} written", self.who, name(&self.file)),
+            Err(why) => tracing::warn!("{}: {}: {why}", self.who, name(&self.file)),
         }
     }
 
@@ -199,7 +226,26 @@ mod tests {
 
     #[test]
     fn a_set_is_called_in_the_order_it_is_shown() {
-        assert_eq!(names(400, 2), ["mvfg-400-0-real.png", "mvfg-400-1-made-of-2.png", "mvfg-400-2-made-of-2.png", "mvfg-400-3-real.png"]);
+        assert_eq!(names("mvfg", 400, 2), ["mvfg-400-0-real.png", "mvfg-400-1-made-of-2.png", "mvfg-400-2-made-of-2.png", "mvfg-400-3-real.png"]);
+        assert_eq!(names("fsr", 400, 1), ["fsr-400-0-real.png", "fsr-400-1-made-of-1.png", "fsr-400-2-real.png"]);
+    }
+
+    #[test]
+    fn next_wanted_matches_the_frame_before_each_of_four_sets() {
+        let mut shots = Shots::to_as("fsr", "FSR", PathBuf::new(), 3);
+        assert_eq!(shots.other(0), None, "fsr shots never request twins");
+        let (mut before, mut taken) = (Vec::new(), Vec::new());
+        for frame in 1..=20 {
+            if shots.goes_on() {
+                shots.sets += 1;
+                taken.push(frame);
+            }
+            if shots.next_wanted() {
+                before.push(frame);
+            }
+        }
+        assert_eq!(taken, [3, 6, 9, 12]);
+        assert_eq!(before, [2, 5, 8, 11]);
     }
 
     #[test]

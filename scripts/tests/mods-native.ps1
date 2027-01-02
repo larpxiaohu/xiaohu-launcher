@@ -413,7 +413,7 @@ try {
         $bad = @($NativeModsEnglish.Keys | Where-Object { $l = [string]$m."launcher.mods.native_$_"; -not $l -or (& $marks $l) -cne (& $marks $NativeModsEnglish[$_]) -or (($l -ceq $NativeModsEnglish[$_]) -ne ($tag -eq 'en') -and $_ -ne 'offer_ok') })
         Test-That (-not $bad.Count) "$tag has all its words ($($bad -join ', '))"
     }
-    Test-That ($files.Count -eq 11) 'in 11 languages'
+    Test-That ($files.Count -eq 12) 'in 12 languages'
     & $fresh "XIAOHU_ENGINE=native`r`nXIAOHU_LANGUAGE=de`r`n"; Update-ModsUi
     Test-That ($ui.ModsNatState.Text -like 'Aus,*') "the page speaks the player's language ($($ui.ModsNatState.Text))"
 } catch {

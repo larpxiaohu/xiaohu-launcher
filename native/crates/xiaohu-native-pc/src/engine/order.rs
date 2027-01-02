@@ -76,6 +76,12 @@
 //! a thread to sleep is seen behind the last, the frame before says how many are still to come ([`State::jobs_before`]), so that what is last just then is not
 //! taken for the frame's end. What it cannot see: a job that goes ahead takes spare blocks, and one of the lighting's may stand for those.
 //!
+//! `XIAOHU_NATIVE_PC_EARLY_LONG=1` (off until it is measured; the part `early_long`): lowers the promotion floor to [`EARLY_LONG_US`] across the whole ring,
+//! widens the balance gate to `3 * (threads - 1)` so 2–3.5 ms jobs start near `t = 0` instead of waiting for the ring total to drain, allows up to
+//! `threads - 2` threads ahead of order ([`may_go_ahead_early`]), skips a ring head known by `ready_at` to be unready for the oldest ready job behind it
+//! while leaving at least one thread for the head, uses `own`/`from` learning for every non-lighting kind, and falls back to the stock scheduler whenever
+//! spare command blocks drop to [`EARLY_SPARE_FLOOR`] or fewer.
+//!
 //! `XIAOHU_NATIVE_PC_JOB_ORDER=0` leaves all of it as the engine has it. What was measured is in the log either way.
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -84,12 +90,13 @@ use std::time::{Duration, Instant};
 
 use super::light_halves::{self, Half};
 use super::own_core;
-use super::parts::{FAST_CORES, FULL_PC, OWN_CORE, SHORT_FIRST, TAIL_FIRST};
+use super::parts::{EARLY_LONG, FAST_CORES, FULL_PC, OWN_CORE, RANK_CACHE, SHORT_FIRST, STREAM_YIELD, TAIL_FIRST};
 use crate::system::cores;
 use xiaohu_native_game::hooks::{Hooks, PhaseRing};
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
 };
+use windows_sys::Win32::System::Threading::{WaitOnAddress, WakeByAddressAll};
 
 /// The engine numbers its kinds of jobs; there are fewer than so many. And no more than so many wait at once.
 const KINDS: usize = 256;
@@ -103,6 +110,11 @@ const LONG: u32 = 3_000;
 
 /// The same with [`TAIL_FIRST`], for the jobs at a frame's end ([`is_tail`]): they are what is left when the threads run out of work.
 const TAIL: u32 = 1_200;
+/// The least a job has to take to go ahead of its turn with [`EARLY_LONG`] (microseconds).
+const EARLY_LONG_US: u32 = 1_000;
+/// When spare command blocks drop to this count or fewer, [`EARLY_LONG`] falls back to the stock scheduler so early jobs do not starve the ring for blocks.
+const EARLY_SPARE_FLOOR: u32 = 6;
+
 /// A job that takes no more than this longer than usual did not stand (microseconds).
 const STOOD: u32 = 300;
 
@@ -155,6 +167,11 @@ struct Took {
 thread_local! {
     /// The job this thread is about to record.
     static TOOK: Cell<Option<Took>> = const { Cell::new(None) };
+    /// Whether the pending [`TOOK`] job incremented `halves_ahead`.
+    static TOOK_HALF: Cell<bool> = const { Cell::new(false) };
+    /// When this thread took that job out of the ring `(kind, us since frame start)`: kept per-thread so concurrent workers of the same kind
+    /// (such as `g-buffer, opaque`) do not overwrite each other's `taken` timestamp before `ready_at` reads it.
+    static TAKEN_AT: Cell<Option<(usize, u32)>> = const { Cell::new(None) };
     /// How long the one it records usually takes (microseconds; nought: it records none that was in the ring).
     static TAKES: Cell<u32> = const { Cell::new(0) };
     /// The render phase this thread is recording right now.
@@ -232,6 +249,12 @@ struct State {
     half: unsafe fn(usize) -> Option<Half>,
     /// Whether [`TAIL_FIRST`] works just now.
     tail: fn() -> bool,
+    /// Whether [`EARLY_LONG`] works just now.
+    early_long: fn() -> bool,
+    /// How many spare command blocks are left (`None`: unknown).
+    spare_left: fn() -> Option<u32>,
+    /// Since the last log line, with [`EARLY_LONG`]: `[promoted ahead, skipped unready head, held back by spare-block floor]`.
+    early_stats: [AtomicU64; 3],
     /// Whether short jobs go before the engine's other threads now ([`short_ones_now`]; a test says so itself).
     short: fn() -> bool,
     others: AtomicU32,
@@ -257,6 +280,8 @@ static MADE: AtomicUsize = AtomicUsize::new(0);
 struct Waits {
     takes: u32,
     ready: bool,
+    /// Whether `k.ready > now` (waiting on culling before `invoke()`), ignoring mid-job `from`/`own` which do not apply at the ring head.
+    head_unready: bool,
     /// How long the job takes that no thread takes before this one: the second half of the lighting behind the first.
     leads: u32,
     /// It is a half of the lighting: how long both take together, by turns or not. (Any other job: nothing.)
@@ -294,6 +319,11 @@ fn may_go_ahead(threads: u32, more: bool) -> u32 {
     if more { threads.saturating_sub(3).max(threads / 2) } else { threads / 2 }
 }
 
+/// With [`EARLY_LONG`]: all but two threads may run ahead of order (where that is more than half), leaving two threads to drain the ring head.
+fn may_go_ahead_early(threads: u32) -> u32 {
+    threads.saturating_sub(2).max(threads / 2)
+}
+
 fn more_go_ahead() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_JOBS_AHEAD"))
@@ -319,6 +349,40 @@ fn choice(waits: &[Waits], threads: u32, long: u32, may: May) -> usize {
         }
     }
     chosen.0
+}
+
+/// Like [`choice`], for [`EARLY_LONG`]:
+/// * promotes any ready job of at least `long` (down to [`EARLY_LONG_US`]) using a `3 * (threads - 1)` balance gate so 2–3.5 ms jobs start near `t = 0`;
+/// * when no job is promoted and the ring head (`waits[0]`) is known to be unready before `invoke()` (`head_unready`), and `skip_head` is true
+///   (at least one other thread remains to serve the head in order), picks the oldest ready job behind it instead of stalling a worker on the head.
+/// Returns `(chosen, skipped_unready_head)`.
+fn choice_early(waits: &[Waits], threads: u32, long: u32, may: May, skip_head: bool) -> (usize, bool) {
+    if waits.is_empty() {
+        return (0, false);
+    }
+    let all: u64 = waits.iter().map(|w| u64::from(w.takes)).sum();
+    let others = 3 * u64::from(threads.max(2) - 1);
+    let mut chosen = (0usize, 0u32);
+    for (k, w) in waits.iter().enumerate() {
+        let allowed = match may {
+            May::Nothing => false,
+            May::OtherHalf => w.pair.is_some(),
+            May::Any => true,
+        };
+        let Some(counts) = w.counts(long).filter(|_| allowed && w.ready) else { continue };
+        if counts > chosen.1 && u64::from(w.together()) * others >= all.saturating_sub(u64::from(w.takes)) {
+            chosen = (k, counts);
+        }
+    }
+    if chosen.1 > 0 {
+        return (chosen.0, false);
+    }
+    if skip_head && waits[0].head_unready {
+        if let Some(k) = waits.iter().enumerate().skip(1).find_map(|(k, w)| w.ready.then_some(k)) {
+            return (k, true);
+        }
+    }
+    (0, false)
 }
 
 /// By how much sooner a frame would be done at the most if its lighting, which `began` and was `done` then, were two halves side by side: no sooner than one
@@ -470,6 +534,411 @@ fn raise(rank: THREAD_PRIORITY) -> Option<i32> {
     }
 }
 
+/// Bumped before and after external priority changes in `system/threads.rs` so cached recording-thread ranks re-read the OS priority.
+static RANK_GEN: AtomicU64 = AtomicU64::new(0);
+static RANK_CALLS: AtomicU64 = AtomicU64::new(0);
+static RANK_JOBS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn rank_changed() {
+    if RANK_CACHE.is_in_place() {
+        RANK_GEN.fetch_add(1, SeqCst);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldRank {
+    epoch: u64,
+    own: i32,
+    now: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FinishRank {
+    epoch: u64,
+    expected_now: i32,
+    after: i32,
+    clear: bool,
+}
+
+thread_local! {
+    static HELD_RANK: Cell<Option<HeldRank>> = const { Cell::new(None) };
+}
+
+/// Steps a thread's cached priority for one recording job, sparing `GetThreadPriority`/`SetThreadPriority` across consecutive jobs.
+/// Returns `Some(FinishRank)` when `finish_rank` must restore the priority after the job runs.
+fn step_rank(
+    held: &mut Option<HeldRank>,
+    epoch: u64,
+    target: Option<i32>,
+    keep: Option<i32>,
+    mut get: impl FnMut() -> i32,
+    mut set: impl FnMut(i32) -> bool,
+) -> Option<FinishRank> {
+    let mut h = match *held {
+        Some(mut h) => {
+            if h.epoch != epoch {
+                let cur = get();
+                if cur == h.now {
+                    h.epoch = epoch;
+                } else {
+                    h = HeldRank { epoch, own: cur, now: cur };
+                }
+            }
+            h
+        }
+        None => {
+            target?;
+            let cur = get();
+            HeldRank { epoch, own: cur, now: cur }
+        }
+    };
+    if !(-15..=15).contains(&h.own) {
+        *held = None;
+        return None;
+    }
+    let want = match target {
+        Some(t) if (-15..t).contains(&h.own) => t,
+        _ => h.own,
+    };
+    if h.now != want && set(want) {
+        h.now = want;
+    }
+    let after = match keep {
+        Some(k) if (-15..k).contains(&h.own) => k,
+        _ => h.own,
+    };
+    if keep.is_none() && h.now == h.own {
+        *held = None;
+        return None;
+    }
+    *held = Some(h);
+    (h.now > after).then_some(FinishRank { epoch, expected_now: h.now, after, clear: keep.is_none() })
+}
+
+/// Restores priority after a job that needed a higher rank than `f.after`, without clobbering an external change made mid-job.
+fn finish_rank(
+    held: &mut Option<HeldRank>,
+    f: FinishRank,
+    epoch_now: u64,
+    mut get: impl FnMut() -> i32,
+    mut set: impl FnMut(i32) -> bool,
+) {
+    if epoch_now != f.epoch {
+        let cur = get();
+        if cur != f.expected_now {
+            *held = if f.clear { None } else { Some(HeldRank { epoch: epoch_now, own: cur, now: cur }) };
+            return;
+        }
+    }
+    let restored = set(f.after);
+    if f.clear {
+        *held = None;
+    } else if let Some(h) = held.as_mut() {
+        h.epoch = epoch_now;
+        if restored {
+            h.now = f.after;
+        }
+    }
+}
+
+/// Drops a cached priority back to `own` when `RANK_CACHE` is turned off mid-run, without clobbering external changes.
+fn flush_rank(held: &mut Option<HeldRank>, epoch: u64, mut get: impl FnMut() -> i32, mut set: impl FnMut(i32) -> bool) {
+    let Some(h) = held.take() else { return };
+    if h.now == h.own {
+        return;
+    }
+    if h.epoch != epoch && get() != h.now {
+        return;
+    }
+    let _ = set(h.own);
+}
+
+enum RankRestore {
+    Plain(i32, bool),
+    Cached(FinishRank, bool),
+}
+
+struct RankGuard {
+    restore: Option<RankRestore>,
+}
+
+impl Drop for RankGuard {
+    fn drop(&mut self) {
+        let Some(restore) = self.restore.take() else { return };
+        match restore {
+            RankRestore::Plain(own, count) => {
+                if count {
+                    RANK_CALLS.fetch_add(1, Relaxed);
+                }
+                // SAFETY: the calling thread's own.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };
+            }
+            RankRestore::Cached(finish, count) => {
+                let mut held = HELD_RANK.get();
+                let epoch_now = RANK_GEN.load(SeqCst);
+                finish_rank(
+                    &mut held,
+                    finish,
+                    epoch_now,
+                    || {
+                        if count {
+                            RANK_CALLS.fetch_add(1, Relaxed);
+                        }
+                        // SAFETY: the calling thread's own.
+                        unsafe { GetThreadPriority(GetCurrentThread()) }
+                    },
+                    |prio| {
+                        if count {
+                            RANK_CALLS.fetch_add(1, Relaxed);
+                        }
+                        // SAFETY: the calling thread's own.
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(prio)).is_ok() }
+                    },
+                );
+                HELD_RANK.set(held);
+            }
+        }
+    }
+}
+
+fn enter_rank_cached(target: Option<i32>, keep: Option<i32>, count: bool) -> RankGuard {
+    let mut held = HELD_RANK.get();
+    let epoch = RANK_GEN.load(SeqCst);
+    let finish = step_rank(
+        &mut held,
+        epoch,
+        target,
+        keep,
+        || {
+            if count {
+                RANK_CALLS.fetch_add(1, Relaxed);
+            }
+            // SAFETY: the calling thread's own.
+            unsafe { GetThreadPriority(GetCurrentThread()) }
+        },
+        |prio| {
+            if count {
+                RANK_CALLS.fetch_add(1, Relaxed);
+            }
+            // SAFETY: the calling thread's own.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(prio)).is_ok() }
+        },
+    );
+    HELD_RANK.set(held);
+    RankGuard { restore: finish.map(|f| RankRestore::Cached(f, count)) }
+}
+
+fn flush_cached_rank(count: bool) {
+    let mut held = HELD_RANK.get();
+    if held.is_none() {
+        return;
+    }
+    let epoch = RANK_GEN.load(SeqCst);
+    flush_rank(
+        &mut held,
+        epoch,
+        || {
+            if count {
+                RANK_CALLS.fetch_add(1, Relaxed);
+            }
+            // SAFETY: the calling thread's own.
+            unsafe { GetThreadPriority(GetCurrentThread()) }
+        },
+        |prio| {
+            if count {
+                RANK_CALLS.fetch_add(1, Relaxed);
+            }
+            // SAFETY: the calling thread's own.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(prio)).is_ok() }
+        },
+    );
+    HELD_RANK.set(held);
+}
+
+fn rank_cache_line() -> String {
+    if !RANK_CACHE.is_in_place() {
+        return String::new();
+    }
+    let calls = RANK_CALLS.swap(0, Relaxed);
+    let jobs = RANK_JOBS.swap(0, Relaxed);
+    if jobs == 0 {
+        String::new()
+    } else {
+        format!("; rank cache: {calls} priority calls for {jobs} jobs")
+    }
+}
+
+/// Which background subsystem yielded to active frame recording ([`STREAM_YIELD`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum YieldKind {
+    Reads,
+    Files,
+}
+
+/// Bit-packed recording-window gate for [`STREAM_YIELD`]:
+/// - bits 0..8: recording threads currently inside `State::record` (at most 8);
+/// - bits 8..16: synchronous waiters (`Left::wait`, `Files::wait`) that must never stall;
+/// - bits 16..32: backlog wake epoch bumped when read/file queues reach their high-water mark.
+static GATE: AtomicU32 = AtomicU32::new(0);
+const RECORDING_MASK: u32 = 0x0000_00FF;
+const WAITER_MASK: u32 = 0x0000_FF00;
+const WAITER_ONE: u32 = 1 << 8;
+const EPOCH_ONE: u32 = 1 << 16;
+/// Upper bound on one gap wait so a hitched recording frame can never starve streaming.
+const GAP_WAIT_MS: u32 = 12;
+
+static YIELD_READS_WAITS: AtomicU64 = AtomicU64::new(0);
+static YIELD_READS_US: AtomicU64 = AtomicU64::new(0);
+static YIELD_UNPACK_LOW: AtomicU64 = AtomicU64::new(0);
+static YIELD_FILES_WAITS: AtomicU64 = AtomicU64::new(0);
+static YIELD_FILES_US: AtomicU64 = AtomicU64::new(0);
+static YIELD_URGENT_WAKES: AtomicU64 = AtomicU64::new(0);
+static YIELD_BACKLOG_WAKES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+const fn gate_yields(gate: u32) -> bool {
+    (gate & RECORDING_MASK) != 0 && (gate & WAITER_MASK) == 0
+}
+
+/// Whether background streaming work should yield to active frame recording right now.
+#[inline]
+pub(crate) fn stream_yield_active() -> bool {
+    STREAM_YIELD.is_in_place()
+        && STREAM_YIELD.works()
+        && crate::render::frames::of_the_world()
+        && gate_yields(GATE.load(Acquire))
+}
+
+/// Marks a recording thread active in `GATE` and drops it when the job finishes (or unwinds).
+struct RecordingGuard;
+
+fn enter_recording() -> Option<RecordingGuard> {
+    if !STREAM_YIELD.is_in_place() {
+        return None;
+    }
+    let prev = GATE.fetch_add(1, AcqRel);
+    if (prev & RECORDING_MASK) == 0 && (prev & WAITER_MASK) == 0 && STREAM_YIELD.works() && crate::render::frames::of_the_world() {
+        xiaohu_native_sound::set_packets_yield(true);
+    }
+    Some(RecordingGuard)
+}
+
+impl Drop for RecordingGuard {
+    fn drop(&mut self) {
+        let prev = GATE.fetch_sub(1, AcqRel);
+        if (prev & RECORDING_MASK) == 1 {
+            xiaohu_native_sound::set_packets_yield(false);
+            // SAFETY: static 4-byte atomic; wakes background streaming threads once the last recording job finishes.
+            unsafe { WakeByAddressAll(GATE.as_ptr().cast()) };
+        }
+    }
+}
+
+/// Guard held while a thread synchronously waits on reads or file textures (`Left::wait`, `Files::wait`):
+/// immediately lifts the recording gate so no frame or loader thread ever stalls on yielded work.
+pub(crate) struct UrgentStreamWait(bool);
+
+pub(crate) fn urgent_stream_wait() -> UrgentStreamWait {
+    if !STREAM_YIELD.is_in_place() {
+        return UrgentStreamWait(false);
+    }
+    let prev = GATE.fetch_add(WAITER_ONE, AcqRel);
+    if (prev & WAITER_MASK) == 0 && (prev & RECORDING_MASK) != 0 {
+        YIELD_URGENT_WAKES.fetch_add(1, Relaxed);
+        xiaohu_native_sound::set_packets_yield(false);
+        // SAFETY: static 4-byte atomic; wakes yielded streaming threads at once.
+        unsafe { WakeByAddressAll(GATE.as_ptr().cast()) };
+    }
+    UrgentStreamWait(true)
+}
+
+impl Drop for UrgentStreamWait {
+    fn drop(&mut self) {
+        if self.0 {
+            GATE.fetch_sub(WAITER_ONE, Release);
+        }
+    }
+}
+
+/// Wakes yielded streaming threads early when a read or texture queue reaches its backlog cap.
+pub(crate) fn wake_stream_yield() {
+    if !STREAM_YIELD.is_in_place() {
+        return;
+    }
+    GATE.fetch_add(EPOCH_ONE, Release);
+    YIELD_BACKLOG_WAKES.fetch_add(1, Relaxed);
+    // SAFETY: static 4-byte atomic.
+    unsafe { WakeByAddressAll(GATE.as_ptr().cast()) };
+}
+
+/// Notes one read unpacked at `BELOW_NORMAL` while recording was active.
+pub(crate) fn note_unpack_low() {
+    YIELD_UNPACK_LOW.fetch_add(1, Relaxed);
+}
+
+/// Waits on `gate` until recording ends, an urgent waiter arrives, the backlog epoch advances,
+/// `keep_waiting` becomes false, or `timeout_ms` elapses. Must never be called with a lock held.
+fn wait_on_gate(gate: &AtomicU32, timeout_ms: u32, mut keep_waiting: impl FnMut() -> bool) -> Duration {
+    let began = Instant::now();
+    let limit = Duration::from_millis(u64::from(timeout_ms));
+    let start_epoch = gate.load(Acquire) & !0xFFFF;
+    loop {
+        let g = gate.load(Acquire);
+        if !gate_yields(g) || (g & !0xFFFF) != start_epoch || !keep_waiting() {
+            break;
+        }
+        let left = limit.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        let wait_ms = u32::try_from(left.as_millis()).unwrap_or(timeout_ms).max(1);
+        // SAFETY: `gate` is a valid 4-byte `AtomicU32` and `g` is a local 4-byte `u32`.
+        let ok = unsafe { WaitOnAddress(gate.as_ptr().cast(), (&raw const g).cast(), 4, wait_ms) };
+        if ok == 0 {
+            break;
+        }
+    }
+    began.elapsed()
+}
+
+/// Yields the calling background thread until the inter-frame gap (or urgent/backlog wake or [`GAP_WAIT_MS`]).
+/// Callers must hold no locks when entering.
+pub(crate) fn wait_for_gap_counted(kind: YieldKind) {
+    let waited = wait_on_gate(&GATE, GAP_WAIT_MS, || STREAM_YIELD.works());
+    let us = waited.as_micros() as u64;
+    match kind {
+        YieldKind::Reads => {
+            YIELD_READS_WAITS.fetch_add(1, Relaxed);
+            YIELD_READS_US.fetch_add(us, Relaxed);
+        }
+        YieldKind::Files => {
+            YIELD_FILES_WAITS.fetch_add(1, Relaxed);
+            YIELD_FILES_US.fetch_add(us, Relaxed);
+        }
+    }
+}
+
+/// Periodic log line for [`STREAM_YIELD`]; `None` when the part is not in place.
+pub(crate) fn stream_yield_line() -> Option<String> {
+    if !STREAM_YIELD.is_in_place() {
+        return None;
+    }
+    let rw = YIELD_READS_WAITS.swap(0, Relaxed);
+    let rus = YIELD_READS_US.swap(0, Relaxed);
+    let ul = YIELD_UNPACK_LOW.swap(0, Relaxed);
+    let fw = YIELD_FILES_WAITS.swap(0, Relaxed);
+    let fus = YIELD_FILES_US.swap(0, Relaxed);
+    let uw = YIELD_URGENT_WAKES.swap(0, Relaxed);
+    let bw = YIELD_BACKLOG_WAKES.swap(0, Relaxed);
+    let sp = xiaohu_native_sound::packets_yielded();
+    let each_ms = |us: u64, n: u64| if n == 0 { 0.0 } else { us as f64 / 1000.0 / n as f64 };
+    Some(format!(
+        "stream yield: reads waited {rw} times ({:.1} ms each), {ul} unpacked low; files waited {fw} times ({:.1} ms each); sound {sp} packets yielded; {uw} urgent wakes, {bw} backlog wakes",
+        each_ms(rus, rw),
+        each_ms(fus, fw),
+    ))
+}
+
 impl State {
     fn new(ring: &'static PhaseRing, id: usize, names: &'static [(u32, &'static str)], lock: usize, threads: usize, on: bool) -> State {
         State {
@@ -502,6 +971,9 @@ impl State {
             halves: Default::default(),
             half: light_halves::which,
             tail: || TAIL_FIRST.on(),
+            early_long: || EARLY_LONG.on(),
+            spare_left: super::blocks::spare_left,
+            early_stats: [const { AtomicU64::new(0) }; 3],
             short: short_ones_now,
             others: AtomicU32::new(0),
             work: AtomicU32::new(0),
@@ -530,6 +1002,13 @@ impl State {
         let halves = self.halves.each_ref().map(|half| half.each_ref().map(|at| at.swap(0, Relaxed)));
         self.jobs_before.store(jobs, Relaxed);
         let done = last / 256;
+        if now - before > 1_000_000 {
+            // Long pause (loading screen, menu, minimised window): clear stale `ready`/`from` timestamps so `early_long` does not skip ready heads.
+            for k in &self.kinds {
+                k.ready.store(0, Relaxed);
+                k.from.store(0, Relaxed);
+            }
+        }
         // (Not what lies between two worlds.)
         if done == 0 || now - before > 1_000_000 {
             return;
@@ -566,10 +1045,9 @@ impl State {
 
     /// What one of `threads` threads may take ahead of its turn now, when it has the ring's lock. Both halves of the lighting are one turn; but at least one thread
     /// always keeps the order, or the first job of the ring could wait for all of them.
-    fn may_take(&self, threads: u32) -> May {
+    fn may_take_with(&self, threads: u32, most: u32) -> May {
         let (ahead, halves) = (self.ahead.load(Acquire), self.halves_ahead.load(Acquire));
         let turns = ahead - u32::from(halves > 1).min(ahead);
-        let most = may_go_ahead(threads, more_go_ahead());
         if !self.on || ahead + 1 >= threads {
             May::Nothing
         } else if turns < most {
@@ -579,6 +1057,14 @@ impl State {
         } else {
             May::Nothing
         }
+    }
+
+    fn may_take(&self, threads: u32) -> May {
+        self.may_take_with(threads, may_go_ahead(threads, more_go_ahead()))
+    }
+
+    fn may_take_early(&self, threads: u32) -> May {
+        self.may_take_with(threads, may_go_ahead_early(threads))
     }
 
     /// How long both halves of the lighting take together.
@@ -592,6 +1078,7 @@ impl State {
     /// # Safety
     /// The engine's ring, locked by the calling thread, and its jobs.
     unsafe fn take(&self, ring: usize) -> Option<Took> {
+        TAKEN_AT.set(None);
         let r = self.ring;
         let now = self.now();
         // SAFETY (all of it): by contract. A job is a record that stays, with its kind's number in it.
@@ -616,7 +1103,8 @@ impl State {
             while n < count.min(MOST) && job(n) != 0 {
                 let pair = half(job(n)).map(|_| self.both_halves());
                 if let Some(k) = self.kinds.get(kind(job(n))) {
-                    waits[n] = Waits { takes: k.takes.load(Relaxed), ready: k.ready.load(Relaxed) <= now, leads: 0, pair, tail: false };
+                    let head_unready = k.ready.load(Relaxed) > now;
+                    waits[n] = Waits { takes: k.takes.load(Relaxed), ready: !head_unready, head_unready, leads: 0, pair, tail: false };
                 }
                 match half(job(n)) {
                     Some(Half::First) => first = Some(n),
@@ -633,7 +1121,18 @@ impl State {
             if n == 0 {
                 return None;
             }
-            if self.on && (self.tail)() {
+            let early = self.on && (self.early_long)();
+            if early {
+                for at in 0..n {
+                    let number = kind(job(at));
+                    let Some(k) = self.kinds.get(number).filter(|_| waits[at].pair.is_none() && Some(number) != self.lighting) else { continue };
+                    waits[at] = match k.own.load(Relaxed) {
+                        // (In its turn once, however long it is: only there it is learnt how long it takes by itself.)
+                        0 => Waits { ready: false, ..waits[at] },
+                        own => Waits { takes: own, ready: waits[at].ready && k.from.load(Relaxed) <= now, ..waits[at] },
+                    };
+                }
+            } else if self.on && (self.tail)() {
                 // (A frame's jobs are counted as they are queued, one after the other, and threads take the first meanwhile. Behind the last lies what sends a
                 // thread to sleep: where that is seen all of them are there. Until then the frame before says how many are still to come; else what is last
                 // just now would be taken for the frame's end. In a test nobody counts them.)
@@ -653,34 +1152,89 @@ impl State {
             let threads = (self.threads as *const u32).read_volatile();
             // (With the title's compute beside its draws none from far back: it would stand and wait for its turn.)
             let near = if super::threads_async::kept() { n.min(super::threads_async::NEAR) } else { n };
-            let chosen = choice(&waits[..near], threads, self.long, self.may_take(threads));
+            let chosen = if early {
+                if !(self.spare_left)().is_some_and(|left| left > EARLY_SPARE_FLOOR) {
+                    self.early_stats[2].fetch_add(1, Relaxed);
+                    choice(&waits[..near], threads, self.long, self.may_take(threads))
+                } else {
+                    let skip_head = self.ahead.load(Acquire) < may_go_ahead_early(threads);
+                    let (chosen, skipped) = choice_early(&waits[..near], threads, self.long.min(EARLY_LONG_US), self.may_take_early(threads), skip_head);
+                    if chosen > 0 {
+                        self.early_stats[0].fetch_add(1, Relaxed);
+                    }
+                    if skipped {
+                        self.early_stats[1].fetch_add(1, Relaxed);
+                    }
+                    chosen
+                }
+            } else {
+                choice(&waits[..near], threads, self.long, self.may_take(threads))
+            };
+            let mut ahead_half = false;
             if chosen > 0 {
                 put_first(slots, r.len, read, chosen);
                 self.ahead.fetch_add(1, Release);
                 if waits[chosen].pair.is_some() {
                     self.halves_ahead.fetch_add(1, Release);
+                    ahead_half = true;
                 }
             }
             super::blocks::took(job(0));
             let kind = kind(job(0));
             self.kinds.get(kind)?.taken.store(now, Relaxed);
+            TAKEN_AT.set(Some((kind, now)));
             Some(Took { kind, ahead: chosen > 0 })
+                .inspect(|_| TOOK_HALF.set(ahead_half))
         }
     }
 
     /// The job a thread took is recorded now, by `f`.
     fn record<T>(&self, took: Took, half: Option<Half>, f: impl FnOnce() -> T) -> T {
+        let _recording = enter_recording();
         let kind = &self.kinds[took.kind];
         let began = self.now();
         // (The halves of the lighting stand as high as all of it would.)
         let stands_for = if half.is_some() { self.both_halves() } else { kind.takes.load(Relaxed) };
-        kind.ready.store(ready_at(kind.ready.load(Relaxed), kind.taken.load(Relaxed), began), Relaxed);
+        let taken = TAKEN_AT.take().and_then(|(k, t)| (k == took.kind).then_some(t)).unwrap_or_else(|| kind.taken.load(Relaxed));
+        kind.ready.store(ready_at(kind.ready.load(Relaxed), taken, began), Relaxed);
         kind.begins.store(average(kind.begins.load(Relaxed), began.max(1)), Relaxed);
-        let own = match stands_for >= self.long {
-            _ if !self.on => None,
-            true => raise(above_the_rest()),
-            false if (self.short)() => raise(rank_of_short(above_the_rest())),
-            false => None,
+        let rank_guard = if self.on && RANK_CACHE.is_in_place() {
+            RANK_JOBS.fetch_add(1, Relaxed);
+            let long_job = stands_for >= self.long;
+            let short_on = (self.short)();
+            if RANK_CACHE.works() {
+                let high = above_the_rest().0;
+                let short_rank = rank_of_short(above_the_rest()).0;
+                let target = if long_job { Some(high) } else if short_on { Some(short_rank) } else { None };
+                let keep = short_on.then_some(short_rank);
+                enter_rank_cached(target, keep, true)
+            } else {
+                flush_cached_rank(true);
+                let rank = if long_job { Some(above_the_rest()) } else if short_on { Some(rank_of_short(above_the_rest())) } else { None };
+                let own = rank.and_then(|r| {
+                    RANK_CALLS.fetch_add(1, Relaxed);
+                    // SAFETY: the calling thread's own.
+                    unsafe {
+                        let me = GetCurrentThread();
+                        let own = GetThreadPriority(me);
+                        if (-15..r.0).contains(&own) {
+                            RANK_CALLS.fetch_add(1, Relaxed);
+                            SetThreadPriority(me, r).is_ok().then_some(own)
+                        } else {
+                            None
+                        }
+                    }
+                });
+                RankGuard { restore: own.map(|own| RankRestore::Plain(own, true)) }
+            }
+        } else {
+            let own = match stands_for >= self.long {
+                _ if !self.on => None,
+                true => raise(above_the_rest()),
+                false if (self.short)() => raise(rank_of_short(above_the_rest())),
+                false => None,
+            };
+            RankGuard { restore: own.map(|own| RankRestore::Plain(own, false)) }
         };
         // (Behind the rank: with it the thread need not stand in line there behind the engine's workers.)
         let long = self.on && stands_for >= self.long;
@@ -706,10 +1260,8 @@ impl State {
         let slow = slow.map(|began| began || crate::render::on_slow_core() == Some(true));
         drop(alone);
         drop(there);
-        if let Some(own) = own {
-            // SAFETY: the calling thread's own.
-            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };
-        }
+        drop(rank_guard);
+        drop(_recording);
         let ended = self.now();
         let now = [ended.saturating_sub(began), ran.unwrap_or(crate::render::stages::UNTOLD), kind.takes.load(Relaxed)];
         kind.latest.iter().zip(now).for_each(|(to, now)| to.store(now, Relaxed));
@@ -718,7 +1270,7 @@ impl State {
         // (Two threads with jobs of the same kind may lose one of two readings: it is an average of many.)
         kind.takes.store(average(kind.takes.load(Relaxed), took_it.max(1)), Relaxed);
         // (Also while the part is held off for its turn: then it knows them when it is on again. The lighting is none of its jobs.)
-        if !lighting && (TAIL_FIRST.is_in_place() || (self.tail)()) {
+        if !lighting && (TAIL_FIRST.is_in_place() || EARLY_LONG.is_in_place() || (self.tail)() || (self.early_long)()) {
             let [own, from] = learnt([kind.own.load(Relaxed), kind.from.load(Relaxed)], took.ahead, began, took_it);
             kind.own.store(own, Relaxed);
             kind.from.store(from, Relaxed);
@@ -776,6 +1328,15 @@ impl State {
         )
     }
 
+    /// What [`EARLY_LONG`] did since the last line, for the log; nothing where it is off and did nothing.
+    fn early_long_line(&self) -> String {
+        let [ahead, skipped, held] = self.early_stats.each_ref().map(|n| n.swap(0, Relaxed));
+        if ahead + skipped + held == 0 && !EARLY_LONG.is_in_place() {
+            return String::new();
+        }
+        format!("; early_long: {ahead} ahead ({skipped} skipped unready, {held} spare-held)")
+    }
+
     fn line(&self) -> Option<String> {
         let t = std::mem::replace(&mut *self.tally.lock().unwrap_or_else(PoisonError::into_inner), Tally::NONE);
         if t.frames == 0 {
@@ -818,7 +1379,7 @@ impl State {
                     f64::from(t.much) * 100.0 / f64::from(t.lit)
                 )
             }
-        } + &self.lit_where() + &own_core::said())
+        } + &self.lit_where() + &own_core::said() + &rank_cache_line() + &self.early_long_line())
     }
 }
 
@@ -895,6 +1456,15 @@ extern "system" fn lock_to_take(ring: usize) -> usize {
     let s = STATE.get().expect("there before the engine runs");
     // SAFETY: the function the call was to, with its argument.
     let answer = unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(s.lock)(ring) };
+    let prev_half = TOOK_HALF.replace(false);
+    if let Some(prev) = TOOK.take()
+        && prev.ahead
+    {
+        if prev_half {
+            s.halves_ahead.fetch_sub(1, Release);
+        }
+        s.ahead.fetch_sub(1, Release);
+    }
     // SAFETY: the engine's ring, locked now.
     TOOK.set(unsafe { s.take(ring) });
     answer
@@ -914,6 +1484,7 @@ extern "system" fn record(what: usize) -> u64 {
     // SAFETY: the function this stands in for, with its argument.
     let engines = || unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> u64>(RECORD.load(Acquire))(what) };
     // (The render thread has some of its own, which never were in the ring.)
+    TOOK_HALF.set(false);
     match (STATE.get(), TOOK.take()) {
         (Some(s), Some(took)) => s.record(took, half, engines),
         _ => super::gap::phase(PHASE.get(), engines),
@@ -941,7 +1512,9 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     if on {
         // (Asked here, and not by the first thread that has the ring's lock.)
         let _ = TAIL_FIRST.on();
+        let _ = EARLY_LONG.on();
     }
+    let _ = STREAM_YIELD.on();
     if on && FAST_CORES.wanted() {
         if cores::fast().is_empty() {
             FAST_CORES.is_not("this processor has no slow cores beside six fast ones or more");
@@ -969,6 +1542,9 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         } else {
             FULL_PC.is_there("whoever records a short job goes before the others while other programs leave no processor free");
         }
+    }
+    if on && RANK_CACHE.wanted() {
+        RANK_CACHE.is_there("recording threads remember their priority rank across jobs");
     }
     if on {
         tracing::info!("the engine: the longest recording jobs go first, those of {long} us and more");
@@ -1527,5 +2103,308 @@ mod tests {
         assert!(line.starts_with("recording: 4 frames of 2 jobs; all done "), "{line}");
         assert!(line.contains("last done: lighting 100 %; the longest: lighting "), "{line}");
         assert_eq!(s.line(), None);
+    }
+
+    #[test]
+    fn rank_cache_spares_calls_across_jobs_and_tracks_external_changes() {
+        let mut held = None;
+        let os_prio = Cell::new(0i32);
+        let gets = Cell::new(0u32);
+        let sets = Cell::new(0u32);
+        let get = || {
+            gets.set(gets.get() + 1);
+            os_prio.get()
+        };
+        let set = |p: i32| {
+            sets.set(sets.get() + 1);
+            os_prio.set(p);
+            true
+        };
+
+        // First short job raises 0 -> 1 (1 get + 1 set) and keeps 1 across consecutive short jobs (0 calls).
+        assert_eq!(step_rank(&mut held, 0, Some(1), Some(1), get, set), None);
+        assert_eq!((os_prio.get(), gets.get(), sets.get()), (1, 1, 1));
+        for _ in 0..10 {
+            assert_eq!(step_rank(&mut held, 0, Some(1), Some(1), get, set), None);
+        }
+        assert_eq!((os_prio.get(), gets.get(), sets.get()), (1, 1, 1));
+
+        // Long job raises 1 -> 2 (0 gets, 1 set) and finish_rank restores 2 -> 1 (1 set).
+        let finish = step_rank(&mut held, 0, Some(2), Some(1), get, set).expect("must drop back to short rank");
+        assert_eq!((os_prio.get(), gets.get(), sets.get(), finish.after, finish.clear), (2, 1, 2, 1, false));
+        finish_rank(&mut held, finish, 0, get, set);
+        assert_eq!((os_prio.get(), gets.get(), sets.get()), (1, 1, 3));
+        // Next short job still costs 0 calls.
+        assert_eq!(step_rank(&mut held, 0, Some(1), Some(1), get, set), None);
+        assert_eq!((os_prio.get(), gets.get(), sets.get()), (1, 1, 3));
+
+        // Epoch bump for another thread (OS priority unchanged at 1): 1 get, 0 sets, remembers own=0.
+        assert_eq!(step_rank(&mut held, 1, Some(1), Some(1), get, set), None);
+        assert_eq!((os_prio.get(), gets.get(), sets.get(), held.unwrap().own), (1, 2, 3, 0));
+
+        // External change during a long job: finish_rank must NOT clobber the external priority.
+        let finish = step_rank(&mut held, 1, Some(2), Some(1), get, set).unwrap();
+        os_prio.set(0); // another thread lowered us externally while the job ran
+        finish_rank(&mut held, finish, 2, get, set);
+        assert_eq!((os_prio.get(), held.unwrap().own, held.unwrap().now), (0, 0, 0));
+
+        // External raise to 2: adopted as own=2, never lowered back to 0 when short turns off.
+        os_prio.set(2);
+        assert_eq!(step_rank(&mut held, 3, Some(1), Some(1), get, set), None);
+        assert_eq!((os_prio.get(), held.unwrap().own, held.unwrap().now), (2, 2, 2));
+        assert_eq!(step_rank(&mut held, 3, None, None, get, set), None);
+        assert_eq!((os_prio.get(), held), (2, None));
+
+        // Failed raise never schedules a finish_rank that would raise on drop.
+        os_prio.set(0);
+        assert_eq!(step_rank(&mut held, 3, Some(1), Some(1), get, |_| false), None);
+        assert_eq!((os_prio.get(), held.unwrap().own, held.unwrap().now), (0, 0, 0));
+
+        // Turning short off restores own=0 and clears cache; flush_rank also restores own=0.
+        assert_eq!(step_rank(&mut held, 3, Some(1), Some(1), get, set), None);
+        assert_eq!(os_prio.get(), 1);
+        flush_rank(&mut held, 3, get, set);
+        assert_eq!((os_prio.get(), held), (0, None));
+    }
+
+    #[test]
+    fn rank_cache_keeps_short_rank_on_real_thread_and_restores_on_flush_or_unwind() {
+        std::thread::spawn(|| {
+            // SAFETY: this thread's own priority.
+            let rank = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let own = rank();
+            let high = above_the_rest().0;
+            let short = rank_of_short(above_the_rest()).0;
+            assert!(short > own && high > short);
+
+            let calls_before = RANK_CALLS.load(Relaxed);
+            let gen_before = RANK_GEN.load(SeqCst);
+            // 8 short jobs + 1 long job + 1 short job (would be 30 syscalls uncached).
+            for i in 0..10 {
+                let target = if i == 5 { Some(high) } else { Some(short) };
+                let guard = enter_rank_cached(target, Some(short), true);
+                assert_eq!(rank(), target.unwrap());
+                drop(guard);
+                assert_eq!(rank(), short, "stays at short rank between jobs (i={i})");
+            }
+            let calls_used = RANK_CALLS.load(Relaxed).saturating_sub(calls_before);
+            let gen_bumps = RANK_GEN.load(SeqCst).saturating_sub(gen_before);
+            assert!(calls_used <= 4 + gen_bumps, "expected <= {} syscalls for 10 jobs, got {calls_used}", 4 + gen_bumps);
+
+            // Unwind during a long job must drop back from `high` to `short`.
+            let panicked = std::panic::catch_unwind(|| {
+                let _guard = enter_rank_cached(Some(high), Some(short), false);
+                assert_eq!(rank(), high);
+                panic!("simulated job unwind");
+            });
+            assert!(panicked.is_err());
+            assert_eq!(rank(), short, "unwind restored short rank, never leaked high");
+
+            // Turning cache off restores the thread's original base priority.
+            flush_cached_rank(false);
+            assert_eq!(rank(), own);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn stream_yield_gate_wakes_on_gap_urgent_waiter_backlog_and_timeout() {
+        assert!(!gate_yields(0));
+        assert!(gate_yields(1) && gate_yields(8));
+        assert!(!gate_yields(1 | WAITER_ONE) && !gate_yields(WAITER_ONE));
+        assert!(gate_yields(3 | EPOCH_ONE));
+
+        // 1. Wakes immediately when the last recording job ends (gap opens).
+        let gate = AtomicU32::new(2);
+        std::thread::scope(|s| {
+            let w = s.spawn(|| wait_on_gate(&gate, 2_000, || true));
+            std::thread::sleep(Duration::from_millis(10));
+            gate.fetch_sub(1, AcqRel);
+            std::thread::sleep(Duration::from_millis(5));
+            gate.fetch_sub(1, AcqRel);
+            // SAFETY: local 4-byte atomic outlives scoped thread.
+            unsafe { WakeByAddressAll(gate.as_ptr().cast()) };
+            let waited = w.join().unwrap();
+            assert!(waited < Duration::from_millis(500), "should wake on gap: {waited:?}");
+        });
+
+        // 2. Wakes immediately when an urgent waiter arrives while recording is still active.
+        let gate = AtomicU32::new(4);
+        std::thread::scope(|s| {
+            let w = s.spawn(|| wait_on_gate(&gate, 2_000, || true));
+            std::thread::sleep(Duration::from_millis(10));
+            gate.fetch_add(WAITER_ONE, AcqRel);
+            // SAFETY: local 4-byte atomic outlives scoped thread.
+            unsafe { WakeByAddressAll(gate.as_ptr().cast()) };
+            let waited = w.join().unwrap();
+            assert!(waited < Duration::from_millis(500), "should wake on urgent waiter: {waited:?}");
+        });
+
+        // 3. Wakes immediately when the backlog epoch advances while recording is still active.
+        let gate = AtomicU32::new(4);
+        std::thread::scope(|s| {
+            let w = s.spawn(|| wait_on_gate(&gate, 2_000, || true));
+            std::thread::sleep(Duration::from_millis(10));
+            gate.fetch_add(EPOCH_ONE, Release);
+            // SAFETY: local 4-byte atomic outlives scoped thread.
+            unsafe { WakeByAddressAll(gate.as_ptr().cast()) };
+            let waited = w.join().unwrap();
+            assert!(waited < Duration::from_millis(500), "should wake on backlog epoch: {waited:?}");
+        });
+
+        // 4. Bounded by timeout even if recording never clears (e.g. long shader hitch).
+        let gate = AtomicU32::new(1);
+        let waited = wait_on_gate(&gate, 15, || true);
+        assert!(waited >= Duration::from_millis(5) && waited < Duration::from_millis(500), "timeout bound: {waited:?}");
+
+        // 5. Default off: stream_yield_active is false and stream_yield_line is None unless explicitly enabled.
+        if std::env::var_os("XIAOHU_NATIVE_PC_STREAM_YIELD").is_none() && std::env::var_os("XIAOHU_NATIVE_PC_PARTS").is_none() {
+            assert!(!stream_yield_active());
+            assert_eq!(stream_yield_line(), None);
+        }
+    }
+
+    #[test]
+    fn early_long_promotes_medium_jobs_across_the_ring_and_skips_unready_head() {
+        assert_eq!([1, 2, 3, 4, 5, 6, 8, 11, 16].map(may_go_ahead_early), [0, 1, 1, 2, 3, 4, 6, 9, 14]);
+        assert!((1..=16).all(|n| may_go_ahead_early(n) < n));
+
+        // 8-thread 60 ms ring: a 3.1 ms job is blocked by stock `choice()` (needs >= 4.0 ms) but promoted by `choice_early()` (needs >= 2.73 ms).
+        let mut takes = vec![1_000u32; 57];
+        takes.push(3_100);
+        let waits = ready(&takes);
+        assert_eq!(super::choice(&waits, 8, LONG, May::Any), 0);
+        assert_eq!(choice_early(&waits, 8, EARLY_LONG_US, May::Any, true), (57, false));
+
+        // Unready head (`head_unready`) is skipped for the oldest ready job behind it when `skip_head` is true, and kept when `skip_head` is false.
+        let mut waits = ready(&[500, 400, 600]);
+        waits[0].ready = false;
+        waits[0].head_unready = true;
+        assert_eq!(choice_early(&waits, 8, EARLY_LONG_US, May::Nothing, true), (1, true));
+        assert_eq!(choice_early(&waits, 8, EARLY_LONG_US, May::Nothing, false), (0, false));
+
+        // A head that is only gated by `from`/`own` (`head_unready == false`, `ready == false`) is NOT skipped when it reaches the head.
+        waits[0].head_unready = false;
+        assert_eq!(choice_early(&waits, 8, EARLY_LONG_US, May::Nothing, true), (0, false));
+    }
+
+    #[test]
+    fn early_long_respects_spare_floor_learns_own_and_reports_log_line() {
+        let queue = [Some(90), Some(15), Some(90)];
+        let mut ring = Ring::new(0, true);
+        ring.state.early_long = || true;
+        ring.state.spare_left = || Some(24);
+        ring.takes(&[(15, 2_700), (90, 300)]);
+        ring.queue(&queue);
+
+        // First frame: `own == 0`, so job 15 keeps its turn once and learns `own` when recorded.
+        let first = queue.map(|_| ring.take().1.unwrap());
+        assert_eq!(first.map(|t| (t.kind, t.ahead)), [(90, false), (15, false), (90, false)]);
+        ring.state.record(first[1], None, || std::thread::sleep(Duration::from_millis(3)));
+        assert!(ring.state.kinds[15].own.load(Relaxed) >= 2_500);
+
+        // Second frame with ample spare blocks: job 15 is promoted ahead of job 90.
+        ring.queue(&queue);
+        assert_eq!(ring.take().1, Some(Took { kind: 15, ahead: true }));
+        assert_eq!(ring.state.early_long_line(), "; early_long: 1 ahead (0 skipped unready, 0 spare-held)");
+        assert_eq!(ring.state.early_long_line(), "", "counters reset after reporting");
+
+        // Tight spare blocks (<= EARLY_SPARE_FLOOR): falls back to stock choice, does not promote a 2.7 ms job, and counts `spare-held`.
+        let mut tight = Ring::new(0, true);
+        tight.state.early_long = || true;
+        tight.state.spare_left = || Some(EARLY_SPARE_FLOOR);
+        tight.takes(&[(15, 2_700), (90, 300)]);
+        tight.state.kinds[15].own.store(2_700, Relaxed);
+        tight.state.kinds[90].own.store(300, Relaxed);
+        tight.queue(&queue);
+        assert_eq!(tight.take().1, Some(Took { kind: 90, ahead: false }));
+        assert_eq!(tight.state.early_long_line(), "; early_long: 0 ahead (0 skipped unready, 1 spare-held)");
+    }
+
+    #[test]
+    fn early_long_never_deadlocks_and_shortens_driving_frame() {
+        // Worst-case strict-order completion: no job ends before all jobs ahead of it in the ring have ended, even with an unready head.
+        for threads in [1u32, 2, 3, 4, 6, 8] {
+            let mut ring = Ring::with_threads(125, true, threads);
+            ring.state.early_long = || true;
+            ring.state.spare_left = || Some(24);
+            let kinds = [90u32, 91, 92, 1, 1, 11, 15];
+            let times = [(1, 1_400), (SECOND_HALF, 4_000), (11, 3_100), (15, 2_700), (90, 300), (91, 300), (92, 300)];
+            ring.queue(&kinds.map(Some));
+            ring.halve(3);
+            ring.state.kinds[90].ready.store(u32::MAX, Relaxed);
+            for &(k, us) in &times {
+                if k != 1 && k != SECOND_HALF {
+                    ring.state.kinds[k].own.store(us, Relaxed);
+                }
+            }
+            let (mut taken, mut done) = ([false; 7], [false; 7]);
+            let mut held: Vec<Option<(usize, Took)>> = vec![None; threads as usize];
+            while done.contains(&false) {
+                let mut moved = false;
+                for has in &mut held {
+                    if let Some((place, took)) = *has {
+                        if done[..place].contains(&false) {
+                            continue;
+                        }
+                        ring.state.record(took, as_half(took.kind), || ());
+                        (done[place], *has, moved) = (true, None, true);
+                    }
+                    if taken.contains(&false) {
+                        ring.takes(&times);
+                        let (Some(kind), Some(took)) = ring.take() else { panic!("ring exhausted early") };
+                        let place = (0..kinds.len()).find(|&k| kinds[k] == kind && !taken[k]).unwrap();
+                        (taken[place], *has, moved) = (true, Some((place, took)), true);
+                    }
+                }
+                assert!(moved, "early_long deadlocked with {threads} threads");
+            }
+            assert_eq!((ring.state.ahead.load(Relaxed), ring.state.halves_ahead.load(Relaxed)), (0, 0));
+        }
+
+        // Realistic 8-thread driving ring (~60 ms total work, halved lighting + 2.3-3.9 ms passes late in the ring + early unready passes).
+        let mut jobs: Vec<(u32, u32)> = vec![(3_900, 400), (1_400, 2_000), (1_200, 2_000), (1_500, 0)];
+        jobs.extend([(700, 0); 24]);
+        jobs.extend([(3_100, 500), (3_200, 500), (2_800, 500), (4_000, 0), (3_900, 0), (3_100, 500)]);
+        jobs.extend([(600, 0); 20]);
+        jobs.extend([(2_300, 0), (2_700, 0), (2_700, 0), (1_100, 0)]);
+        let simulate = |early: bool| -> u32 {
+            let mut waits: Vec<(u32, u32)> = jobs.clone();
+            let mut threads = [(0u32, false); 8];
+            while !waits.is_empty() {
+                let free = (0..8).min_by_key(|&i| threads[i].0).unwrap();
+                let now = threads[free].0;
+                threads[free].1 = false;
+                let ahead_now = threads.iter().filter(|t| t.1).count() as u32;
+                let asked: Vec<_> = waits.iter().map(|&(takes, from)| Waits { takes, ready: from <= now, head_unready: from > now, ..Waits::default() }).collect();
+                let k = if early {
+                    let may = if ahead_now < may_go_ahead_early(8) { May::Any } else { May::Nothing };
+                    choice_early(&asked, 8, EARLY_LONG_US, may, ahead_now + 1 < 8).0
+                } else if ahead_now < may_go_ahead(8, false) {
+                    super::choice(&asked, 8, LONG, May::Any)
+                } else {
+                    0
+                };
+                let (takes, from) = waits.remove(k);
+                threads[free] = (now.max(from) + takes, k > 0);
+            }
+            threads.iter().map(|t| t.0).max().unwrap()
+        };
+        let (stock, with_early) = (simulate(false), simulate(true));
+        assert!(with_early + 1_000 <= stock, "expected >= 1.0 ms shorter: stock={stock}, early_long={with_early}");
+    }
+
+    #[test]
+    fn per_thread_taken_timestamp_is_not_clobbered_by_same_kind() {
+        let ring = Ring::new(0, true);
+        let s = &ring.state;
+        s.begins();
+        // Simulate this thread taking kind 67 at t = 0 while another worker overwrote `kinds[67].taken` with a much later timestamp.
+        TAKEN_AT.set(Some((67, 0)));
+        s.kinds[67].taken.store(50_000, Relaxed);
+        std::thread::sleep(Duration::from_millis(2));
+        s.record(Took { kind: 67, ahead: false }, None, || ());
+        assert!(s.kinds[67].ready.load(Relaxed) >= 1_500, "used per-thread taken=0, not clobbered 50_000");
     }
 }

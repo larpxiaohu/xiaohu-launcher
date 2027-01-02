@@ -9,13 +9,18 @@ fn shown(each: u32, made: &[Duration]) -> Vec<(u64, One, f64)> {
     shown_by(Pace::default(), each, made)
 }
 
-fn shown_by(mut pace: Pace<u64>, each: u32, made: &[Duration]) -> Vec<(u64, One, f64)> {
+fn shown_by(pace: Pace<u64>, each: u32, made: &[Duration]) -> Vec<(u64, One, f64)> {
+    // (The engine hands a frame over two before the card has made it.)
+    shown_ahead(pace, each, made, 2)
+}
+
+/// The same where the engine is so many frames ahead of the card.
+fn shown_ahead(mut pace: Pace<u64>, each: u32, made: &[Duration], frames: usize) -> Vec<(u64, One, f64)> {
     let start = Instant::now();
     let (mut all, mut planned) = (Vec::new(), 0);
     for tick in 0..20_000u32 {
         let now = start + Duration::from_micros(100) * tick;
-        // (The engine hands a frame over two before the card has made it.)
-        while planned < made.len() && (planned < 2 || start + made[planned - 2] <= now) {
+        while planned < made.len() && (planned < frames || start + made[planned - frames] <= now) {
             pace.plan(planned as u64, each, planned as u64 + 1);
             planned += 1;
         }
@@ -72,6 +77,52 @@ fn what_may_wait_longer_is_shown_more_evenly_and_later() {
         (uneven, late)
     });
     assert!(whole.0 < half.0 && whole.1 >= half.1, "{half:?} {whole:?}");
+}
+
+#[test]
+fn an_early_frame_s_pictures_are_spread_and_its_own_is_as_late_as_ever() {
+    // 30 ms a frame, and every eighth comes 20 ms late, so that the one behind it follows it after 10 ms. The engine is one frame ahead, as it is where the
+    // processor is the limit. (Two ahead, a fourth frame waits as that one comes, and the oldest is left out whole: then none is early any more.)
+    let made: Vec<_> = (1..=60u64).map(|n| ms(30 * n + if n % 8 == 0 { 20 } else { 0 })).collect();
+    for each in [1, 2, 3] {
+        let [as_it_was, spread] = [false, true].map(|spreads| {
+            let all = shown_ahead(Pace { waits: 0.5, spreads, ..Pace::default() }, each, &made, 1);
+            let gaps: Vec<_> = all.windows(2).skip(20).map(|w| w[1].2 - w[0].2).collect();
+            let real: Vec<_> = all.iter().filter(|a| a.1 == One::Real).map(|a| (a.0, a.2)).collect();
+            (gaps.iter().copied().fold(f64::MAX, f64::min), real, all.len())
+        });
+        let step = 30.0 / f64::from(each + 1);
+        // (A frame that long also makes the steps behind it a little longer.)
+        // (With 4x the frame behind has waited for a step by then, and the engine's own goes at once: there it is better and not good.)
+        assert!(each > 2 || spread.0 > step * 0.45, "{each}: {} of {step}", spread.0);
+        assert!(as_it_was.0 < spread.0, "{each}: {} {}", as_it_was.0, spread.0);
+        assert_eq!((as_it_was.1.len(), as_it_was.2), (spread.1.len(), spread.2), "{each}: nothing more is left out");
+        // The engine's own comes no later, but for what the one who asks has missed.
+        let later = as_it_was.1.iter().zip(&spread.1).map(|(a, b)| b.1 - a.1).fold(f64::MIN, f64::max);
+        assert!(later <= 0.2, "{each}: {later}");
+        let [without, with] = [false, true].map(|spreads| shown_by(Pace { waits: 0.5, spreads, ..Pace::default() }, each, &made).len());
+        assert_eq!(without, with, "{each}: nor where a frame is left out whole");
+    }
+}
+
+#[test]
+fn whoever_shows_them_late_is_counted() {
+    let start = Instant::now();
+    let mut pace = Pace::default();
+    for n in 1..=10 {
+        pace.plan(n, 0, n);
+        assert_eq!(pace.next(n, start + ms(24 * n)), Next::Show(n, One::Real));
+    }
+    assert!(pace.behind_time().is_some_and(|line| line.contains("of 10 pictures 0 were")));
+    let now = start + ms(264);
+    pace.plan(11, 1, 11);
+    assert_eq!(pace.next(11, now), Next::Show(11, One::Generated(0)));
+    assert!(matches!(pace.next(11, now), Next::At(_)));
+    // Twelve milliseconds were its step, and it is handed over after 17.
+    assert_eq!(pace.next(11, now + ms(17)), Next::Show(11, One::Real));
+    let line = pace.behind_time().unwrap();
+    assert!(line.contains("of 2 pictures 1 were") && line.contains("the longest by 5.0 ms"), "{line}");
+    assert_eq!(pace.behind_time(), None);
 }
 
 #[test]

@@ -160,6 +160,64 @@ struct Round {
     memory: Option<[u64; 2]>,
 }
 
+/// How many frames a round had, and how many of them took more than twice as long as the middle one: what a player feels as a hitch.
+fn hitches(times: &[f32]) -> [usize; 2] {
+    let mut sorted: Vec<f32> = times.iter().copied().filter(|t| t.is_finite() && *t > 0.0).collect();
+    sorted.sort_unstable_by(f32::total_cmp);
+    let Some(&middle) = sorted.get(sorted.len() / 2) else { return [0; 2] };
+    [sorted.len(), sorted.len() - sorted.partition_point(|&t| t <= 2.0 * middle)]
+}
+
+impl Round {
+    /// The slowest hundredth of its frames, in frames a second.
+    fn low(&self) -> f32 {
+        1000.0 / self.m.p99
+    }
+
+    /// What the player's list says of it.
+    fn both(&self) -> [f32; 2] {
+        [self.steady, self.low()]
+    }
+}
+
+/// In [`Went::what`]: as the player had it.
+pub(crate) const OWN: &str = "own";
+
+/// One change that was measured: for the player's list of what each brought. It came on top of those that were kept before it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Went {
+    /// The settings that were changed together: the key, the value before ([`OWN`]: the player's) and the value that was tried.
+    pub(crate) what: Vec<[String; 3]>,
+    /// The frames a second and the slowest hundredth, as frames a second too, before it and with it.
+    pub(crate) from: [f32; 2],
+    pub(crate) to: [f32; 2],
+    /// It was kept.
+    pub(crate) took: bool,
+}
+
+impl Went {
+    /// In the results: `step kept 50.00 41.00 52.00 43.00 = crowd_density:own>65%;traffic_density:own>65%`.
+    fn line(&self) -> String {
+        let what: Vec<String> = self.what.iter().map(|[key, from, to]| format!("{key}:{from}>{to}")).collect();
+        let ([a, b], [c, d]) = (self.from, self.to);
+        format!("step {} {a:.2} {b:.2} {c:.2} {d:.2} = {}\n", if self.took { "kept" } else { "back" }, what.join(";"))
+    }
+
+    /// The same read, behind `step `.
+    fn parse(text: &str) -> Option<Went> {
+        let (numbers, what) = text.split_once(" = ")?;
+        let (took, numbers) = numbers.split_once(' ')?;
+        let numbers: Vec<f32> = numbers.split_whitespace().filter_map(|n| n.parse().ok()).filter(|n: &f32| n.is_finite() && *n > 0.0).collect();
+        let [a, b, c, d] = numbers[..] else { return None };
+        let one = |text: &str| {
+            let (key, values) = text.split_once(':')?;
+            let (from, to) = values.split_once('>')?;
+            Some([key, from, to].map(|word| word.trim().to_owned()))
+        };
+        Some(Went { what: what.split(';').map(one).collect::<Option<_>>()?, from: [a, b], to: [c, d], took: took == "kept" })
+    }
+}
+
 /// The frame rate of the middle one of a round's [`PARTS`] parts of equal length (between the two middle ones). Long frames, and a second that was
 /// slower or faster than the others, do not move it as they move the mean. (`times`: how long each frame took, in milliseconds, in their order.)
 fn steady(times: &[f32]) -> Option<f32> {
@@ -239,6 +297,14 @@ pub(crate) struct Tune {
     tries: Vec<(usize, usize, f32, bool)>,
     /// What each step that was taken changed: the levers it was of (two, where two went at once), the frames a second before it and with it.
     won: Vec<(Vec<usize>, f32, f32)>,
+    /// Every change that was measured, for the player's list. And one behind a check, which the next check measures: what it is, and what was before it.
+    went: Vec<Went>,
+    goes: Option<(Vec<[String; 3]>, [f32; 2])>,
+    /// The slowest hundredth of each round in `same`, in frames a second, and how far those of the two equal rounds were apart, in hundredths.
+    lows: Vec<f32>,
+    low_spread: f32,
+    /// Of all rounds: how many frames, and how many of them hitched ([`hitches`]).
+    frames: [usize; 2],
     before: Option<Round>,
     now: Option<Round>,
     noise: f32,
@@ -296,7 +362,7 @@ impl Tune {
         let size = own(PROBE.0).and_then(|own| own.value);
         // (Asked here, of the player's own settings: the run itself has them off.)
         let offers_generated = knows::offers_generated(parts, false, f32::INFINITY, own("frame_generation").as_ref());
-        Tune { goal, has, kept, held, lasts: Duration::ZERO, probe, phase: Phase::Rounds, rounds: [None; 2], probed: None, tried: None, checked: None, trying: Vec::new(), spent: 0, checks: 0, pairs: 0, tried_last: Vec::new(), size, jumped: false, tries: Vec::new(), won: Vec::new(), before: None, now: None, noise: LEAST_NOISE, limit: None, unsteady: false, same: Vec::new(), parts, base: Vec::new(), last: None, cause: None, card_ms: None, offers_generated }
+        Tune { goal, has, kept, held, lasts: Duration::ZERO, probe, phase: Phase::Rounds, rounds: [None; 2], probed: None, tried: None, checked: None, trying: Vec::new(), spent: 0, checks: 0, pairs: 0, tried_last: Vec::new(), size, jumped: false, tries: Vec::new(), won: Vec::new(), went: Vec::new(), goes: None, lows: Vec::new(), low_spread: 0.0, frames: [0; 2], before: None, now: None, noise: LEAST_NOISE, limit: None, unsteady: false, same: Vec::new(), parts, base: Vec::new(), last: None, cause: None, card_ms: None, offers_generated }
     }
 
     /// Whether a measure reaches the goal: the frames a second, and the slowest hundredth near them. (Two hundredths are noise.)
@@ -374,6 +440,8 @@ impl Tune {
     /// The frames of one round. `memory`: what the game has of the card's memory now, and may have.
     pub(super) fn takes(&mut self, name: &str, times: &[f32], memory: Option<[u64; 2]>) {
         let round = Measure::of(times).zip(steady(times)).map(|(m, steady)| Round { m, steady, memory });
+        let [all, hitched] = hitches(times);
+        self.frames = [self.frames[0] + all, self.frames[1] + hitched];
         match name {
             "a" => self.rounds[0] = round,
             "b" => self.rounds[1] = round,
@@ -480,6 +548,12 @@ impl Tune {
         steps
     }
 
+    /// What these levers have now and would have with so many steps, for the player's list ([`Went::what`]).
+    fn what(&self, next: &[(usize, usize)]) -> Vec<[String; 3]> {
+        let of = |i: usize, steps: usize| steps.checked_sub(1).map_or(OWN, |step| self.has[i].steps[step].0).to_owned();
+        next.iter().flat_map(|&(i, to)| self.has[i].lever.keys.iter().map(move |key| [(*key).to_owned(), of(i, self.has[i].taken), of(i, to)])).collect()
+    }
+
     /// The check says that the goal is missed, though the round that picked the set had reached it: one step more, and the check once more. (In a quarter
     /// of the paper PCs' runs that gave up, a lucky round had ended the search: `tune/paper.rs`.)
     fn goes_on(&mut self) -> Option<Vec<Step>> {
@@ -488,6 +562,9 @@ impl Tune {
         if let (true, Some(checked), Some(tried)) = (self.checks > 0, self.checked, self.tries.last_mut()) {
             self.won.push((vec![tried.0], tried.2, checked.steady));
             tried.2 = checked.steady;
+        }
+        if let (Some(checked), Some((what, from))) = (self.checked, self.goes.take()) {
+            self.went.push(Went { what, from, to: checked.both(), took: true });
         }
         let checked = self.checked.filter(|_| self.parts.reach && self.checks < MOST_CHECKS && self.spent < MOST_TRIES && self.has_time(BASE, 0))?;
         if self.passes(&checked.m) {
@@ -499,6 +576,7 @@ impl Tune {
         let wins = |i: usize| !knows::for_memory(self.has[i].lever) || self.short() == Some(true);
         let i = self.cheapest(|i| self.costs(i, self.tried_last.contains(&i)).filter(|_| wins(i)))?;
         self.tries.push((i, self.has[i].taken, checked.steady, true));
+        self.goes = Some((self.what(&[(i, self.has[i].taken + 1)]), checked.both()));
         self.has[i].taken += 1;
         (self.spent, self.checks, self.tried_last) = (self.spent + 1, self.checks + 1, vec![i]);
         Some(self.checks(BASE))
@@ -515,6 +593,13 @@ impl Tune {
                 self.noise = ((a.steady - b.steady).abs() / steady).max(LEAST_NOISE);
                 self.unsteady = self.noise > 2.0 * UNSTEADY || self.probed.is_some_and(|probed| probed.steady < steady * (1.0 - UNSTEADY.max(2.0 * self.noise)));
                 self.same = vec![a.steady, b.steady];
+                self.lows = vec![a.low(), b.low()];
+                self.low_spread = 200.0 * (a.low() - b.low()).abs() / (a.low() + b.low());
+                // (The look at the limit is a change that was measured too: for the player's list it is one, and it went back.)
+                if let Some(probed) = self.probed {
+                    let what = vec![[PROBE.0, OWN, PROBE.1].map(str::to_owned)];
+                    self.went.push(Went { what, from: [steady, mean(a.low(), b.low())], to: probed.both(), took: false });
+                }
                 // (Fewer pixels and no more frames than two equal rounds differ by: the card was waiting. Clearly fewer frames with fewer pixels cannot
                 // be: such a round says nothing, and nothing is said of the limit.)
                 self.limit = self.probed.and_then(|probed| match probed.steady / steady - 1.0 {
@@ -556,6 +641,10 @@ impl Tune {
                 // (Lower settings never cost frames: a round that says so tells of something else.)
                 self.unsteady |= self.tried.is_some_and(|tried| tried.steady < against * (1.0 - UNSTEADY.max(2.0 * self.noise)));
                 let rate = self.tried.map_or(0.0, |tried| tried.steady);
+                if let Some(tried) = self.tried {
+                    let from = [against, middle(&self.lows).unwrap_or(now.low())];
+                    self.went.push(Went { what: self.what(&tried_now), from, to: tried.both(), took: better.is_some() });
+                }
                 self.tries.extend(tried_now.iter().map(|&(i, to)| (i, to - 1, rate, better.is_some())));
                 self.spent += 1;
                 self.tried_last = tried_now.iter().map(|&(i, _)| i).collect();
@@ -565,11 +654,13 @@ impl Tune {
                         self.won.push((self.tried_last.clone(), against, tried.steady));
                         self.now = Some(tried);
                         self.same = vec![tried.steady];
+                        self.lows = vec![tried.low()];
                         self.card_ms = self.last.and_then(|signs| signs.card_ms).or(self.card_ms);
                     }
                     (None, tried) => {
                         tried_now.iter().for_each(|&(i, _)| self.has[i].over = true);
                         self.same.extend(tried.map(|tried| tried.steady));
+                        self.lows.extend(tried.map(|tried| tried.low()));
                     }
                 }
                 self.tried = None;
@@ -644,6 +735,9 @@ impl Tune {
             let keys: Vec<&str> = levers.iter().flat_map(|&i| self.has[i].lever.keys).copied().collect();
             text += &format!("won {} = {from:.2} {to:.2}\n", keys.join(" "));
         }
+        let [all, hitched] = self.frames;
+        text += &format!("low_spread = {:.2}\nhitches = {:.2}\n", self.low_spread, 100.0 * hitched as f32 / all.max(1) as f32);
+        self.went.iter().for_each(|went| text += &went.line());
         text += &self.known(after).text();
         Some(text)
     }
@@ -710,6 +804,12 @@ pub(crate) struct Found {
     pub(crate) put_back: usize,
     /// What the steps that were taken changed: the settings of each (those that went together), the frames a second before it and with it.
     pub(crate) won: Vec<(Vec<String>, f32, f32)>,
+    /// Every change that was measured, in its order, and how far the slowest hundredths of the two equal rounds were apart, in hundredths. (Nothing of a
+    /// run from before 4.3.2.)
+    pub(crate) went: Vec<Went>,
+    pub(crate) low_spread: f32,
+    /// How many of all frames of the run hitched ([`hitches`]), in hundredths.
+    pub(crate) hitches: f32,
     /// The frame rate moved by itself while it was measured: the numbers are rough.
     pub(crate) unsteady: bool,
     /// What the run knew besides ([`knows`]): nothing of a run without those parts.
@@ -743,10 +843,36 @@ pub(crate) enum Change {
     Slower,
 }
 
-/// Whether what the player chose themselves may hold the frames back where this is the limit: a setting that only the card has to do with does nothing
-/// for the processor.
-pub(crate) fn relieves(key: &str, limit: Option<Limit>) -> bool {
-    limit != Some(Limit::Processor) || LEVERS.iter().any(|lever| lever.keys.contains(&key) && lever.relieves == Limit::Processor)
+/// Whether a setting the player chose themselves would be tried if unlocked: matches [`knows::turn`] so the card never tells the player to unlock a
+/// setting the search will skip anyway (people and cars when only the card is the limit, textures when card memory has room, or card settings when the
+/// processor is the limit).
+pub(crate) fn relieves(key: &str, limit: Option<Limit>, known: &knows::Known) -> bool {
+    let Some(lever) = LEVERS.iter().chain(&knows::MORE).find(|lever| lever.keys.contains(&key)) else {
+        return false;
+    };
+    if matches!(known.why, Some(knows::Cause::Rate(_))) {
+        return false;
+    }
+    if knows::for_memory(lever) {
+        match known.short {
+            Some(0) => return false,
+            Some(_) => return true,
+            None => {}
+        }
+    }
+    match (known.why, limit) {
+        (Some(knows::Cause::Card), _) => !knows::for_the_processor_alone(lever),
+        (Some(knows::Cause::Processor), _) | (None, Some(Limit::Processor)) => lever.relieves == Limit::Processor,
+        _ => true,
+    }
+}
+
+fn change(from: f32, to: f32, error: f32) -> Change {
+    match 100.0 * (to / from - 1.0) {
+        gain if gain > error => Change::Faster,
+        gain if gain < -error => Change::Slower,
+        _ => Change::Same,
+    }
 }
 
 impl Found {
@@ -760,13 +886,29 @@ impl Found {
         (1.5 * apart).max(LEAST_ERROR)
     }
 
+    /// The same of the slowest hundredth of a round's frames. (It is the fourth to eighth longest frame of the eight seconds of one: so it is a good deal
+    /// rougher. Reckoned, not measured: of five changes that change nothing, one or more seemed to do something in 38 of 100 lists with a tenth as the
+    /// least, and in 12 with this.)
+    pub(crate) fn low_error(&self) -> f32 {
+        const LEAST_ERROR: f32 = 15.0;
+        (1.5 * self.low_spread).max(LEAST_ERROR).max(self.error())
+    }
+
     /// What became of a frame rate `from` that is `to` now.
     pub(crate) fn changes(&self, from: f32, to: f32) -> Change {
-        match 100.0 * (to / from - 1.0) {
-            gain if gain > self.error() => Change::Faster,
-            gain if gain < -self.error() => Change::Slower,
-            _ => Change::Same,
-        }
+        change(from, to, self.error())
+    }
+
+    /// The same of the slowest hundredth. In a run with hitches nobody can tell: which of them fall into a round is chance, and the number goes with them.
+    pub(crate) fn low_changes(&self, from: f32, to: f32) -> Change {
+        if self.is_hitchy() { Change::Same } else { change(from, to, self.low_error()) }
+    }
+
+    /// Whether the run had hitches, one frame in three hundred or more, or its frame rate moved by itself. (Without hitches no frame takes twice as long as the
+    /// middle one but by rare chance. With one in two hundred, half of all that falls into the slowest hundredth is theirs.)
+    pub(crate) fn is_hitchy(&self) -> bool {
+        const HITCHY: f32 = 100.0 / 300.0;
+        self.unsteady || self.hitches >= HITCHY
     }
 
     /// The mean frame rate is there and the slowest hundredth of the frames is not: why a goal can be missed that the frame rate seems to reach.
@@ -782,6 +924,7 @@ impl Found {
         let (mut limit, mut noise, mut reached, mut before, mut after) = (None, None, None, None, None);
         let (mut sets, mut kept, mut held, mut tried, mut put_back, mut unsteady) = (Vec::new(), Vec::new(), Vec::new(), 0, 0, false);
         let (mut won, mut spread) = (Vec::new(), 0.0);
+        let (mut went, mut low_spread, mut hitches) = (Vec::new(), 0.0, 0.0);
         let mut known = knows::Known::default();
         for line in lines {
             if known.takes(line) {
@@ -790,6 +933,8 @@ impl Found {
             if let Some(set) = line.strip_prefix("set ") {
                 let (key, value) = set.split_once(" = ")?;
                 sets.push((key.trim().to_owned(), value.trim().to_owned()));
+            } else if let Some(step) = line.strip_prefix("step ") {
+                went.extend(Went::parse(step));
             } else if let Some(step) = line.strip_prefix("won ") {
                 let (keys, rates) = step.split_once(" = ")?;
                 let rates: Vec<f32> = rates.split_whitespace().filter_map(|n| n.parse().ok()).filter(|n: &f32| n.is_finite() && *n > 0.0).collect();
@@ -808,6 +953,8 @@ impl Found {
                     "limit" => limit = Some(match value { "card" => Some(Limit::Card), "processor" => Some(Limit::Processor), _ => None }),
                     "noise" => noise = value.parse::<f32>().ok(),
                     "spread" => spread = value.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(0.0),
+                    "low_spread" => low_spread = value.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(0.0),
+                    "hitches" => hitches = value.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(0.0),
                     "reached" => reached = Some(value == "yes"),
                     "steady" => unsteady = value == "no",
                     "before" => before = Numbers::parse(value),
@@ -816,7 +963,7 @@ impl Found {
                 }
             }
         }
-        Some(Found { goal, limit: limit?, noise: noise?, spread, reached: reached?, before: before?, after: after?, sets, kept, held, tried, put_back, won, unsteady, known })
+        Some(Found { goal, limit: limit?, noise: noise?, spread, reached: reached?, before: before?, after: after?, sets, kept, held, tried, put_back, won, went, low_spread, hitches, unsteady, known })
     }
 }
 
@@ -920,6 +1067,17 @@ mod tests {
         // What each of the two steps gave is written down with the frames before it.
         assert_eq!(found.won.iter().map(|(keys, from, to)| (keys.join(" "), from.round(), to.round())).collect::<Vec<_>>(), [("upscaler_mode".to_owned(), 50.0, 56.0), ("upscaler_mode".to_owned(), 56.0, 63.0)]);
         assert_eq!(found.changes(found.before.fps, found.after.fps), Change::Faster);
+        // Every change that was measured is in the list, in its order, with what was before it: the look at the limit, three that went back, two that stayed.
+        let list: Vec<_> = found.went.iter().map(|went| (went.what[0].join(" "), went.what.len(), went.from.map(f32::round), went.to.map(f32::round), went.took)).collect();
+        let line = |what: &str, n, from: f32, to: f32, took| (what.to_owned(), n, [from; 2], [to; 2], took);
+        assert_eq!(list, [
+            line("upscaler_mode own performance", 1, 50.0, 71.0, false),
+            line("crowd_density own 65%", 2, 50.0, 50.0, false),
+            line("draw_distance own 80%", 1, 50.0, 50.0, false),
+            line("texture_detail own 1 level down", 1, 50.0, 50.0, false),
+            line("upscaler_mode own quality", 1, 50.0, 56.0, true),
+            line("upscaler_mode quality balanced", 1, 56.0, 63.0, true),
+        ]);
         let tries: Vec<_> = steps.iter().filter_map(|step| if let Step::Tell(told) = step { told.tries.first().copied() } else { None }).collect();
         assert_eq!(tries, [("upscaler_mode", "performance"), ("crowd_density", "65%"), ("draw_distance", "80%"), ("texture_detail", "1 level down"), ("upscaler_mode", "quality"), ("upscaler_mode", "balanced")]);
         // What is checked has everything else as the player had it again.
@@ -973,6 +1131,30 @@ mod tests {
     }
 
     #[test]
+    fn a_line_of_the_list_is_read_as_it_was_written() {
+        let went = Went { what: vec![["crowd_density", OWN, "65%"].map(str::to_owned), ["texture_detail", "1 level down", "2 levels down"].map(str::to_owned)], from: [50.0, 41.5], to: [52.25, 40.0], took: true };
+        assert_eq!(went.line(), "step kept 50.00 41.50 52.25 40.00 = crowd_density:own>65%;texture_detail:1 level down>2 levels down\n");
+        assert_eq!(Went::parse(went.line().trim_end().strip_prefix("step ").unwrap()), Some(went.clone()));
+        for half in ["", "kept", "kept 50 41 52 = a:b>c", "kept 50 41 52 40 = a", "back 50 41 52 40 = a:b", "kept 50 x 52 40 = a:b>c", "kept 50 0 52 40 = a:b>c"] {
+            assert_eq!(Went::parse(half), None, "{half}");
+        }
+        // The slowest hundredth is the rougher number: 15 hundredths at the least, and more where the two equal rounds were further apart.
+        let of = |more: &str| Found::parse(&format!("# tune 60\nlimit = card\nnoise = 2.00\nreached = yes\nbefore = 50 20 30 0 0\nafter = 50 20 30 0 0\n{more}")).unwrap();
+        let plain = of("");
+        assert_eq!((plain.low_error(), plain.low_changes(40.0, 45.0), plain.low_changes(40.0, 47.0), plain.low_changes(40.0, 33.0)), (15.0, Change::Same, Change::Faster, Change::Slower));
+        // With hitches, or where the frame rate moved by itself, no change of it is one; the frames a second are judged as ever.
+        for more in ["hitches = 0.50\n", "steady = no\n"] {
+            let hitchy = of(more);
+            assert!(hitchy.is_hitchy() && hitchy.low_changes(40.0, 80.0) == Change::Same && hitchy.changes(40.0, 80.0) == Change::Faster, "{more}");
+        }
+        assert!(!of("hitches = 0.20\n").is_hitchy());
+        let frames = |long: &[f32]| hitches(&[&[10.0; 100][..], &[14.0; 99], long].concat());
+        assert_eq!((frames(&[19.0]), frames(&[40.0, 30.0]), hitches(&[])), ([200, 0], [201, 2], [0, 0]));
+        let rough = of(&format!("low_spread = 20.00\n{}", went.line()));
+        assert_eq!((rough.low_error(), rough.low_changes(40.0, 50.0), rough.went), (30.0, Change::Same, vec![went]));
+    }
+
+    #[test]
     fn a_gain_within_the_error_is_called_none() {
         let text = |noise: &str, after: &str, more: &str| format!("# tune 60\nlimit = card\nnoise = {noise}\nreached = yes\nbefore = 50.00 22.00 30.00 0 0\nafter = {after} 30.00 40.00 0 0\n{more}");
         let of = |noise: &str, after: &str, more: &str| Found::parse(&text(noise, after, more)).map(|found| (found.changes(found.before.fps, found.after.fps), found.error())).unwrap();
@@ -988,8 +1170,20 @@ mod tests {
         assert_eq!(found.won, [(vec!["crowd_density".to_owned(), "traffic_density".to_owned()], 50.0, 52.0)]);
         assert_eq!((found.changes(60.0, 50.0), found.low_misses(), Found { reached: false, ..found.clone() }.low_misses()), (Change::Slower, false, true));
         // The size does nothing for a processor that is the limit; people and the view do.
-        assert_eq!(["upscaler_mode", "crowd_density", "draw_distance"].map(|key| relieves(key, Some(Limit::Processor))), [false, true, true]);
-        assert!(relieves("upscaler_mode", Some(Limit::Card)) && relieves("upscaler_mode", None));
+        let plain = knows::Known::default();
+        assert_eq!(["upscaler_mode", "crowd_density", "draw_distance"].map(|key| relieves(key, Some(Limit::Processor), &plain)), [false, true, true]);
+        assert!(relieves("upscaler_mode", Some(Limit::Card), &plain) && relieves("upscaler_mode", None, &plain));
+        // When only the card is the limit and memory has room, people, cars and textures are skipped; draw distance and render scale remain.
+        let card_room = knows::Known { why: Some(knows::Cause::Card), short: Some(0), ..knows::Known::default() };
+        assert_eq!(["crowd_density", "traffic_density", "texture_detail", "draw_distance", "upscaler_mode"].map(|key| relieves(key, Some(Limit::Card), &card_room)), [false, false, false, true, true]);
+        // Both card and processor near the limit: people and cars can help; textures still wait on memory.
+        let both_room = knows::Known { why: Some(knows::Cause::Both), short: Some(0), ..knows::Known::default() };
+        assert_eq!(["crowd_density", "texture_detail", "upscaler_mode"].map(|key| relieves(key, None, &both_room)), [true, false, true]);
+        // Short on memory: textures are tried even when the processor is the limit; a frame-rate limit skips everything.
+        let proc_short = knows::Known { why: Some(knows::Cause::Processor), short: Some(500), ..knows::Known::default() };
+        assert_eq!(["texture_detail", "upscaler_mode", "crowd_density"].map(|key| relieves(key, Some(Limit::Processor), &proc_short)), [true, false, true]);
+        let rate = knows::Known { why: Some(knows::Cause::Rate(60)), ..knows::Known::default() };
+        assert!(!relieves("upscaler_mode", None, &rate));
     }
 
     #[test]

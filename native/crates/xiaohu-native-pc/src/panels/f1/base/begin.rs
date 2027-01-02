@@ -43,6 +43,7 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("ds_haptics", "XIAOHU_NATIVE_DS_HAPTICS", &[]),
     ("map_key_speed", "XIAOHU_NATIVE_KEY_STICK_MENU", &[]),
     ("picture_grade", "XIAOHU_NATIVE_PICTURE_GRADE", &[]),
+    ("deband", "XIAOHU_NATIVE_DEBAND", &[]),
     ("fg_backend", "XIAOHU_NATIVE_FG_BACKEND", &[("auto", ""), ("ngx", ""), ("xiaohu-native", "ngx")]),
 ];
 
@@ -226,7 +227,7 @@ static SIMPLER_HERE: AtomicBool = AtomicBool::new(false);
 /// Who chose the best picture, or more of what is far, does not get less of it without a word: `preset` is the menu's "Picture preset", `farther` whether a
 /// row or a switch for more detail far away is on.
 fn simpler_by_itself(preset: Option<&str>, farther: bool) -> bool {
-    !farther && !preset.is_some_and(|name| ["veryhigh", "max", "pro"].contains(&name.trim()))
+    !farther && !preset.is_some_and(|name| ["veryhigh", "max", "pro", "photo"].contains(&name.trim()))
 }
 
 /// Whether "Extra fps" is on where nobody chose: on every card, but not for who chose the best picture or more of what is far, as [`simpler_by_itself`] has it.
@@ -333,7 +334,7 @@ pub(crate) fn before_compiling(settings: &Path) {
             tracing::info!("menu: {NORMALS_AHEAD}=1: no set for full cards will be on in the game, so nothing is said of {NORMALS}");
         }
     }
-    if may.wider {
+    if may.wider || may.widest {
         let there = crate::settings::before_load(settings, |_| false);
         let limited = effective_card_memory(there.memory, std::env::var("XIAOHU_NATIVE_CARD_BUDGET_MB").ok().as_deref());
         if saves_wider(own_word(CARD_SET), there.card.as_deref(), limited) {
@@ -360,6 +361,28 @@ pub(super) const WIDER: &str = "XIAOHU_NATIVE_SAVINGS_WIDER";
 /// compiles is told of it, [`before_compiling`].)
 pub(super) const WIDER_ONES: [&str; 4] = ["XIAOHU_NATIVE_FIXED_ROOM_SMALL", NORMALS, "XIAOHU_NATIVE_RAY_LIST_SHORT", "XIAOHU_NATIVE_LAZY_COPIES"];
 pub(super) const WIDER_WHY: &str = "savings on a card of NVIDIA's that can run full";
+
+/// `XIAOHU_NATIVE_SAVINGS_WIDEST=1` (off by itself): on the same cards all that saves memory without a texel less: memory that is set aside and never used,
+/// corners of triangles nobody reads, and things that lie there twice. Nothing of it takes a picture or a texture from anybody who may still want it. Each
+/// has a switch of its own, which goes first; for one run that says what all of them give together.
+/// (Three are left out on purpose. `LAZY_COPIES`: its memory is asked for in the middle of play, if ever, and whoever gets none draws things wrong.
+/// `SPACE_TIGHT_HEAPS`: it hands pieces that were used on sooner, and a buffer of the render targets' pool begins with whatever lies in its piece.
+/// `RT_SMALL_FILES`: it moves structures for rays while the game runs, and a wrong move is a lost card or a hole in the reflections, for some 40 MiB.)
+pub(super) const WIDEST: &str = "XIAOHU_NATIVE_SAVINGS_WIDEST";
+/// Three of [`WIDER_ONES`]; the card's copy of the frames' data as far as somebody fills it; heaps for buffers that were made ahead and never used.
+const WIDEST_ONES: [&str; 5] = [
+    "XIAOHU_NATIVE_FIXED_ROOM_SMALL",
+    NORMALS,
+    "XIAOHU_NATIVE_RAY_LIST_SHORT",
+    "XIAOHU_NATIVE_SPARSE_FRAMES_COPY",
+    "XIAOHU_NATIVE_SPACE_AHEAD_GO_BACK",
+];
+/// The two pictures the engine shows in turn, and the two of its interface, each pair in one. Not with generated pictures: those are made from both.
+const IN_ONE: &str = "XIAOHU_NATIVE_SHOWN_IN_ONE";
+
+pub(super) fn widest_ones(generates: bool) -> impl Iterator<Item = &'static str> {
+    WIDEST_ONES.into_iter().chain((!generates).then_some(IN_ONE))
+}
 
 /// Whether they are for this start. `set`: what somebody says of `XIAOHU_NATIVE_CARD_SET` outside, whose "off" means none of these; `limited`: the card's
 /// bytes or those of the player's limit. (Not on larger cards: how small the rooms set aside for good may be was read from logs of an RTX 4070 at up to
@@ -1107,7 +1130,7 @@ mod tests {
             assert!(simpler_by_itself(preset, false), "{preset:?}");
             assert!(!simpler_by_itself(preset, true), "{preset:?}");
         }
-        for preset in ["veryhigh", "max", "pro"] {
+        for preset in ["veryhigh", "max", "pro", "photo"] {
             assert!(!simpler_by_itself(Some(preset), false), "{preset}");
         }
         assert_eq!(["optimised", "faster_rays"].map(value_by_itself), ["2", "1"]);
@@ -1158,10 +1181,12 @@ mod tests {
         assert!(!saves_wider(None, rtx, 16_303 * MIB) && !saves_wider(None, rtx, 24_564 * MIB) && !saves_wider(None, rtx, 0));
         // Nothing that gives targets back, keeps fewer textures or makes them coarser.
         for other in ["FREE_DEAD_TARGETS", "DEAD_BY_PAGES", "VRAM_HEADROOM", "KEPT_BY_ROOM", "VRAM_PRESSURE", "CARD_LINE", "VRAM_RESERVE"] {
-            assert!(WIDER_ONES.iter().all(|name| !name.ends_with(other)), "{other}");
+            assert!(WIDER_ONES.into_iter().chain(widest_ones(false)).all(|name| !name.ends_with(other)), "{other}");
         }
         // The one that chooses programs is the one the process that only compiles is told of.
-        assert!(WIDER_ONES.contains(&NORMALS));
+        assert!(WIDER_ONES.contains(&NORMALS) && WIDEST_ONES.contains(&NORMALS));
+        // And what asks for memory in the middle of play, hands used pieces on sooner, or moves structures for rays, comes with no word for many.
+        assert!(!widest_ones(false).any(|name| ["LAZY_COPIES", "SPACE_TIGHT_HEAPS", "LAZY_UAV_BIRTH", "RT_SMALL_FILES"].iter().any(|other| name.ends_with(other))));
     }
 
     /// A player's RTX 3060 Ti with "60 fps" had no set at all and ran 432 MiB over what Windows gave it: with the switch it has the package for 8 GB.

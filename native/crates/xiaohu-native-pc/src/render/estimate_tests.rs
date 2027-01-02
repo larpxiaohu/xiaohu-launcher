@@ -71,21 +71,30 @@ impl Room {
 
     /// `air`: the program that lights the air.
     fn lit(by_number: bool, air: &'static str) -> Option<Room> {
-        Room::of(if by_number { RESOLVES_BY_NUMBER } else { RESOLVES }, by_number, false, air, NOTHING)
+        Room::of(KEEPS, if by_number { RESOLVES_BY_NUMBER } else { RESOLVES }, by_number, false, air, NOTHING)
     }
 
     fn with(resolves: &str, by_number: bool, half: bool) -> Option<Room> {
-        Room::of(resolves, by_number, half, AIR, NOTHING)
+        Room::of(KEEPS, resolves, by_number, half, AIR, NOTHING)
     }
 
     /// Where the probes have a sky's light, and how much is reflected of it.
     fn shining(place: &str, shine: &str) -> Option<Room> {
-        Room::of(RESOLVES, false, false, AIR, &GATHERS.replace("WHERE", place).replace("SHINE", shine))
+        Room::shining_by(KEEPS, place, shine)
     }
 
-    /// With `half` the picture of the reflections is half as large as the others, as the engine's is.
-    fn of(resolves: &str, by_number: bool, half: bool, air: &str, gathers: &str) -> Option<Room> {
-        let sources = [KEEPS, resolves, MISSES, air, NOTHING, SHOWS, gathers].map(|s| ("cs_6_0", s)).into_iter().chain([("vs_6_0", PLACES), ("ps_6_0", DRAWS_NOTHING)]);
+    /// The same with surfaces that send out what `keeps` says.
+    fn shining_by(keeps: &str, place: &str, shine: &str) -> Option<Room> {
+        Room::of(keeps, RESOLVES, false, false, AIR, &GATHERS.replace("WHERE", place).replace("SHINE", shine))
+    }
+
+    /// `keeps`: the program that says what the surfaces send out. With `half` the picture of the reflections is half as large as the others, as the engine's is.
+    fn of(keeps: &str, resolves: &str, by_number: bool, half: bool, air: &str, gathers: &str) -> Option<Room> {
+        Room::of_as(keeps, resolves, by_number, half, air, gathers, None)
+    }
+
+    fn of_as(keeps: &str, resolves: &str, by_number: bool, half: bool, air: &str, gathers: &str, resolves_sum: Option<u64>) -> Option<Room> {
+        let sources = [keeps, resolves, MISSES, air, NOTHING, SHOWS, gathers].map(|s| ("cs_6_0", s)).into_iter().chain([("vs_6_0", PLACES), ("ps_6_0", DRAWS_NOTHING)]);
         let code: Vec<_> = sources.map_while(|(profile, s)| compiled(profile, s)).collect();
         let Ok([keeps, resolves, misses, air, nothing, shows, gathers, places, draws]) = <[Vec<u8>; 9]>::try_from(code) else { return None };
         let (scene, written) = (u32::from(SCENE), u32::from(WRITTEN));
@@ -98,7 +107,7 @@ impl Room {
         let sums = |role| ROLES.iter().find(|r| r.1 == role).unwrap().0;
         let all = [
             (sums(Role::Keeps), of(vec![], vec![[0, written, 2, 2]]), keeps),
-            (sums(Role::Resolves), depth(vec![[0, written, 22, 2]]), resolves),
+            (resolves_sum.unwrap_or_else(|| sums(Role::Resolves)), depth(vec![[0, written, 22, 2]]), resolves),
             (sums(Role::Misses), of(vec![], vec![[0, written, 13, 2]]), misses),
             (sums(Role::Air), of(vec![], vec![[0, written, 4, 4]]), air),
             (sums(Role::Measures), of(vec![], vec![]), nothing),
@@ -293,6 +302,12 @@ fn the_programs_for_shine_in_rooms_were_compiled() {
     assert!(super::super::estimate::has_shine(), "make estimate_tell_rooms.dxil and estimate_hold_shine.dxil first: see the head of shaders/estimate_shine.hlsl");
 }
 
+/// This one is there by itself on NVIDIA's cards, and without its programs the log alone would say that it is not.
+#[test]
+fn the_programs_that_gather_in_less_time_were_compiled() {
+    assert!(super::super::estimate_quick::has_quick(), "make the four programs first: see the head of shaders/estimate_quick.hlsl");
+}
+
 /// (All in one test: the choices are the program's, not a renderer's.)
 #[test]
 fn what_rays_would_find_is_estimated() {
@@ -426,6 +441,74 @@ fn what_rays_would_find_is_estimated() {
         room.d.quiet();
     }
 
+    // The same light whether one thread gathers a point or four, at all of the points and at half of them. (Which of the two it was so far goes by the card.)
+    if super::super::estimate_quick::has_quick() {
+        for (on, half) in [(false, false), (false, true), (true, false), (true, true)] {
+            let Some(mut room) = Room::new(false) else { return };
+            room.d.r.estimate.quick.on.store(on, Relaxed);
+            room.d.r.estimate.half.store(half && super::super::estimate::has_half(), Relaxed);
+            for _ in 0..4 {
+                (0..2).for_each(|p| room.run(p, 0));
+                room.d.r.frame();
+            }
+            let quick = unpacked(room.shows(KEPT).0);
+            assert!(quick.iter().zip(light).all(|(a, b)| (a - b).abs() < 0.02), "{quick:?} for {light:?}, four threads: {on}, half: {half}: {}", room.d.r.line());
+            room.d.quiet();
+        }
+    }
+
+    // From cells in two levels: the light of the full sum within 2 % on an even wall, and within 4 % with a bright corner
+    // outside the near part (at all points and at half of them).
+    if super::super::estimate_hier::has_hier() {
+        for half in [false, true] {
+            let Some(mut room) = Room::new(false) else { return };
+            room.d.r.estimate.hier.on.store(true, Relaxed);
+            room.d.r.estimate.half.store(half && super::super::estimate::has_half(), Relaxed);
+            for _ in 0..4 {
+                (0..2).for_each(|p| room.run(p, 0));
+                room.d.r.frame();
+            }
+            let hier = unpacked(room.shows(KEPT).0);
+            assert!(hier.iter().zip(light).all(|(a, b)| (a - b).abs() <= 0.02 * b.max(0.01)), "{hier:?} for {light:?}, half: {half}: {}", room.d.r.line());
+            room.d.quiet();
+        }
+        const LAMP_CORNER: &str = "RWTexture2D<float3> o : register(u0, space2);
+            [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = (p.x < 2 && p.y < 2) ? float3(8, 6, 4) : float3(0.4, 0.3, 0.2); }";
+        let run_lamp = |hier: bool| -> Option<[f32; 3]> {
+            let mut room = Room::of(LAMP_CORNER, RESOLVES, false, false, AIR, NOTHING)?;
+            room.d.r.estimate.hier.on.store(hier, Relaxed);
+            for _ in 0..4 {
+                (0..2).for_each(|p| room.run(p, 0));
+                room.d.r.frame();
+            }
+            let out = unpacked(room.shows(KEPT).0);
+            room.d.quiet();
+            Some(out)
+        };
+        if let (Some(full), Some(hier)) = (run_lamp(false), run_lamp(true)) {
+            assert!(hier.iter().zip(full).all(|(a, b)| (a - b).abs() <= 0.04 * b.max(0.01)), "lamp corner: {hier:?} vs full {full:?}");
+        }
+    }
+
+    // `raise_shared_fast`: bit-for-bit identical to `raise_shared` on all non-sky pixels.
+    if super::super::estimate::has_shared() && super::super::estimate::has_raise_fast() {
+        let run_raise = |fast: bool| -> Option<u32> {
+            let mut room = Room::of_as(KEEPS, RESOLVES, false, false, AIR, NOTHING, Some(super::super::super::gather_rest::MIXES))?;
+            room.d.r.estimate.shared.store(true, Relaxed);
+            room.d.r.estimate.raise_fast.store(fast, Relaxed);
+            for _ in 0..3 {
+                (0..2).for_each(|p| room.run(p, 0));
+                room.d.r.frame();
+            }
+            let raw = room.shows(KEPT).0;
+            room.d.quiet();
+            Some(raw)
+        };
+        if let (Some(base), Some(fast)) = (run_raise(false), run_raise(true)) {
+            assert_eq!(fast, base, "raise_shared_fast {fast:#010x} != raise_shared {base:#010x}");
+        }
+    }
+
     // With the contrast of rooms: this wall is lit the same everywhere and has no creases, so its mean is the light near it, and nothing changes.
     let Some(mut room) = Room::new(false) else { return };
     room.d.r.estimate.contrast.store(true, Relaxed);
@@ -472,6 +555,36 @@ fn what_rays_would_find_is_estimated() {
         let seen = room.shows(REFLECTED).1;
         assert!(seen.iter().all(|v| (v / 20.0 - 1.0).abs() < 0.02), "{seen:?}: {}", room.d.r.line());
         room.d.quiet();
+    }
+
+    // A dark room by night, a thousandth as bright: its sky is under 0.02 and stays without the part for that (which is the fault), and with it goes. So does a
+    // single point with no light of the probes under it to speak of, by day too, while a lamp's reflection stays whole to its corner. Under the open sky
+    // nothing goes.
+    if super::super::estimate::has_shine() && super::super::estimate::has_grains() {
+        const NIGHT: &str = "RWTexture2D<float3> o : register(u0, space2);
+            [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = float3(0.002, 0.001, 0.0005); }";
+        let (dark, lit) = ([0.002f32, 0.001, 0.0005], [2.0f32, 1.0, 0.5]);
+        for (keeps, place, shine, grains, want) in [
+            (NIGHT, "all(p / 2 == 2)", "0.018", false, [0.018f32; 3]),
+            (NIGHT, "all(p / 2 == 2)", "0.018", true, dark),
+            (NIGHT, "true", "0.018", true, [0.018; 3]),
+            (KEEPS, "false", "all(p == 4) ? 20 : 0", false, [20.0; 3]),
+            (KEEPS, "false", "all(p == 4) ? 20 : 0", true, lit),
+            (KEEPS, "false", "20", true, [20.0; 3]),
+            (KEEPS, "false", "all(p >= 4) ? 20 : 0", true, [20.0; 3]),
+        ] {
+            let Some(mut room) = Room::shining_by(keeps, place, shine) else { return };
+            room.d.r.estimate.shine.store(true, Relaxed);
+            room.d.r.estimate.grains.store(grains, Relaxed);
+            for _ in 0..3 {
+                (0..2).for_each(|p| room.run(p, 0));
+                room.d.r.frame();
+            }
+            room.run(6, 0);
+            let seen = room.shows(REFLECTED).1;
+            assert!(seen.iter().zip(want).all(|(a, b)| (a / b - 1.0).abs() < 0.1), "{seen:?}, not {want:?}, for {place} with {shine}, {grains}: {}", room.d.r.line());
+            room.d.quiet();
+        }
     }
 
     // A room that the engine takes for outdoors as a whole: the probes have the sky's light everywhere, 20 is no more than a street has, and it stays (above). With

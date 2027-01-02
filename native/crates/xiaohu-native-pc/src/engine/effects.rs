@@ -32,6 +32,11 @@ fn focus_left_out(cutscene_plays: impl FnOnce() -> bool) -> bool {
     left_out(FOCUS) || (FOCUS_IN_CUTSCENES_ONLY.load(Relaxed) && !cutscene_plays())
 }
 
+/// Whether the blur of what is out of focus is left out in the current state (off in settings, or cutscenes-only outside a cutscene).
+pub(crate) fn focus_is_off() -> bool {
+    focus_left_out(crate::script_watch::cutscene_plays)
+}
+
 /// Whether the player wants an effect.
 pub fn keep(effect: ScreenEffect, kept: bool) {
     let effect = match effect {

@@ -1,0 +1,10 @@
+# The registers 764ca63daec9c616.compute.hlsl takes, as the translator chooses them for the program on a Radeon (`shaders/replace/README.md` has the lines).
+user 5 constant
+user 6 constant
+user 8 group
+user 9 shifts
+raw 128 0 1 456
+raw 129 0 0 288
+view 0 0 2 2
+unordered 0 0 4 11
+unordered 1 0 3 10

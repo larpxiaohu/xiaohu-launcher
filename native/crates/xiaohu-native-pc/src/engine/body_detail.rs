@@ -25,10 +25,10 @@
 //!
 //! **To find out which of it is worth something**, each third is a part of its own too, with the share above: `XIAOHU_NATIVE_BODY_JOINTS` (the distances for
 //! joints), `XIAOHU_NATIVE_BODY_LOOKS` (those for looks) and `XIAOHU_NATIVE_BODY_COUNTS` (how many people).
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use super::parts::{BODY_BY_SCREEN, BODY_COUNTS, BODY_CROWD, BODY_DETAIL, BODY_JOINTS, BODY_LOOKS, CROWD_BODIES, Part};
+use super::parts::{BODY_AT_SPEED, BODY_BY_SCREEN, BODY_COUNTS, BODY_CROWD, BODY_DETAIL, BODY_JOINTS, BODY_LOOKS, CROWD_BODIES, Part};
 
 /// The function: `push rsi; sub rsp, 20h; mov edx, [MODE]; ...`. The first two instructions are what the detour moves.
 const LOAD: (usize, &str) = (0x2BC_2DC0, "564883EC20 8B1505EF6806 8A0DFBEE6806 E8EA5CCE02");
@@ -86,6 +86,11 @@ const STEPS: u32 = 4;
 /// So many frames more with a crowd than without take the next step, and so many calm ones take one back.
 const FULL: u32 = 30;
 const CALM: u32 = 120;
+/// Camera horizontal speed range (m/s) over which [`BODY_AT_SPEED`] ramps from full detail (level 0) to `share` (level [`STEPS`]).
+const SPEED_LOW: f32 = 10.0;
+const SPEED_HIGH: f32 = 22.0;
+/// Hysteresis (m/s) when stepping back down so minor speed dips do not trigger repeated table reloads.
+const SPEED_HYST: f32 = 1.5;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static LOAD_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -97,6 +102,11 @@ static BY_SCREEN: AtomicU32 = AtomicU32::new(0);
 static MOST: OnceLock<[i32; 3]> = OnceLock::new();
 /// How many of [`STEPS`] the crowd has come to.
 static LEVEL: AtomicU32 = AtomicU32::new(0);
+/// How many of [`STEPS`] [`BODY_AT_SPEED`] has come to, smoothed speed in tenths of m/s, and frame counters for the log.
+static SPEED_LEVEL: AtomicU32 = AtomicU32::new(0);
+static SPEED_MPS_X10: AtomicU32 = AtomicU32::new(0);
+static SPEED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static SPEED_ACTIVE: AtomicU64 = AtomicU64::new(0);
 /// What was asked for when the engine loaded them last (none: it has not yet).
 static LAST: Mutex<Option<Less>> = Mutex::new(None);
 static TOLD: AtomicU32 = AtomicU32::new(0);
@@ -125,7 +135,12 @@ impl Less {
         let screen = Some(f32::from_bits(BY_SCREEN.load(Relaxed))).filter(|&s| s > 0.0 && on(&BODY_BY_SCREEN));
         let share = f32::from_bits(SHARE.load(Relaxed));
         let crowd = in_a_crowd(LEVEL.load(Relaxed), share).filter(|_| on(&CROWD_BODIES));
-        let less = Less::of(on(&BODY_DETAIL), [on(&BODY_JOINTS), on(&BODY_LOOKS), on(&BODY_COUNTS)], share, screen, crowd);
+        let at_speed = in_a_crowd(SPEED_LEVEL.load(Relaxed), share).filter(|_| on(&BODY_AT_SPEED));
+        let dynamic = match (crowd, at_speed) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let less = Less::of(on(&BODY_DETAIL), [on(&BODY_JOINTS), on(&BODY_LOOKS), on(&BODY_COUNTS)], share, screen, dynamic);
         Less { crowd: MOST.get().copied().filter(|_| on(&BODY_CROWD)), ..less }
     }
 
@@ -176,33 +191,76 @@ fn many(said: Option<&str>) -> u64 {
     said.and_then(|s| s.trim().parse().ok()).filter(|n| (1000..=50_000).contains(n)).unwrap_or(MANY)
 }
 
+/// Quantizes horizontal camera speed (`mps`) into `0..=STEPS` with downward hysteresis [`SPEED_HYST`].
+fn speed_level(mps: f32, cur: u32) -> u32 {
+    if !mps.is_finite() || mps <= 0.0 {
+        return 0;
+    }
+    let up = |k: u32| SPEED_LOW + (SPEED_HIGH - SPEED_LOW) * (k - 1) as f32 / (STEPS - 1) as f32;
+    let mut level = cur.min(STEPS);
+    while level < STEPS && mps >= up(level + 1) {
+        level += 1;
+    }
+    while level > 0 && mps < up(level) - SPEED_HYST {
+        level -= 1;
+    }
+    level
+}
+
 /// A frame is over; `all`: the dispatches since the start. (One thread says so. Held off for its turn it goes on counting.)
 pub(crate) fn frame(all: u64) {
     static SEEN: Mutex<(Crowd, u64, u32)> = Mutex::new((Crowd::new(), 0, 0));
     static FROM: OnceLock<u64> = OnceLock::new();
-    if !CROWD_BODIES.is_in_place() {
-        return;
-    }
-    let from = *FROM.get_or_init(|| many(std::env::var("XIAOHU_NATIVE_CROWD_BODIES_FROM").ok().as_deref()));
-    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let (crowd, before, times) = &mut *seen;
-    let of_it = all.saturating_sub(std::mem::replace(before, all));
-    let was = crowd.level;
-    // (The first one has all since the start.)
-    if of_it == all || crate::script_watch::cutscene_plays() {
-        *crowd = Crowd::new();
-    } else {
-        crowd.frame(of_it, from);
-    }
-    LEVEL.store(crowd.level, Relaxed);
-    if crowd.level == STEPS && was < STEPS {
-        *times += 1;
-        if times.is_power_of_two() {
-            // SAFETY: the program is mapped there since the part was put in place.
-            let there = unsafe { people(BASE.load(Acquire)) }.map_or("?".to_owned(), |n| n.to_string());
-            tracing::info!("body detail: {of_it} dispatches a frame are a crowd (from {from} on), with {there} people in the world; {times} times so far");
+    let cutscene = crate::script_watch::cutscene_plays();
+    if CROWD_BODIES.is_in_place() {
+        let from = *FROM.get_or_init(|| many(std::env::var("XIAOHU_NATIVE_CROWD_BODIES_FROM").ok().as_deref()));
+        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let (crowd, before, times) = &mut *seen;
+        let of_it = all.saturating_sub(std::mem::replace(before, all));
+        let was = crowd.level;
+        // (The first one has all since the start.)
+        if of_it == all || cutscene {
+            *crowd = Crowd::new();
+        } else {
+            crowd.frame(of_it, from);
+        }
+        LEVEL.store(crowd.level, Relaxed);
+        if crowd.level == STEPS && was < STEPS {
+            *times += 1;
+            if times.is_power_of_two() {
+                // SAFETY: the program is mapped there since the part was put in place.
+                let there = unsafe { people(BASE.load(Acquire)) }.map_or("?".to_owned(), |n| n.to_string());
+                tracing::info!("body detail: {of_it} dispatches a frame are a crowd (from {from} on), with {there} people in the world; {times} times so far");
+            }
         }
     }
+    if BODY_AT_SPEED.is_in_place() {
+        let reset = cutscene || super::is_looked_at_closely() || super::is_aiming();
+        let mps = if reset { 0.0 } else { crate::render::samplers::camera_speed_mps() };
+        let level = if reset { 0 } else { speed_level(mps, SPEED_LEVEL.load(Relaxed)) };
+        SPEED_LEVEL.store(level, Relaxed);
+        SPEED_MPS_X10.store((mps * 10.0).round().clamp(0.0, 9999.0) as u32, Relaxed);
+        SPEED_FRAMES.fetch_add(1, Relaxed);
+        if level > 0 && BODY_AT_SPEED.works() {
+            SPEED_ACTIVE.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// For the log: how often [`BODY_AT_SPEED`] lowered distant pedestrian joint and look detail while moving fast.
+pub(crate) fn speed_line() -> Option<String> {
+    if !BODY_AT_SPEED.is_in_place() {
+        return None;
+    }
+    let frames = SPEED_FRAMES.swap(0, Relaxed);
+    let active = SPEED_ACTIVE.swap(0, Relaxed);
+    let level = SPEED_LEVEL.load(Relaxed);
+    let mps = SPEED_MPS_X10.load(Relaxed) as f32 / 10.0;
+    let current = in_a_crowd(level, f32::from_bits(SHARE.load(Relaxed))).unwrap_or(1.0);
+    Some(format!(
+        "body detail at speed: active in {active} of {frames} frames (step {level}/{STEPS}, speed {mps:.1} m/s, share {:.0} %, <{NEAREST_M:.0} m kept; XIAOHU_NATIVE_BODY_AT_SPEED=0: not)",
+        current * 100.0
+    ))
 }
 
 /// The part of the engine's distances at which somebody is as many of so many lines high as on a console (none: all of it).
@@ -323,7 +381,7 @@ extern "system" fn again() -> u8 {
     if frame.is_multiple_of(ASK_EVERY) && BODY_BY_SCREEN.is_in_place() {
         ask_screen();
     }
-    if frame % TELL_EVERY == TELL_EVERY - 1 && (CROWD_BODIES.is_in_place() || ALL.iter().any(|(part, _)| part.turns())) {
+    if frame % TELL_EVERY == TELL_EVERY - 1 && (CROWD_BODIES.is_in_place() || BODY_AT_SPEED.is_in_place() || ALL.iter().any(|(part, _)| part.turns())) {
         // SAFETY: the program is mapped there, and this is a thread of its own.
         if let Some(people) = unsafe { people(BASE.load(Acquire)) } {
             tracing::info!("body detail: {people} people in the world");
@@ -334,7 +392,7 @@ extern "system" fn again() -> u8 {
 }
 
 /// Those that ask for less, and what each says when it is in place.
-static ALL: [(&Part, &str); 7] = [
+static ALL: [(&Part, &str); 8] = [
     (&BODY_DETAIL, "people a few steps away have fewer joints and a simpler look, and fewer have the best ones"),
     (&BODY_BY_SCREEN, "people change to fewer joints and a simpler look where they are as many lines high as on a console"),
     (&BODY_JOINTS, "people have fewer joints from a shorter distance on"),
@@ -342,6 +400,7 @@ static ALL: [(&Part, &str); 7] = [
     (&BODY_COUNTS, "fewer people at once have the best joints and looks"),
     (&BODY_CROWD, "in a crowd only so many people behind the nearest have more than the simplest joints and look"),
     (&CROWD_BODIES, "in a crowd people a few steps away have fewer joints and a simpler look, and fewer have the best ones"),
+    (&BODY_AT_SPEED, "while moving fast people beyond 6 m have fewer joints and a simpler look, and fewer have the best ones"),
 ];
 
 /// # Safety
@@ -362,7 +421,7 @@ pub(super) unsafe fn install(base: usize) {
     SHARE.store(share.to_bits(), Release);
     MOST.get_or_init(|| most(std::env::var("XIAOHU_NATIVE_BODY_CROWD").ok().as_deref()));
     let has = |one: &Part| wanted.iter().any(|(part, _)| std::ptr::eq(*part, one));
-    let (screen, crowd) = (has(&BODY_BY_SCREEN), has(&CROWD_BODIES));
+    let (screen, crowd, at_speed) = (has(&BODY_BY_SCREEN), has(&CROWD_BODIES), has(&BODY_AT_SPEED));
     if screen {
         ask_screen();
     }
@@ -374,7 +433,7 @@ pub(super) unsafe fn install(base: usize) {
     }
     wanted.iter().for_each(|(part, what)| part.is_there(what));
     tracing::info!("body detail: asked for: {}", Less::now().says());
-    if screen || crowd || wanted.iter().any(|(part, _)| part.turns()) {
+    if screen || crowd || at_speed || wanted.iter().any(|(part, _)| part.turns()) {
         // SAFETY: a whole instruction, just compared, that no branch goes to, with its displacement at 2; `again` has the function's signature.
         let placed = unsafe { xiaohu_native_loader::detour(base + AGAIN.0, &again_code[..AGAIN_ENTRY], &[2], again as *const () as usize, &AGAIN_ORIGINAL) };
         if let Err(e) = placed {
@@ -526,5 +585,14 @@ mod tests {
         // SAFETY (both): the place lies where the engine's pointer would, and names the numbers above, or nothing.
         assert_eq!(unsafe { people(base(&(head.as_ptr() as usize))) }, Some(250));
         assert_eq!(unsafe { people(base(&0)) }, None);
+    }
+
+    #[test]
+    fn speed_ramps_with_hysteresis_and_resets_on_teleport_or_close_look() {
+        // Monotonic step-up thresholds [10, 14, 18, 22] m/s and 1.5 m/s downward hysteresis.
+        assert_eq!([0.0, 5.0, 9.9, 10.0, 14.0, 18.0, 22.0, 30.0].map(|v| speed_level(v, 0)), [0, 0, 0, 1, 2, 3, 4, 4]);
+        assert_eq!([21.0, 20.6, 20.4, 16.6, 16.4, 8.6, 8.4].map(|v| speed_level(v, 4)), [4, 4, 3, 3, 2, 1, 0]);
+        assert_eq!(speed_level(0.0, 4), 0);
+        assert_eq!(speed_level(f32::NAN, 4), 0);
     }
 }

@@ -68,6 +68,8 @@ if ($Tests) {
     # question of the mods code.
     $PadBits = [ordered]@{ Up = 1; Down = 2; Left = 4; Right = 8; Prev = 0x100; Next = 0x200; Choose = 0x1000; Back = 0x2000; ScrollUp = 0x10000; ScrollDown = 0x20000 }
     function Confirm-NativeMods([string]$Text) { $script:EngineAsked = $Text; return [bool]$script:EngineAnswer }
+    # (And what asks each thing once within a press: here there is nothing to ask twice.)
+    function Use-OneAnswer([scriptblock]$Work) { & $Work }
 }
 . (Join-Path $uiDir 'frame.ps1')
 & $check ([bool]$script:NuLoaded) 'frame.ps1 loads to its end'

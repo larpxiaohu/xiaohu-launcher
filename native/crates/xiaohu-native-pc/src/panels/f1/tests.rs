@@ -178,13 +178,116 @@ fn the_frame_generator_by_itself_is_named() {
     assert_eq!(opt("frame_generation").def.target.layer_default(), Some("off"));
 }
 
+/// What stands around the rows, and why a row does nothing, is in every language's file, with the same places for numbers and names.
+#[test]
+fn the_words_around_the_rows_are_said_in_every_language() {
+    const KEYS: [&str; 36] = [
+        "look.strip.autosave",
+        "look.strip.hold",
+        "look.more.label",
+        "look.more.about",
+        "look.simple.optimize.about",
+        "look.simple.expert.about",
+        "look.save_more.label",
+        "look.save_more.about",
+        "look.tag.changed",
+        "look.tag.cost.high",
+        "look.tag.cost.medium",
+        "look.tag.cost.low",
+        "menu.choice.centered",
+        "menu.choice.screen_edges",
+        "look.upscaler.neural",
+        "look.upscaler.fsr",
+        "look.upscaler.fsr_fg",
+        "look.not_ready.later",
+        "look.not_ready.no_value",
+        "look.not_ready.truekeys",
+        "look.not_ready.movie_gate",
+        "look.not_ready.chroma_scrub",
+        "look.not_ready.rain_range",
+        "look.not_ready.hud_placement",
+        "look.not_ready.hud_scale",
+        "look.shape.own",
+        "look.note.not_kept",
+        "look.note.menu_middle",
+        "look.note.menu_moved",
+        "look.note.rebind_cancelled",
+        "look.note.rebind_cleared",
+        "look.note.rebind_clear_failed",
+        "look.note.rebound",
+        "look.note.rebound_also",
+        "look.note.rebound_unsaved",
+        "look.neural.enabled.label",
+    ];
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+    let texts = |name: &str| {
+        let file = std::fs::read_to_string(folder.join(name)).unwrap();
+        KEYS.map(|key| {
+            let begins = format!("\"{key}\": \"");
+            let line = file.lines().find_map(|line| line.trim().strip_prefix(&begins)).unwrap_or_else(|| panic!("{name}: {key}"));
+            line.trim_end_matches(',').trim_end_matches('"').to_owned()
+        })
+    };
+    let english = texts("en.json");
+    let mut languages = 0;
+    for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+        let name = entry.file_name().into_string().unwrap();
+        if !name.ends_with(".json") || name == "en.json" {
+            continue;
+        }
+        for ((key, says), original) in KEYS.iter().zip(texts(&name)).zip(&english) {
+            assert!(!says.is_empty() && says != *original, "{name}: {key}: {says}");
+            let holes = |text: &str| ["{0}", "{1}", "{2}"].map(|hole| text.matches(hole).count());
+            assert_eq!(holes(&says), holes(original), "{name}: {key}");
+        }
+        languages += 1;
+    }
+    assert_eq!(languages, 11);
+}
+
+/// The sentences the program puts together in English and the menu shows in other languages (`i18n::said`) are found by their words: who changes one in the
+/// source changes it in `locales` too, or it is shown in English again.
+#[test]
+fn what_is_found_by_its_english_words_is_still_said_so() {
+    fn sources(at: &Path, all: &mut String) {
+        for entry in std::fs::read_dir(at).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources(&path, all);
+            } else if path.extension().is_some_and(|end| end == "rs") {
+                all.push_str(&std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut all = std::fs::read_to_string(crates.join("src/rows.rs")).unwrap();
+    for folder in ["src/panels/f1", "src/render"] {
+        sources(&crates.join(folder), &mut all);
+    }
+    // (A text that goes on in the next line of the source is one.)
+    let all: String = all.replace("\r\n", "\n").split("\\\n").map(str::trim_start).collect();
+    let all = all.replace("\\\"", "\"");
+    let english = std::fs::read_to_string(crates.join("../../locales/en.json")).unwrap();
+    let sentences = english.lines().filter_map(|line| line.trim().strip_prefix("\"said.")?.split_once("\": \""));
+    let mut gone = Vec::new();
+    for (key, says) in sentences {
+        let says = says.trim_end_matches(',').trim_end_matches('"').replace("\\\"", "\"").replace("\\\\", "\\");
+        let parts = ["{0}", "{1}", "{2}", "{3}"].iter().fold(vec![says.as_str()], |parts, hole| parts.into_iter().flat_map(|part| part.split(hole)).collect());
+        if !parts.iter().max_by_key(|part| part.len()).is_some_and(|part| all.contains(part)) {
+            gone.push(key.to_owned());
+        }
+    }
+    assert!(gone.is_empty(), "{gone:?}");
+}
+
 /// What was chosen in the launcher counts while nobody chose in the menu, and the simple view says so.
 #[test]
 fn what_the_launcher_says_is_not_shown_as_the_default() {
     let opt = |key: &str, classic: Option<&str>| Opt { def: SETTINGS.iter().find(|def| def.key == key).unwrap(), wanted: None, running: None, title: None, classic: classic.map(str::to_owned), env: None, ready: true };
     let name = |key, classic| look::name_of_nobodys(&opt(key, classic));
     assert!(name("frame_generation", Some("2x")).contains("2x"));
-    assert_eq!([name("frame_generation", None), name("upscaler", None)], ["Off (Default)", "Automatic"]);
+    // (In whatever language another test has just chosen.)
+    assert!(name("frame_generation", None).ends_with([')', '）']) && !name("frame_generation", None).contains("2x") && !name("upscaler", None).is_empty());
     for key in ["reflex", "upscaler", "frame_rate"] {
         assert_ne!(name(key, Some("off")), name(key, None), "{key}");
     }
@@ -732,6 +835,31 @@ fn the_first_page_does_what_the_other_pages_do(output: [u32; 2], pictures: Optio
         again();
         assert_eq!(page(), comes);
     }
+    // (For whoever looks at them: the languages with the longest words, in the box and as a column. The tools' pages too.)
+    if pictures.is_some() {
+        let _words = crate::panels::WORDS.write().unwrap_or_else(|e| e.into_inner());
+        let language = option("language");
+        let speaks = |tag: &str| with(&mut |s| menu::change(s, language, SETTINGS[language].choices.iter().position(|c| c.text == tag)));
+        for tag in ["pt-BR", "fr", "ru"] {
+            speaks(tag);
+            for place in ["middle", "left"] {
+                with(&mut |s| menu::set_value(s, "menu_layout", Some(place)));
+                for tab in [0, 2, 5] {
+                    with(&mut |s| look::click(s, Hit::Tab(tab)));
+                    paints(&format!("{tag}-{place}-{tab}"));
+                }
+                with(&mut |s| look::click(s, Hit::More));
+                paints(&format!("{tag}-{place}-tools"));
+                press(BACK);
+            }
+        }
+        speaks("en");
+        with(&mut |s| {
+            menu::set_value(s, "menu_layout", None);
+            look::click(s, Hit::Tab(0));
+        });
+        paints("end");
+    }
 }
 
 /// (Part of the test below: the menu is open.) The first switch for mods asks, and only a clear yes is one.
@@ -889,6 +1017,36 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
         picture::apply_preset(state().as_mut().unwrap(), row, place("pro"));
         picture::apply_preset(state().as_mut().unwrap(), row, place("high"));
         assert_eq!(raised(), [None; 3]);
+        look::studio::remember(state().as_mut().unwrap());
+        look::studio::undo(state().as_mut().unwrap());
+        assert_eq!(all(), before);
+        // "Photographic" takes all of its extras back on another preset, on Custom, and on Undo.
+        let sharper = option("sharper_textures");
+        let crisp = extra::start("crisp_shadows").unwrap();
+        let aniso = extra::start("aniso").unwrap();
+        let before_starts = {
+            let guard = state();
+            let s = guard.as_ref().unwrap();
+            (extra::current(s, crisp), extra::current(s, aniso))
+        };
+        let photo_cleared = || {
+            let guard = state();
+            let s = guard.as_ref().unwrap();
+            s.opts[sharper].wanted.is_none()
+                && light.iter().all(|&o| s.opts[o].wanted.is_none())
+                && (extra::current(s, crisp), extra::current(s, aniso)) == before_starts
+        };
+        picture::apply_preset(state().as_mut().unwrap(), row, place("photo"));
+        look::studio::remember(state().as_mut().unwrap());
+        assert!(all() != before);
+        look::studio::undo(state().as_mut().unwrap());
+        assert_eq!(all(), before);
+        assert!(photo_cleared());
+        for back in ["high", "custom"] {
+            picture::apply_preset(state().as_mut().unwrap(), row, place("photo"));
+            picture::apply_preset(state().as_mut().unwrap(), row, place(back));
+            assert!(photo_cleared(), "photo -> {back}");
+        }
         look::studio::remember(state().as_mut().unwrap());
         look::studio::undo(state().as_mut().unwrap());
         assert_eq!(all(), before);
@@ -1193,6 +1351,31 @@ fn film_grain_row_is_ready_on_by_itself_and_localized_in_all_twelve_locales() {
         }
         let text = std::fs::read_to_string(&path).expect("locale json");
         for key in ["\"look.start.film_grain.label\"", "\"look.start.film_grain.about\""] {
+            assert!(text.contains(key), "{} missing {key}", path.display());
+        }
+        count += 1;
+    }
+    assert_eq!(count, 12, "expected all 12 locale files");
+}
+
+/// "Smoother skies (beta)": a row of Screen effects, Off by itself, read once at the start, and worded in every language.
+#[test]
+fn deband_row_is_ready_defaults_off_and_localized_in_all_twelve_locales() {
+    let i = extra::start("deband").expect("deband row");
+    let row = &extra::STARTS[i];
+    assert_eq!((row.first, row.values[0].0, row.values[1].0), (Some("XIAOHU_NATIVE_DEBAND"), "0", "1"));
+    assert!(extra::from_next_start(row.key));
+    assert!(base::begin::has(row.key) && base::ready::start(row.key));
+    assert_eq!([extra::shown_of(row, Some("1"), 0), extra::shown_of(row, Some("on"), 0), extra::shown_of(row, Some("0"), 1), extra::shown_of(row, None, 0)], [1, 1, 0, 0]);
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(&locales_dir).expect("locales dir").flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("locale json");
+        for key in ["\"look.start.deband.label\"", "\"look.start.deband.about\""] {
             assert!(text.contains(key), "{} missing {key}", path.display());
         }
         count += 1;

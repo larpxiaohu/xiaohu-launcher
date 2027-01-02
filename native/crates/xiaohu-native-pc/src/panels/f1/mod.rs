@@ -291,7 +291,7 @@ fn display_choice(target: Target, text: &str) -> String {
     }
     let key = match text {
         "off" | "on" | "unlimited" | "low" | "medium" | "high" | "ultra" | "native" | "quality" | "balanced" | "performance" | "boost" | "full" | "auto"
-        | "ultra quality" | "ultra performance" | "1 level down" | "2 levels down" | "as on foot" => format!("menu.choice.{}", text.replace(' ', "_")),
+        | "ultra quality" | "ultra performance" | "1 level down" | "2 levels down" | "as on foot" | "centered" | "screen edges" => format!("menu.choice.{}", text.replace(' ', "_")),
         _ => return text.to_owned(),
     };
     i18n::lookup(&key).unwrap_or(text).to_owned()

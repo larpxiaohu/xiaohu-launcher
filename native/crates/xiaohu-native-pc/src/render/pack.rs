@@ -315,7 +315,12 @@ impl Pack {
     /// Program `hash` in a whole form beside the usual one ([`OWN`], [`WIDE`]), if the pack has that and nobody put another in the program's place.
     pub(super) fn beside(&self, hash: u64, stage: Stage, form: u8) -> Option<Result<Program, String>> {
         let entry = self.entry((hash, stage, form)).filter(|_| self.other(hash, stage).is_none())?;
-        Some(self.bindings(entry).map(|bindings| Program { code: self.code(entry), bindings }))
+        let code = self.code(entry);
+        let code = match super::renewed::beside(hash, stage, form, &code) {
+            Some(newer) => Code { map: Arc::new(Map::ours(newer)), at: 0, len: newer.len() },
+            None => code,
+        };
+        Some(self.bindings(entry).map(|bindings| Program { code, bindings }))
     }
 
     /// What stands beside the code alone of a [`PACKED`] or [`OWN_PAIR`] form in the place of binding data: a digest of the values the two programs of a
@@ -326,7 +331,12 @@ impl Pack {
 
     /// The code alone of such a form ([`PACKED`], [`OWN_PAIR`]).
     pub(super) fn code_beside(&self, hash: u64, stage: Stage, form: u8) -> Option<Code> {
-        self.entry((hash, stage, form)).filter(|_| self.other(hash, stage).is_none()).map(|e| self.code(e))
+        let entry = self.entry((hash, stage, form)).filter(|_| self.other(hash, stage).is_none())?;
+        let code = self.code(entry);
+        Some(match super::renewed::beside(hash, stage, form, &code) {
+            Some(newer) => Code { map: Arc::new(Map::ours(newer)), at: 0, len: newer.len() },
+            None => code,
+        })
     }
 
     /// The pack's own code of program `hash`, where `ours` is the newer one that runs in its place.

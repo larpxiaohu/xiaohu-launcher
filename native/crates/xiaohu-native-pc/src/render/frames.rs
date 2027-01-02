@@ -224,6 +224,11 @@ pub(super) fn ends(draws: u64) {
     super::awake::frame(of_it);
     crate::settings::tries::frame(world);
     crate::engine::car_detail::frame(of_it);
+    crate::engine::models_by_pixels::frame();
+    crate::engine::shadow_simpler::frame();
+    crate::engine::trees_at_speed::frame();
+    crate::engine::ray_gather::frame();
+    crate::settings::world_at_speed::record_draws(of_it, world);
 }
 
 /// Whether this program's window is currently in the foreground.

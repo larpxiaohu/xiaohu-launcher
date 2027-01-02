@@ -178,6 +178,12 @@ static BEHIND_JOB: AtomicUsize = AtomicUsize::new(0);
 static BOOKED: AtomicU64 = AtomicU64::new(0);
 /// The graph between two frames runs.
 static RUNS_NOW: AtomicBool = AtomicBool::new(false);
+
+/// Whether the 112-job serial graph between two frames is running right now.
+#[inline]
+pub(super) fn runs_now() -> bool {
+    RUNS_NOW.load(Relaxed)
+}
 /// Workers that were woken meanwhile, and how long they took to be there, together (nanoseconds).
 static WOKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -827,10 +833,28 @@ fn bytes(call: &Call) -> [u8; 5] {
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) {
-    if !xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_GAP") {
+    let log_on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_GAP");
+    let awake = super::parts::GAP_AWAKE.wanted() && super::jobs::has_next();
+    if !log_on && !awake {
         return;
     }
     BASE.store(base, Relaxed);
+    if !log_on {
+        let mut ok = true;
+        // Hook `IS_DONE` before `BEGINS` so a partial hook failure cannot leave `RUNS_NOW` permanently true.
+        for (call, ours) in [(&IS_DONE, is_done as *const () as usize), (&BEGINS, begins as *const () as usize)] {
+            // SAFETY: by contract; the bytes are compared, and ours passes the call on with its argument.
+            if let Err(why) = unsafe { xiaohu_native_loader::call_site(base + call.at, &bytes(call), ours) } {
+                super::parts::GAP_AWAKE.is_not(&format!("+{:#x}: {why}", call.at));
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            super::parts::GAP_AWAKE.is_there("its workers stay awake while the gap's graph runs");
+        }
+        return;
+    }
     let calls: [(&Call, usize); 7] = [
         (&COMES, comes as *const () as usize),
         (&HEARS, hears as *const () as usize),
@@ -845,8 +869,14 @@ pub(super) unsafe fn install(base: usize) {
         if let Err(why) = unsafe { xiaohu_native_loader::call_site(base + call.at, &bytes(call), ours) } {
             // (Without one of them no frame has its whole way. Those that are in place do no harm.)
             tracing::warn!("the engine: the log cannot say what lies between two frames' recording jobs, +{:#x}: {why}", call.at);
+            if awake {
+                super::parts::GAP_AWAKE.is_not(&format!("+{:#x}: {why}", call.at));
+            }
             return;
         }
+    }
+    if awake {
+        super::parts::GAP_AWAKE.is_there("its workers stay awake while the gap's graph runs");
     }
     for (f, ours, engines, what) in [
         (&JOB_BEGINS, job_begins as *const () as usize, &BEFORE_JOB, "what it calls before a job"),

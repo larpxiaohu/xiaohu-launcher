@@ -1206,3 +1206,128 @@ fn rays_off_disables_hold_freed_places_card_and_placed_on_nvidia_and_radeon() {
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
+
+/// When ray tracing is off (`!on`), `ib_cache` stays unallocated even with refit caching requested;
+/// when on, `cached_ib_hits` matches only ready packed entries with identical keys and `Rays::line` reports reuse.
+#[test]
+fn rays_off_skips_ib_cache_and_cached_ib_hits_matches_ready_entries() {
+    let Some(gpu) = Gpu::get() else { return };
+    let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
+    let was = TEST_REFIT_CACHE.replace(true);
+    let off = Rays::on_a_card(&gpu.device, &mapper, D3D12_RAYTRACING_TIER_1_0.0, None).expect("rays off");
+    assert!(!off.on() && off.ib_cache.is_none(), "ib_cache must stay None when rays are off");
+    let r = Rays::new(&gpu.device, &mapper).expect("rays on");
+    TEST_REFIT_CACHE.set(was);
+    assert!(r.ib_cache.is_some());
+
+    let blas = r.take(4096).unwrap();
+    let packed = triangles([PACKED, FLOATS_3], [300, 200], 0x1000, 0x2000, 12);
+    let plain = triangles([NUMBERS_16, FLOATS_3], [300, 200], 0x1000, 0x2000, 12);
+    let moved = triangles([PACKED, FLOATS_3], [300, 200], 0x1040, 0x2000, 12);
+    let turned = triangles([PACKED, FLOATS_3], [300, 200], 0x1000, 0x2000, 0x800c);
+    let bytes = packed.unpacked()[0];
+    let key = (packed.numbers_at(), packed.triangles(), packed.counts().1, packed.turned());
+    let (va, hit) = r.cached_ib(blas, 0, key, bytes, false, 901).unwrap();
+    assert!(!hit && va != 0);
+
+    // Same recording list hits; another list misses until list 901 is handed over; plain geometry never hits.
+    assert_eq!(r.cached_ib_hits(blas, &[packed, plain], 901), vec![Some(va), None]);
+    assert_eq!(r.cached_ib_hits(blas, &[packed, plain], 902), vec![None, None]);
+    ran(901);
+    assert_eq!(r.cached_ib_hits(blas, &[packed, plain], 902), vec![Some(va), None]);
+    // Mismatched source address or winding misses.
+    assert_eq!(r.cached_ib_hits(blas, &[moved], 902), vec![None]);
+    assert_eq!(r.cached_ib_hits(blas, &[turned], 902), vec![None]);
+
+    // Log line stays quiet at 0 and reports cached/shared unpack skips when non-zero.
+    assert!(!r.line().contains("cached indices reused"));
+    assert!(!r.line().contains("shared in batch"));
+    r.counts.ib_cached.store(12, Relaxed);
+    assert!(r.line().contains("12 cached indices reused"), "{}", r.line());
+    r.counts.unpacked_shared.store(3, Relaxed);
+    assert!(r.line().contains("12 cached indices reused, 3 shared in batch"), "{}", r.line());
+    r.counts.ib_cached.store(0, Relaxed);
+    assert!(r.line().contains("3 shared in batch"), "{}", r.line());
+    r.counts.unpacked_shared.store(0, Relaxed);
+
+    assert!(r.given_back(blas, ""));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// `RAY_STILL_TRACE` promotes long-lived static compacted BLASes (`FAST_BUILD | ALLOW_COMPACTION`, no `ALLOW_UPDATE`) to
+/// `FAST_TRACE | ALLOW_COMPACTION`, drops `MINIMIZE_MEMORY` on static file BLASes while `ROOMY` is free, and leaves TLAS,
+/// updatable/skinned BLASes, and uncompacted `FAST_BUILD` structures untouched.
+#[test]
+fn ray_still_trace_promotes_static_compacted_and_file_flags_only() {
+    // Off: every flag combination stays unchanged.
+    for &(kind, flags) in &[
+        (BOTTOM, FAST_BUILD | ALLOW_COMPACTION),
+        (BOTTOM, FAST_BUILD | ALLOW_COMPACTION | MINIMIZE_MEMORY),
+        (BOTTOM, FAST_BUILD | ALLOW_UPDATE | ALLOW_COMPACTION),
+        (BOTTOM, FAST_BUILD),
+        (BOTTOM, FAST_TRACE | MINIMIZE_MEMORY),
+        (TOP, FAST_BUILD | ALLOW_COMPACTION),
+    ] {
+        assert_eq!(promote_still_flags(kind, flags, false), flags, "{kind} {flags:#x}");
+    }
+    // On: only static compactable `FAST_BUILD` bottom-level structures promote to `FAST_TRACE`.
+    assert_eq!(promote_still_flags(BOTTOM, FAST_BUILD | ALLOW_COMPACTION, true), FAST_TRACE | ALLOW_COMPACTION);
+    assert_eq!(promote_still_flags(BOTTOM, FAST_BUILD | ALLOW_COMPACTION | MINIMIZE_MEMORY, true), FAST_TRACE | ALLOW_COMPACTION);
+    // Dynamic/skinned (`ALLOW_UPDATE`), uncompacted `FAST_BUILD`, static file (`0x14`), and TLAS stay untouched.
+    assert_eq!(promote_still_flags(BOTTOM, FAST_BUILD | ALLOW_UPDATE, true), FAST_BUILD | ALLOW_UPDATE);
+    assert_eq!(promote_still_flags(BOTTOM, FAST_BUILD | ALLOW_UPDATE | ALLOW_COMPACTION, true), FAST_BUILD | ALLOW_UPDATE | ALLOW_COMPACTION);
+    assert_eq!(promote_still_flags(BOTTOM, FAST_BUILD, true), FAST_BUILD);
+    assert_eq!(promote_still_flags(BOTTOM, FAST_TRACE | MINIMIZE_MEMORY, true), FAST_TRACE | MINIMIZE_MEMORY);
+    assert_eq!(promote_still_flags(TOP, FAST_BUILD | ALLOW_COMPACTION, true), FAST_BUILD | ALLOW_COMPACTION);
+    // Static file `MINIMIZE_MEMORY` stripping requires `ROOMY` free and `!ALLOW_UPDATE`.
+    assert!(file_for_tracing_alone(FAST_TRACE | MINIMIZE_MEMORY, ROOMY));
+    assert!(file_for_tracing_alone(FAST_TRACE | MINIMIZE_MEMORY | ALLOW_COMPACTION, ROOMY));
+    assert!(!file_for_tracing_alone(FAST_TRACE | MINIMIZE_MEMORY, ROOMY - 1));
+    assert!(!file_for_tracing_alone(FAST_TRACE | MINIMIZE_MEMORY | ALLOW_UPDATE, u64::MAX));
+    assert!(!file_for_tracing_alone(FAST_TRACE, u64::MAX));
+    // `Inputs::wanted` vs `wanted_raw` reflects `TEST_STILL_TRACE`.
+    let still_fb = Inputs::new(BOTTOM, FAST_BUILD | ALLOW_COMPACTION, 1, 0);
+    let skinned = Inputs::new(BOTTOM, FAST_BUILD | ALLOW_UPDATE | ALLOW_COMPACTION, 1, 0);
+    let was = TEST_STILL_TRACE.replace(Some(false));
+    assert_eq!(still_fb.wanted(), FAST_BUILD | ALLOW_COMPACTION);
+    assert_eq!(still_fb.wanted_raw(), FAST_BUILD | ALLOW_COMPACTION);
+    TEST_STILL_TRACE.set(Some(true));
+    assert_eq!(still_fb.wanted(), FAST_TRACE | ALLOW_COMPACTION);
+    assert_eq!(still_fb.wanted_raw(), FAST_BUILD | ALLOW_COMPACTION);
+    assert_eq!(skinned.wanted(), FAST_BUILD | ALLOW_UPDATE | ALLOW_COMPACTION);
+    TEST_STILL_TRACE.set(was);
+}
+
+/// Without `RT_SMALL_FILES`, `RAY_STILL_TRACE` strips `MINIMIZE_MEMORY` on static file BLASes when `ROOMY` is free,
+/// records it on `Taken` so `of_file_at` keeps matching allocation flags even across a live toggle, and logs it in `Rays::line`.
+#[test]
+fn ray_still_trace_strips_file_minimize_memory_without_small_files() {
+    let Some((gpu, r)) = rays() else { return };
+    if r.files_small.load(Relaxed) {
+        return;
+    }
+    let plain = triangles([NUMBERS_16, FLOATS_3], [300, 200], 0x10, 0x20, 12);
+    let of = Inputs::new(BOTTOM, FAST_TRACE | MINIMIZE_MEMORY, 1, std::ptr::from_ref(&plain) as u64);
+    let was_trace = TEST_STILL_TRACE.replace(Some(true));
+    let was_room = TEST_ROOM.replace(Some(ROOMY));
+    // SAFETY: stack `Inputs` and `Geometry` alive for the call.
+    let a = unsafe { r.take_of_file(std::ptr::from_ref(&of) as usize) }.expect("file blas");
+    // Even after toggling the part off, `of_file_at` remembers the allocation had `MINIMIZE_MEMORY` stripped.
+    TEST_STILL_TRACE.set(Some(false));
+    assert_eq!(r.of_file_at(a, of).flags, FAST_TRACE);
+    assert_eq!(r.counts.still_trace_files.load(Relaxed), 1);
+    assert!(r.line().contains("still_trace: 1 files without minimize-memory"), "{}", r.line());
+    // Below `ROOMY`, `MINIMIZE_MEMORY` stays intact.
+    TEST_STILL_TRACE.set(Some(true));
+    TEST_ROOM.set(Some(ROOMY - 1));
+    // SAFETY: stack `Inputs` and `Geometry` alive for the call.
+    let b = unsafe { r.take_of_file(std::ptr::from_ref(&of) as usize) }.expect("file blas tight");
+    assert_eq!(r.of_file_at(b, of).flags, FAST_TRACE | MINIMIZE_MEMORY);
+    assert_eq!(r.counts.still_trace_files.load(Relaxed), 1);
+    TEST_ROOM.set(was_room);
+    TEST_STILL_TRACE.set(was_trace);
+    assert!(r.given_back(a, "") && r.given_back(b, ""));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}

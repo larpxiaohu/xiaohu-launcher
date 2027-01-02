@@ -2,8 +2,9 @@
 //!
 //! It describes one in the console's words, which name the fields of the card there, and has 16 bytes for it, into which a description of the PC's
 //! does not fit. So what is written there is a number: which one of those made so far it is.
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use xiaohu_native_game::settings::{MIP_AUTO, MIP_AUTO_SOFT, MIP_NONE};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -24,12 +25,13 @@ pub(super) type Desc = [u32; 13];
 pub(super) const CAP: u8 = 1;
 pub(super) const CALM: u8 = 2;
 pub(super) const SEEN: u8 = 4;
+pub(super) const SPEED: u8 = 8;
 /// The engine's un-sharpened `D3D12_SAMPLER_DESC` words plus the bits of its upscaler bias word (`described[12]`).
 type Origin = [u32; 14];
 
 pub(super) struct Samplers {
     numbers: Numbers<Desc>,
-    /// Engine-own origins when live parts (`ANISO_CAP`, `CALM_MIP` or `ANISO_SEEN`) are in place; `None` otherwise so default runs allocate nothing.
+    /// Engine-own origins when live parts (`ANISO_CAP`, `CALM_MIP`, `ANISO_SEEN` or `ANISO_AT_SPEED`) are in place; `None` otherwise so default runs allocate nothing.
     origins: Option<Numbers<Origin>>,
     /// Texels an anisotropic sampler takes at least, and whether those that only mix two levels become such ones.
     finer: (u32, bool),
@@ -45,6 +47,8 @@ pub(super) struct Samplers {
     calm_mip: f32,
     /// Only what reads surfaces has the many samples while `ANISO_SEEN` works (`None`: part not in place).
     seen: Option<Seen>,
+    /// Live cap on anisotropic filtering while moving at driving speed (`ANISO_AT_SPEED`; `None`: part not in place).
+    aniso_speed: Option<u32>,
 }
 
 /// What the part `ANISO_SEEN` goes by.
@@ -60,15 +64,16 @@ impl Samplers {
         let aniso_cap = aniso_cap_wanted();
         let calm_mip = calm_mip_wanted();
         let seen = aniso_seen_wanted();
-        let origins = (aniso_cap.is_some() || calm_mip > 0.0 || seen.is_some()).then(|| Numbers::new(ROOM));
-        Samplers { numbers: Numbers::new(ROOM), origins, finer: finer(), bias, follows: follows(), calm, aniso_cap, calm_mip, seen }
+        let aniso_speed = aniso_speed_wanted();
+        let origins = (aniso_cap.is_some() || calm_mip > 0.0 || seen.is_some() || aniso_speed.is_some()).then(|| Numbers::new(ROOM));
+        Samplers { numbers: Numbers::new(ROOM), origins, finer: finer(), bias, follows: follows(), calm, aniso_cap, calm_mip, seen, aniso_speed }
     }
 
     /// With `ANISO_SEEN` in place, for the tests of the heaps.
     #[cfg(test)]
     pub(super) fn for_a_turn() -> Samplers {
         let seen = Some(Seen { marks: true, but: Vec::new() });
-        Samplers { numbers: Numbers::new(8), origins: Some(Numbers::new(8)), finer: (16, true), bias: || None, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen }
+        Samplers { numbers: Numbers::new(8), origins: Some(Numbers::new(8)), finer: (16, true), bias: || None, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen, aniso_speed: None }
     }
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
@@ -99,9 +104,14 @@ impl Samplers {
         self.follows
     }
 
-    /// Whether live parts (`ANISO_CAP`, `CALM_MIP`, `ANISO_SEEN`) may rewrite samplers on turn boundaries.
+    /// Whether live parts (`ANISO_CAP`, `CALM_MIP`, `ANISO_SEEN`, `ANISO_AT_SPEED`) may rewrite samplers on turn boundaries.
     pub(super) fn has_parts(&self) -> bool {
         self.origins.is_some()
+    }
+
+    /// Whether speed-adaptive anisotropy (`ANISO_AT_SPEED`) is in place.
+    pub(super) fn has_speed(&self) -> bool {
+        self.aniso_speed.is_some()
     }
 
     /// Whether samplers need to be tracked by slot for live updates (either size changes or live parts).
@@ -137,7 +147,7 @@ impl Samplers {
         ))
     }
 
-    /// What a record's sampler is in place `slot` for live `part` (if size changed) while the parts of `on` work ([`CAP`], [`CALM`], [`SEEN`]).
+    /// What a record's sampler is in place `slot` for live `part` (if size changed) while the parts of `on` work ([`CAP`], [`CALM`], [`SEEN`], [`SPEED`]).
     /// `None`: this record has no live rewrite for the given state.
     pub(super) fn live(&self, slot: u32, r: &Record, part: Option<f32>, on: u8) -> Option<Desc> {
         if r[0] != TAG {
@@ -146,9 +156,17 @@ impl Samplers {
         if let Some((raw, second)) = self.origin(r) {
             let back = on & SEEN != 0 && self.seen.as_ref().is_some_and(|seen| !seen.keeps(slot, &raw, second));
             let finer = if back { (0, false) } else { self.finer };
-            let d = match self.aniso_cap {
-                Some(cap) if on & CAP != 0 => capped(raw, cap, finer),
-                _ => sharpened(raw, finer),
+            let cap = match (
+                self.aniso_cap.filter(|_| on & CAP != 0),
+                self.aniso_speed.filter(|_| on & SPEED != 0),
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            let d = match cap {
+                Some(cap) => capped(raw, cap, finer),
+                None => sharpened(raw, finer),
             };
             let eff_second = if self.follows && second.is_finite() && second != 0.0 { part.map_or(second, second_at) } else { second };
             let base_calm = (self.calm)();
@@ -334,6 +352,257 @@ fn aniso_cap_of(said: Option<&str>) -> u32 {
     said.and_then(|s| s.trim().parse::<u32>().ok()).map_or(4, |n| n.min(16))
 }
 
+/// Default camera speed (m/s) above which `ANISO_AT_SPEED` caps dynamic samplers, and what is left out at speed begins to be (47 km/h; at 32 it was seen to change).
+const SPEED_ON_DEFAULT: f32 = 13.0;
+/// Default camera speed (m/s) below which `ANISO_AT_SPEED` restores baseline filtering (29 km/h).
+const SPEED_OFF_DEFAULT: f32 = 8.0;
+/// Dwell time before engaging or releasing the speed cap, so brief bumps or flicks do not flip heaps.
+const SPEED_HOLD: Duration = Duration::from_millis(250);
+/// EMA time constants (seconds) for smoothing camera speed: slower rising to ignore bumps, quicker falling so a crash stop clears rests promptly.
+const SPEED_TAU: f32 = 0.15;
+const SPEED_TAU_DOWN: f32 = 0.04;
+/// Longest frame gap (seconds) treated as continuous motion; pauses/loads reset to sharp.
+const SPEED_MAX_DT: f32 = 0.5;
+/// Single-frame jump (metres) or implausible speed (m/s) treated as a camera cut or teleport; resets to sharp.
+const SPEED_CUT_JUMP: f32 = 100.0;
+const SPEED_MAX_REAL: f32 = 200.0;
+/// Max 3rd-person orbit boom radius (metres) subtracted against angular velocity so spinning the camera while standing never triggers the cap.
+const SPEED_ORBIT_ARM: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpeedConfig {
+    cap: u32,
+    on: f32,
+    off: f32,
+}
+
+impl SpeedConfig {
+    fn parse(cap: Option<&str>, on: Option<&str>, off: Option<&str>) -> SpeedConfig {
+        let cap = aniso_cap_of(cap);
+        let on = on.and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).map_or(SPEED_ON_DEFAULT, |v| v.clamp(1.0, 80.0));
+        let max_off = on * 0.75;
+        let off = off
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(SPEED_OFF_DEFAULT.min(max_off), |v| v.clamp(0.0, max_off));
+        SpeedConfig { cap, on, off }
+    }
+}
+
+#[derive(Default)]
+struct SpeedState {
+    prev: Option<([f32; 3], [f32; 3], Instant)>,
+    ema: f32,
+    fast: bool,
+    pending: Option<Instant>,
+}
+
+impl SpeedState {
+    fn reset(&mut self, prev: Option<([f32; 3], [f32; 3], Instant)>) -> bool {
+        self.prev = prev;
+        self.ema = 0.0;
+        self.pending = None;
+        let was = self.fast;
+        self.fast = false;
+        was
+    }
+
+    /// Advances camera speed estimation by one frame. Returns `(fast_now, engaged, restored, ema)`.
+    fn step(&mut self, stance: Option<([f32; 3], [f32; 3], f32)>, now: Instant, cfg: SpeedConfig) -> (bool, bool, bool, f32) {
+        let Some((back, place, _fov)) = stance else {
+            let restored = self.reset(None);
+            return (false, false, restored, 0.0);
+        };
+        let Some((prev_back, prev_place, prev_t)) = self.prev else {
+            self.prev = Some((back, place, now));
+            return (self.fast, false, false, self.ema);
+        };
+        let dt = now.saturating_duration_since(prev_t).as_secs_f32();
+        if dt < 1e-4 {
+            return (self.fast, false, false, self.ema);
+        }
+        if dt > SPEED_MAX_DT {
+            let restored = self.reset(Some((back, place, now)));
+            return (false, false, restored, 0.0);
+        }
+        let dx = place[0] - prev_place[0];
+        let dy = place[1] - prev_place[1];
+        let dz = place[2] - prev_place[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        let raw_speed = dist / dt;
+        if !dist.is_finite() || !raw_speed.is_finite() || dist > SPEED_CUT_JUMP || raw_speed > SPEED_MAX_REAL {
+            let restored = self.reset(Some((back, place, now)));
+            return (false, false, restored, 0.0);
+        }
+        let len_a = (back[0] * back[0] + back[1] * back[1] + back[2] * back[2]).sqrt();
+        let len_b = (prev_back[0] * prev_back[0] + prev_back[1] * prev_back[1] + prev_back[2] * prev_back[2]).sqrt();
+        let turn_rate = if len_a > 1e-4 && len_b > 1e-4 {
+            let dot = (back[0] * prev_back[0] + back[1] * prev_back[1] + back[2] * prev_back[2]) / (len_a * len_b);
+            dot.clamp(-1.0, 1.0).acos() / dt
+        } else {
+            0.0
+        };
+        let speed = (raw_speed - SPEED_ORBIT_ARM * turn_rate).max(0.0);
+        let tau = if speed < self.ema { SPEED_TAU_DOWN } else { SPEED_TAU };
+        let alpha = (dt / (tau + dt)).clamp(0.0, 1.0);
+        self.ema += alpha * (speed - self.ema);
+        let was = self.fast;
+        if !self.fast {
+            if self.ema >= cfg.on {
+                if now.saturating_duration_since(*self.pending.get_or_insert(now)) >= SPEED_HOLD {
+                    self.fast = true;
+                    self.pending = None;
+                }
+            } else {
+                self.pending = None;
+            }
+        } else if self.ema <= cfg.off {
+            if now.saturating_duration_since(*self.pending.get_or_insert(now)) >= SPEED_HOLD {
+                self.fast = false;
+                self.pending = None;
+            }
+        } else {
+            self.pending = None;
+        }
+        self.prev = Some((back, place, now));
+        (self.fast, !was && self.fast, was && !self.fast, self.ema)
+    }
+}
+
+static SPEED_CFG: OnceLock<SpeedConfig> = OnceLock::new();
+static SPEED_STATE: Mutex<SpeedState> = Mutex::new(SpeedState { prev: None, ema: 0.0, fast: false, pending: None });
+static SPEED_FAST: AtomicBool = AtomicBool::new(false);
+static SPEED_LAST_TENTHS: AtomicU32 = AtomicU32::new(0);
+static SPEED_EMA_BITS: AtomicU32 = AtomicU32::new(0);
+static SPEED_CAPPED: AtomicU64 = AtomicU64::new(0);
+static SPEED_CAPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SPEED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static SPEED_FRAMES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SPEED_ENGAGED: AtomicU64 = AtomicU64::new(0);
+static SPEED_RESTORED: AtomicU64 = AtomicU64::new(0);
+
+/// `XIAOHU_NATIVE_ANISO_AT_SPEED=1` (part `aniso_at_speed`, off by default): keeps full baseline anisotropy while standing or moving slowly,
+/// and caps dynamic samplers at `XIAOHU_NATIVE_ANISO_SPEED_MAX` (default 4) while camera speed is at or above `XIAOHU_NATIVE_ANISO_SPEED_ON`
+/// (default 13.0 m/s), restoring at or below `XIAOHU_NATIVE_ANISO_SPEED_OFF` (default 8.0 m/s). Takes turns live without stalls or a new pack.
+fn aniso_speed_wanted() -> Option<u32> {
+    use crate::engine::parts::{ANISO_AT_SPEED, ANISO_CAP};
+    if !ANISO_AT_SPEED.wanted() {
+        return None;
+    }
+    // (By itself only where "Extra fps" holds the filtering down already: who chose 16 times, or has that step off, keeps it at any speed.)
+    if std::env::var_os("XIAOHU_NATIVE_ANISO_AT_SPEED").is_none() && !ANISO_AT_SPEED.turns() && !ANISO_CAP.wanted() {
+        return None;
+    }
+    let var = |name| std::env::var(name).ok();
+    let cfg = SpeedConfig::parse(
+        var("XIAOHU_NATIVE_ANISO_SPEED_MAX").as_deref(),
+        var("XIAOHU_NATIVE_ANISO_SPEED_ON").as_deref(),
+        var("XIAOHU_NATIVE_ANISO_SPEED_OFF").as_deref(),
+    );
+    let _ = SPEED_CFG.set(cfg);
+    crate::engine::parts::ANISO_AT_SPEED.is_there(&format!(
+        "dynamic samplers cap anisotropic filtering at {}x at >= {:.1} m/s (back at <= {:.1} m/s; XIAOHU_NATIVE_ANISO_SPEED_MAX, _ON, _OFF)",
+        cfg.cap, cfg.on, cfg.off
+    ));
+    Some(cfg.cap)
+}
+
+/// Clears camera stance while Photo Mode, cutscenes or aiming are active.
+fn guarded_stance(stance: Option<([f32; 3], [f32; 3], f32)>, guarded: bool) -> Option<([f32; 3], [f32; 3], f32)> {
+    (!guarded).then_some(stance).flatten()
+}
+
+/// Whether any speed-gated part that shares V04's camera-speed estimate wants it ticked each frame.
+pub(super) fn tracks_speed() -> bool {
+    static EXTRA: OnceLock<bool> = OnceLock::new();
+    let extra = *EXTRA.get_or_init(|| {
+        crate::engine::parts::SMALL_PARTS_AT_SPEED.wanted()
+            || crate::engine::parts::MIRROR_DECALS_AT_SPEED.wanted()
+            || crate::engine::parts::POST_AT_SPEED.wanted()
+            || crate::engine::parts::MIRROR_DRY_AT_SPEED.wanted()
+            || crate::engine::parts::MIRROR_TURN.wanted()
+            || crate::engine::parts::GATHER_PACE.wanted()
+    });
+    SPEED_CFG.get().is_some()
+        || crate::engine::parts::MOTION_REST.is_in_place()
+        || crate::engine::parts::BODY_AT_SPEED.is_in_place()
+        || crate::engine::parts::CARS_AT_SPEED.is_in_place()
+        || crate::engine::parts::DAY_LAMPS_AT_SPEED.is_in_place()
+        || crate::engine::parts::FACES_AT_SPEED.is_in_place()
+        || crate::engine::parts::GATHER_DRIVE.is_in_place()
+        || crate::engine::parts::MIRROR_DRIVE.is_in_place()
+        || crate::engine::parts::FOG_DRIVE.is_in_place()
+        || crate::engine::parts::CASCADE_SPEED.is_in_place()
+        || crate::engine::parts::SMALL_CULL_AT_SPEED.is_in_place()
+        || crate::engine::parts::DETAIL_AT_SPEED.is_in_place()
+        || crate::engine::parts::TREES_AT_SPEED.is_in_place()
+        || extra
+}
+
+/// Updates the shared camera-speed estimate once per frame when any speed-gated part is active.
+pub(super) fn frame() {
+    let cfg = SPEED_CFG.get().copied();
+    if !tracks_speed() {
+        return;
+    }
+    let guarded = crate::script_watch::cutscene_plays()
+        || crate::engine::is_looked_at_closely()
+        || crate::engine::is_aiming();
+    let stance = guarded_stance(crate::engine::camera_place::stance_now(), guarded);
+    let eff = cfg.unwrap_or(SpeedConfig { cap: 4, on: SPEED_ON_DEFAULT, off: SPEED_OFF_DEFAULT });
+    let (fast, engaged, restored, ema) = SPEED_STATE.lock().unwrap_or_else(PoisonError::into_inner).step(stance, Instant::now(), eff);
+    SPEED_FAST.store(fast, Relaxed);
+    SPEED_EMA_BITS.store(ema.to_bits(), Relaxed);
+    if cfg.is_some() {
+        SPEED_LAST_TENTHS.store((ema * 10.0).round().clamp(0.0, 9999.0) as u32, Relaxed);
+        SPEED_FRAMES.fetch_add(1, Relaxed);
+        if fast && crate::engine::parts::ANISO_AT_SPEED.works() {
+            SPEED_CAPPED.fetch_add(1, Relaxed);
+        }
+        if engaged {
+            SPEED_ENGAGED.fetch_add(1, Relaxed);
+        }
+        if restored {
+            SPEED_RESTORED.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Whether camera speed is currently in the shared V04 high-speed band (`>= 9 m/s` on, `<= 5 m/s` off, 250 ms dwell).
+#[inline]
+pub(crate) fn is_fast() -> bool {
+    SPEED_FAST.load(Relaxed)
+}
+
+/// Shared smoothed camera speed in m/s from V04's speed measure (`0.0` when standing, orbiting on the spot, paused, cut, or guarded).
+#[inline]
+pub(crate) fn camera_speed_mps() -> f32 {
+    f32::from_bits(SPEED_EMA_BITS.load(Relaxed))
+}
+
+/// For the periodic log: whether speed-adaptive anisotropy is capping now, current speed, and how many frames it capped.
+pub(super) fn speed_line() -> Option<String> {
+    let &cfg = SPEED_CFG.get()?;
+    let capped = SPEED_CAPPED.swap(0, Relaxed);
+    let capped_total = SPEED_CAPPED_TOTAL.fetch_add(capped, Relaxed) + capped;
+    let frames = SPEED_FRAMES.swap(0, Relaxed);
+    let frames_total = SPEED_FRAMES_TOTAL.fetch_add(frames, Relaxed) + frames;
+    let engaged = SPEED_ENGAGED.load(Relaxed);
+    let restored = SPEED_RESTORED.load(Relaxed);
+    let speed = SPEED_LAST_TENTHS.load(Relaxed) as f32 / 10.0;
+    let state = if SPEED_FAST.load(Relaxed) && crate::engine::parts::ANISO_AT_SPEED.works() {
+        "capping"
+    } else if SPEED_FAST.load(Relaxed) {
+        "held"
+    } else {
+        "idle"
+    };
+    Some(format!(
+        "PC renderer: anisotropy at speed: {state} at {}x ({speed:.1} m/s; on >= {:.1}, off <= {:.1} m/s); {capped}/{frames} frames capped since last line ({capped_total}/{frames_total} in all; {engaged} engaged, {restored} restored)",
+        cfg.cap, cfg.on, cfg.off
+    ))
+}
+
 /// `XIAOHU_NATIVE_ANISO_SEEN=1` (part `aniso_seen`, off by default): only samplers that read surfaces get the samples of `XIAOHU_NATIVE_ANISO`
 /// ([`Seen::keeps`]), all others are what the title asks for. `XIAOHU_NATIVE_ANISO_SEEN_BUT=<number>[,...]`, for measuring: so are those in these places.
 fn aniso_seen_wanted() -> Option<Seen> {
@@ -491,7 +760,7 @@ mod tests {
     #[test]
     fn what_the_engine_adds_for_its_upscaler_is_kept_unless_the_player_chose() {
         let level = |second: f32, bias: fn() -> Option<f32>| {
-            let all = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None };
+            let all = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None };
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
             let d: D3D12_SAMPLER_DESC = as_desc(all.read(&all.record(&w).unwrap()).unwrap());
@@ -507,7 +776,7 @@ mod tests {
     #[test]
     fn samplers_go_with_the_size_that_is_drawn() {
         let near = |a: f32, b: f32| assert!((a - b).abs() < 2e-3, "{a} {b}");
-        let all = |follows, bias: fn() -> Option<f32>| Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None };
+        let all = |follows, bias: fn() -> Option<f32>| Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None };
         let of = |second: f32| {
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
@@ -531,7 +800,7 @@ mod tests {
         let r = off.record(&of(-1.585)).unwrap();
         assert_eq!((r, off.again(&r, 0.5)), ([TAG, 0, 0, 0], None));
         // No room for the second description: it stays as it was made.
-        let full = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias: || None, follows: true, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None };
+        let full = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias: || None, follows: true, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None };
         assert_eq!(full.record(&of(-1.585)).map(|r| r[2]), Some(0));
         assert!(on.again(&[0, 0, 1, 0], 0.5).is_none(), "none of ours");
     }
@@ -547,7 +816,7 @@ mod tests {
         assert_eq!([calmer(0.0, 1.0), calmer(0.5, 1.0), calmer(-0.25, 1.0), calmer(f32::NEG_INFINITY, 1.0)], [0.0, 0.5, 0.0, f32::NEG_INFINITY]);
         assert!(calmer(f32::NAN, 1.0).is_nan());
         let level = |second: f32, bias: fn() -> Option<f32>| {
-            let all = Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows: true, calm: || 0.5, aniso_cap: None, calm_mip: 0.0, seen: None };
+            let all = Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows: true, calm: || 0.5, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None };
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
             let r = all.record(&w).unwrap();
@@ -561,7 +830,7 @@ mod tests {
 
     #[test]
     fn a_record_says_which_sampler_it_is() {
-        let all = Samplers { numbers: Numbers::new(2), origins: None, finer: (16, false), bias: || None, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None };
+        let all = Samplers { numbers: Numbers::new(2), origins: None, finer: (16, false), bias: || None, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None, aniso_speed: None };
         let (a, b) = (described([1, 1, 2], 0, 0), described([0, 0, 1], 0, 0));
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);
@@ -587,6 +856,7 @@ mod tests {
             aniso_cap: Some(cap),
             calm_mip,
             seen: None,
+            aniso_speed: None,
         };
         let mut tri = described([1, 1, 2], 0, 0);
         tri[12] = (-1.585f32).to_bits();
@@ -669,6 +939,7 @@ mod tests {
             aniso_cap: cap,
             calm_mip: 0.0,
             seen: Some(Seen { marks, but: but.to_vec() }),
+            aniso_speed: None,
         };
         // (1 repeats, 2 mirrors, 3 clamps, 4 has a colour past the edges.)
         let sampler = |filters, edges: [u32; 2], second: f32, last: f32| {
@@ -715,5 +986,153 @@ mod tests {
             let w = described([1, 1, 2], makes, compares);
             assert_eq!(samples(&s, &w, SEEN), samples(&s, &w, 0));
         }
+    }
+
+    #[test]
+    fn speed_state_engages_at_driving_speed_rejects_camera_orbit_and_cuts() {
+        assert_eq!(SpeedConfig::parse(None, None, None), SpeedConfig { cap: 4, on: 13.0, off: 8.0 });
+        assert_eq!(SpeedConfig::parse(Some("6"), Some("12"), Some("15")), SpeedConfig { cap: 6, on: 12.0, off: 9.0 });
+        assert_eq!(SpeedConfig::parse(Some("bad"), Some("nan"), Some("-2")), SpeedConfig { cap: 4, on: 13.0, off: 8.0 });
+
+        let cfg = SpeedConfig::parse(None, None, None);
+        let t0 = Instant::now();
+        let step_ms = Duration::from_millis(16);
+        let mut st = SpeedState::default();
+        let mut now = t0;
+        let mut x = 0.0f32;
+        let back = [0.0, 1.0, 0.0];
+
+        // Walking / sprinting (6.5 m/s) stays sharp.
+        for _ in 0..80 {
+            let (fast, ..) = st.step(Some((back, [x, 0.0, 2.0], 50.0)), now, cfg);
+            assert!(!fast);
+            now += step_ms;
+            x += 6.5 * 0.016;
+        }
+
+        // Accelerating to 16 m/s (city drive) engages after EMA + 250 ms dwell, never on the first frame.
+        let mut engaged_at = None;
+        for i in 0..80 {
+            let (fast, engaged, ..) = st.step(Some((back, [x, 0.0, 2.0], 50.0)), now, cfg);
+            if engaged {
+                engaged_at = Some(i);
+            }
+            if i == 0 {
+                assert!(!fast);
+            }
+            now += step_ms;
+            x += 16.0 * 0.016;
+        }
+        assert!(engaged_at.is_some_and(|i| i > 5), "engaged at {engaged_at:?}");
+        assert!(st.fast);
+
+        // Hysteresis deadband (10.0 m/s, between 8.0 and 13.0) keeps fast cap engaged.
+        for _ in 0..60 {
+            let (fast, ..) = st.step(Some((back, [x, 0.0, 2.0], 50.0)), now, cfg);
+            assert!(fast);
+            now += step_ms;
+            x += 10.0 * 0.016;
+        }
+
+        // Slowing to 2.0 m/s restores baseline after EMA + 250 ms dwell.
+        let mut restored_at = None;
+        for i in 0..80 {
+            let (_, _, restored, _) = st.step(Some((back, [x, 0.0, 2.0], 50.0)), now, cfg);
+            if restored {
+                restored_at = Some(i);
+            }
+            now += step_ms;
+            x += 2.0 * 0.016;
+        }
+        assert!(restored_at.is_some() && !st.fast);
+
+        // Rapid 3rd-person camera orbit (radius 3.5 m, 8 rad/s -> 28 m/s camera speed) while standing never engages.
+        let mut orbit = SpeedState::default();
+        let mut orbit_now = t0;
+        let mut theta = 0.0f32;
+        for _ in 0..80 {
+            let b = [theta.sin(), theta.cos(), 0.0];
+            let p = [3.5 * theta.sin(), 3.5 * theta.cos(), 2.0];
+            let (fast, ..) = orbit.step(Some((b, p, 50.0)), orbit_now, cfg);
+            assert!(!fast, "orbit must not trigger speed cap");
+            orbit_now += step_ms;
+            theta += 8.0 * 0.016;
+        }
+
+        // Engage at 20 m/s, then camera cut (+50 m jump in 16 ms) immediately restores sharp filtering.
+        for _ in 0..60 {
+            st.step(Some((back, [x, 0.0, 2.0], 50.0)), now, cfg);
+            now += step_ms;
+            x += 20.0 * 0.016;
+        }
+        assert!(st.fast);
+        let (fast, _, restored, _) = st.step(Some((back, [x + 50.0, 0.0, 2.0], 50.0)), now, cfg);
+        assert!(!fast && restored);
+        x += 50.0;
+        now += step_ms;
+
+        // Engage again, then pause (> 0.5 s gap) immediately restores sharp filtering.
+        for _ in 0..60 {
+            st.step(Some((back, [x, 0.0, 2.0], 50.0)), now, cfg);
+            now += step_ms;
+            x += 20.0 * 0.016;
+        }
+        assert!(st.fast);
+        let (fast, _, restored, _) = st.step(Some((back, [x + 12.0, 0.0, 2.0], 50.0)), now + Duration::from_secs(1), cfg);
+        assert!(!fast && restored);
+    }
+
+    #[test]
+    fn live_aniso_at_speed_composes_monotonically_with_cap_and_seen() {
+        let make = |finer, cap, speed| Samplers {
+            numbers: Numbers::new(16),
+            origins: Some(Numbers::new(16)),
+            finer,
+            bias: || None,
+            follows: false,
+            calm: || 0.0,
+            aniso_cap: cap,
+            calm_mip: 0.0,
+            seen: None,
+            aniso_speed: speed,
+        };
+        let tri = described([1, 1, 2], 0, 0);
+        let cmp = described([1, 1, 2], 0, 4);
+        let of = |s: &Samplers, r: &Record, on| -> D3D12_SAMPLER_DESC { as_desc(&s.live(0, r, None, on).unwrap()) };
+
+        // Extra fps (8x) + aniso_at_speed (4x): 8x while slow, 4x at driving speed, 16x with neither.
+        let s8_4 = make((16, true), Some(8), Some(4));
+        let r = s8_4.record(&tri).unwrap();
+        assert_eq!(of(&s8_4, &r, 0).MaxAnisotropy, 16);
+        assert_eq!(of(&s8_4, &r, CAP).MaxAnisotropy, 8);
+        assert_eq!(of(&s8_4, &r, CAP | SPEED).MaxAnisotropy, 4);
+        assert_eq!(of(&s8_4, &r, SPEED).MaxAnisotropy, 4);
+
+        // Standalone (RTX 50 / Radeon / Intel / <=8T): 16x while slow, 4x at driving speed.
+        let s_only = make((16, true), None, Some(4));
+        let ro = s_only.record(&tri).unwrap();
+        assert_eq!(of(&s_only, &ro, 0).MaxAnisotropy, 16);
+        assert_eq!(of(&s_only, &ro, SPEED).MaxAnisotropy, 4);
+
+        // Monotonicity: never raises above aniso_cap (2x) or finer (2x), and never touches comparison samplers.
+        let s2_4 = make((16, true), Some(2), Some(4));
+        let r2 = s2_4.record(&tri).unwrap();
+        assert_eq!(of(&s2_4, &r2, CAP | SPEED).MaxAnisotropy, 2);
+        let sf2 = make((2, true), None, Some(4));
+        let rf2 = sf2.record(&tri).unwrap();
+        assert_eq!(of(&sf2, &rf2, SPEED).MaxAnisotropy, 2);
+        let rcmp = s8_4.record(&cmp).unwrap();
+        assert_eq!(of(&s8_4, &rcmp, CAP | SPEED).Filter, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR);
+    }
+
+    #[test]
+    fn guarded_stance_drops_photo_cutscene_and_aim() {
+        let wide = Some(([0.0, 1.0, 0.0], [10.0, 0.0, 2.0], 50.0));
+        // (The chase camera's own angle is under the 35 degrees that were taken for a scope here, 2 January 2027: no speed was ever seen. Who aims says so itself.)
+        let narrow = Some(([0.0, 1.0, 0.0], [10.0, 0.0, 2.0], 25.0));
+        assert_eq!(guarded_stance(wide, false), wide);
+        assert_eq!(guarded_stance(wide, true), None);
+        assert_eq!(guarded_stance(narrow, false), narrow);
+        assert_eq!(guarded_stance(None, false), None);
     }
 }

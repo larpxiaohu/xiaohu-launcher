@@ -463,13 +463,14 @@ fn begins(at: &Path, game: &Path, base: usize, image: &ImageInfo, kept: bool) ->
 }
 
 /// Loads the player's VISE if they ask for it ([`crate::mods::start`]). Everything of ours is in place, and nothing of the game has run.
-pub(crate) fn start(program: &Path, game: &Path, base: usize, image: &ImageInfo, kept: bool) {
+pub(crate) fn start(program: &Path, game: &Path, base: usize, image: &ImageInfo, kept: bool) -> Option<String> {
     let why = match std::panic::catch_unwind(|| begins(program, game, base, image, kept)) {
-        Ok(Ok(_)) => return,
+        Ok(Ok(_)) => return None,
         Ok(Err(why)) => why,
         Err(_) => "something of ours failed (it stands above)".into(),
     };
     tracing::warn!("mods: VISE did not load: {why}. The game goes on without it");
+    Some(why)
 }
 
 #[cfg(test)]

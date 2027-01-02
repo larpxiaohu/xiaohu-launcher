@@ -364,6 +364,29 @@ fn what_is_held_is_let_go_in_the_end() {
     b.quiet();
 }
 
+/// A held signal that times out behind a known change of kind teaches that change alone instead of disabling `lists_go_on` globally.
+#[test]
+fn held_timeout_with_known_change_learns_that_change() {
+    let Some(b) = Bench::new() else { return };
+    TEST_HOLDS.set(true);
+    let done: Arc<Word> = Arc::default();
+    let timed_out = [0x7e57_0005, 0x7e57_0006];
+    let name = u64::MAX - 11;
+    assert!(!hooks::ends_at(timed_out));
+    b.s.go(0, vec![Order::Over(name, Some(timed_out))]);
+    {
+        let mut g = lock(&b.s.cards[0].going);
+        b.s.hold(&mut g, Held::Signal { word: done.clone(), value: 1 });
+    }
+    std::thread::sleep(HELD);
+    assert!(!b.s.lets_go());
+    b.until("the timed-out held batch", || done.now() == 1);
+    assert!(hooks::ends_at(timed_out));
+    assert_eq!(b.s.counts.early.load(Relaxed), 1);
+    TEST_HOLDS.set(false);
+    b.quiet();
+}
+
 #[test]
 fn a_queue_does_not_wait_for_what_it_is_behind_already() {
     let Some(b) = Bench::new() else { return };
@@ -404,6 +427,7 @@ fn a_queue_does_not_wait_for_what_it_is_behind_already() {
     b.until("behind the word that fell", || done[0].now() == 2);
     assert_eq!(waits(), [3, 3]);
     TEST_SPARES.set(false);
+    assert!(b.s.line().contains("3 waits spared"), "{}", b.s.line());
     b.quiet();
 }
 

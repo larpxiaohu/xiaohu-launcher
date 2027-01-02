@@ -108,7 +108,7 @@ pub(super) fn thread_kind() -> Option<u32> {
 }
 
 /// What the walk reads outside the scene, as it is now.
-pub(super) fn world<M: Memory>(m: &M) -> World {
+pub(super) fn world<M: Memory>(m: &M, simpler_from_sq: f32) -> World {
     World {
         frame: m.u32(at(0x77A_E494)),
         camera: m.v4(at(0x840_D8D0)),
@@ -150,5 +150,6 @@ pub(super) fn world<M: Memory>(m: &M) -> World {
         geometry_current: at(0x840_D8A8),
         row1: [m.f32(at(0x615_9BC0)), m.f32(at(0x615_9BC4))],
         row2: [m.i32(at(0x615_AFB0)), m.i32(at(0x615_AFB4))],
+        simpler_from_sq,
     }
 }

@@ -53,10 +53,10 @@ struct Own {
 #[rustfmt::skip]
 const ALL: &[Own] = &[
     // render/samplers.rs, `finer`, `sharpened`; 28 Dec 2026, from Classic's row for it. The title asks for one sample in the samplers it describes (those built
-    // into its programs have 2 to 8 and stay so). Not back to one: the ground and writing at a slant are a smear then. 8 against 16: 0.42 ms less, give or take
-    // 0.32, in turns in one drive on a PC that was busy (1 Jan 2027, opus-q3-fasterT).
+    // into its programs have 2 to 8 and stay so). Not back to one: the ground and writing at a slant are a smear then. 8 against 16: some 0.17 ms less, a
+    // quarter of what 16 cost against one (reckoned; the 0.42 that stood here was of a drive whose turns never reached the samplers).
     Own { word: "slant", switch: SAMPLES, costs: [0.64, 0.64], known: Run, sees: "streets, walls and writing are sharp at a slant",
-        then: Back { gives: &[(SAMPLES, "8")], saves: [0.42, 0.42], known: Run } },
+        then: Back { gives: &[(SAMPLES, "8")], saves: [0.17, 0.17], known: Reckoned } },
     // render/estimate.rs, `resolve_parts`; 28 Dec 2026. The title on the console always has its rays; without them rooms are dark or have the sky's light.
     Own { word: "light_around", switch: "XIAOHU_NATIVE_AMBIENT", costs: [0.0, 0.71], known: Run, sees: "rooms and shade have light without rays",
         then: Back { gives: &[("XIAOHU_NATIVE_ESTIMATE_HALF", "1"), ("XIAOHU_NATIVE_ESTIMATE_SHARED", "1")], saves: [0.0, 0.29], known: Reckoned } },
@@ -73,13 +73,18 @@ const ALL: &[Own] = &[
     // settings/flare_floor.rs, `held_with`; 29 Dec 2026. Coarser than the title has it, for its flares are made for 1080 lines.
     Own { word: "flares", switch: "XIAOHU_NATIVE_FLARE_FLOOR", costs: [0.0, 0.0], known: Guessed, sees: "small flares at night, as on the console", then: Stays },
     // settings/optimised.rs, the second set; by itself since 31 Dec 2026 (4.2.4). Less than the title draws, where a tester levels all ports it is off.
-    Own { word: "far_things", switch: "XIAOHU_NATIVE_OPTIMISED", costs: [-1.3, -1.3], known: Run, sees: "small and far things go sooner", then: Stays },
+    // (1.3 in a run with the cars simpler too. They no longer are, which costs 0.23 in the city.)
+    Own { word: "far_things", switch: "XIAOHU_NATIVE_OPTIMISED", costs: [-1.1, -1.1], known: Reckoned, sees: "small and far things go sooner", then: Stays },
     // settings/mod.rs, `unblurred`: rows of the settings, with no variable. The title has both on; without them it draws a little less.
     Own { word: "blurs", switch: "motion_blur, depth_of_field", costs: [0.0, 0.0], known: Guessed, sees: "nothing blurs in motion or out of focus", then: Stays },
     // render/faster_rays.rs, `PARTS`; by itself since 31 Dec 2026 (4.2.3). What the five are worth together no drive could tell from its error.
     Own { word: "rays_rest", switch: "XIAOHU_NATIVE_FASTER_RAYS", costs: [0.0, 0.0], known: Guessed, sees: "bounced light may be a frame late", then: Stays },
+    // engine/parts.rs, `RAYLESS_LEAN`; 1 Jan 2027 (4.3.2), on an RTX alone. Its parts were measured in turns, each by itself, and add up to this.
+    Own { word: "rayless_rest", switch: "XIAOHU_NATIVE_RAYLESS_LEAN", costs: [0.0, -0.78], known: Run, sees: "without rays, shine may be a frame late", then: Stays },
     // engine/mends/{hair_sun,first_move,water_glass}.rs; 29 Dec 2026. Mistakes of the title's that show.
     Own { word: "mends", switch: "XIAOHU_NATIVE_HAIR_SUN_SHADOWS", costs: [0.0, 0.0], known: Guessed, sees: "hair, new things' shadows and glass under water are right", then: Stays },
+    // engine/parts.rs, `SAVINGS`; 2 Jan 2027 (4.3.2), on NVIDIA/RTX alone (one list; strike any loser).
+    Own { word: "savings_432", switch: crate::engine::parts::SAVINGS_SWITCH, costs: [0.0, 0.0], known: Guessed, sees: "nothing seen; rests and culling on NVIDIA cards", then: Stays },
 ];
 
 fn is_lean(said: Option<&str>) -> bool {
@@ -191,7 +196,7 @@ mod tests {
 
     #[test]
     fn the_log_says_what_goes_back() {
-        assert!(line(&ALL[0], true).contains("0.64 ms (Run)") && line(&ALL[0], true).contains("saves 0.42 ms"));
+        assert!(line(&ALL[0], true).contains("0.64 ms (Run)") && line(&ALL[0], true).contains("saves 0.17 ms (Reckoned)"));
         assert!(line(&ALL[1], true).ends_with("stays") && line(&ALL[1], false).contains("saves 0.29 ms (Reckoned)"));
     }
 }

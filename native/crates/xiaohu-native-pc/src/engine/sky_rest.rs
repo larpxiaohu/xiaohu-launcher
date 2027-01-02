@@ -14,13 +14,16 @@
 //! came [`SAME_FOR`] times in a row; nor under 40 frames a second or in cutscenes. Whether a frame rests is settled at the first of its programs and holds for all,
 //! for some go on from what others left. It counts from the last frame in which all of it ran, not by the frame's number. A program nobody here knows runs.
 //!
-//! Who says that something jumped is the update of the light caches ([`super::probe_rest`]), which asks the title so once a frame. Without it nothing rests.
+//! With ray tracing on, the camera's way is guarded too: if it moved, climbed, turned or zoomed past the limits since the steady programs last ran (or no
+//! camera is known), all of them run in that frame so glossy reflections of the sky and cloud shadows do not step.
+//! Who says that something jumped is the update of the light caches ([`super::probe_rest`]), which asks the title so once a frame (or installs a
+//! watch-only detour on that update when `sky_rest` is wanted without `probe_rest`, e.g. without ray tracing). Without it nothing rests.
 //! Should it say so behind the sky's work of its frame, that frame may have rested, and the next one makes all of it: no work is lost, it is a frame late.
 use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::sync::{Mutex, PoisonError};
 
 use super::beats;
-use super::parts::SKY_REST;
+use super::parts::{DISCARDS, SKY_REST};
 use super::probe_rest::Title;
 
 /// Programs that work from the numbers of the frame alone, in one size, into the same pictures: in none of 16 frames written down by day and night did that
@@ -55,13 +58,22 @@ const NEVER: [u64; 8] = [
 /// The same work has to have come in so many frames in a row.
 const SAME_FOR: u32 = 16;
 /// So many frames rest behind one in which all ran.
-const MOST: u32 = 2;
+pub(super) const MOST: u32 = 2;
+/// Longest time (microseconds) the sky's steady passes may go without running when `motion_rest` widens `most` above [`MOST`] (~13.3 Hz floor at 40–60 fps).
+const FAST_MAX_REST_US: u64 = 75_000;
 /// Behind something new all of it runs for so long; a frame that took so long is a pause; longer than this, and nothing rests (microseconds: as the light caches).
 const CALM_US: u64 = 2_000_000;
 const PAUSE_US: u64 = 100_000;
 const SLOW_US: u64 = 25_500;
 /// What was said about jumps is good for so long.
 const SAID_US: u64 = 250_000;
+/// With ray tracing on, how far the camera may move (metres), climb (metres), turn (cosine of 2.5 degrees) or zoom (degrees) since the steady programs last
+/// ran before they run anew so glossy reflections of the sky and cloud shadows do not step. A jump of [`WAY_CUT_M`] metres or more counts as a cut.
+const WAY_MOVE_M: f32 = 0.85;
+const WAY_CLIMB_M: f32 = 0.25;
+const WAY_TURN_COS: f64 = 0.999_048_221_581_857_8;
+const WAY_FOV_DEG: f32 = 0.5;
+const WAY_CUT_M: f32 = 50.0;
 
 // ---------------------------------------------------------------------------
 // What the title says.
@@ -94,7 +106,7 @@ static JUMPED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the sky's work is looked at: also while the part is held off, or it would begin anew with each of its turns.
 pub(crate) fn watches() -> bool {
-    SKY_REST.on() || SKY_REST.is_in_place()
+    SKY_REST.is_in_place()
 }
 
 /// Once a frame, from the update of the light caches: whether there was a cut, a jump of the clock, lightning or another room.
@@ -135,6 +147,8 @@ enum Why {
     Slow,
     /// The same work has not come often enough yet.
     Soon,
+    /// With ray tracing on, the camera moved, climbed, turned or zoomed past the guard (or no camera was known).
+    Moved,
     Rests,
 }
 const WHYS: usize = Why::Rests as usize + 1;
@@ -169,6 +183,62 @@ struct Told {
     jumped_us: u64,
 }
 
+/// Where the camera stood and looked when the steady programs last ran (`super::camera_place::stance_now`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Way {
+    back: [f32; 3],
+    place: [f32; 3],
+    fov: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WayMove {
+    /// Within the guard: the sky may rest.
+    Still,
+    /// Moved, climbed, turned or zoomed past the guard (or no camera is known): run this frame so reflections of the sky do not step.
+    Moved,
+    /// Jumped so far that it is a cut: run and stay calm for [`CALM_US`].
+    Cut,
+}
+
+/// Whether two view-direction vectors differ by more than [`WAY_TURN_COS`] (or either is degenerate/non-finite).
+fn turned(a: [f32; 3], b: [f32; 3]) -> bool {
+    let dot = f64::from(a[0]) * f64::from(b[0]) + f64::from(a[1]) * f64::from(b[1]) + f64::from(a[2]) * f64::from(b[2]);
+    let la = f64::from(a[0]) * f64::from(a[0]) + f64::from(a[1]) * f64::from(a[1]) + f64::from(a[2]) * f64::from(a[2]);
+    let lb = f64::from(b[0]) * f64::from(b[0]) + f64::from(b[1]) * f64::from(b[1]) + f64::from(b[2]) * f64::from(b[2]);
+    if !dot.is_finite() || !la.is_finite() || !lb.is_finite() || la <= 1e-8 || lb <= 1e-8 || dot <= 0.0 {
+        return true;
+    }
+    dot * dot < WAY_TURN_COS * WAY_TURN_COS * la * lb
+}
+
+impl Way {
+    fn from_stance((back, place, fov): ([f32; 3], [f32; 3], f32)) -> Way {
+        Way { back, place, fov }
+    }
+
+    fn move_to(&self, now: &Way) -> WayMove {
+        let dx = f64::from(now.place[0]) - f64::from(self.place[0]);
+        let dy = f64::from(now.place[1]) - f64::from(self.place[1]);
+        let dz = f64::from(now.place[2]) - f64::from(self.place[2]);
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        let climb = dz.abs();
+        let dfov = (f64::from(now.fov) - f64::from(self.fov)).abs();
+        if !dist_sq.is_finite() || !climb.is_finite() || !dfov.is_finite() {
+            return WayMove::Moved;
+        }
+        let cut = f64::from(WAY_CUT_M);
+        if dist_sq >= cut * cut {
+            return WayMove::Cut;
+        }
+        let limit = f64::from(WAY_MOVE_M);
+        if dist_sq > limit * limit || climb > f64::from(WAY_CLIMB_M) || dfov > f64::from(WAY_FOV_DEG) || turned(self.back, now.back) {
+            return WayMove::Moved;
+        }
+        WayMove::Still
+    }
+}
+
 struct Sky {
     /// The frame that is being recorded, and what it does.
     frame: Option<u64>,
@@ -182,16 +252,29 @@ struct Sky {
     same: u32,
     rested: u32,
     last_us: Option<u64>,
+    last_ran_us: u64,
     calm_until_us: u64,
+    /// Camera pose when the steady programs last ran (used when ray tracing is on).
+    ran_way: Option<Way>,
 }
 
 impl Sky {
     const fn new() -> Sky {
-        Sky { frame: None, why: Why::Soon, now: [NOT; STEADY.len()], before: [NOT; STEADY.len()], strange: false, same: 0, rested: 0, last_us: None, calm_until_us: 0 }
+        Sky { frame: None, why: Why::Soon, now: [NOT; STEADY.len()], before: [NOT; STEADY.len()], strange: false, same: 0, rested: 0, last_us: None, last_ran_us: 0, calm_until_us: 0, ran_way: None }
     }
 
     /// A frame's first program of the sky: what the frame does.
+    #[cfg(test)]
     fn begins(&mut self, frame: u64, now_us: u64, told: Told, held: bool) {
+        self.begins_with(frame, now_us, told, held, MOST);
+    }
+
+    #[cfg(test)]
+    fn begins_with(&mut self, frame: u64, now_us: u64, told: Told, held: bool, most: u32) {
+        self.begins_in(frame, now_us, told, held, most, false, None);
+    }
+
+    fn begins_in(&mut self, frame: u64, now_us: u64, told: Told, held: bool, most: u32, rays: bool, way: Option<Way>) {
         // (A frame without any of the sky's work between the two is another work, too.)
         let same = self.frame.is_some_and(|last| frame == last + 1) && !self.strange && self.now == self.before;
         let took_us = self.last_us.replace(now_us).map_or(u64::MAX, |last| now_us.saturating_sub(last));
@@ -204,6 +287,18 @@ impl Sky {
         if told.jumped_us != 0 {
             self.calm_until_us = self.calm_until_us.max(told.jumped_us + CALM_US);
         }
+        let moved = if !rays {
+            WayMove::Still
+        } else {
+            match (self.ran_way, way) {
+                (Some(ran), Some(now)) => ran.move_to(&now),
+                _ => WayMove::Moved,
+            }
+        };
+        if moved == WayMove::Cut {
+            self.calm_until_us = self.calm_until_us.max(now_us + CALM_US);
+        }
+        let too_old = most > MOST && self.last_ran_us != 0 && now_us.saturating_sub(self.last_ran_us) >= FAST_MAX_REST_US;
         self.why = if held {
             Why::Held
         } else if told.said_us == 0 || now_us.saturating_sub(told.said_us) > SAID_US {
@@ -216,11 +311,17 @@ impl Sky {
             Why::Slow
         } else if self.same < SAME_FOR {
             Why::Soon
-        } else if self.rested >= MOST {
+        } else if self.rested >= most || too_old {
             Why::Due
+        } else if moved != WayMove::Still {
+            Why::Moved
         } else {
             Why::Rests
         };
+        if self.why != Why::Rests {
+            self.last_ran_us = now_us;
+            self.ran_way = way;
+        }
         self.rested = if self.why == Why::Rests { self.rested + 1 } else { 0 };
     }
 
@@ -251,9 +352,25 @@ static UNKNOWN: AtomicU64 = AtomicU64::new(0);
 /// A program of the sky's in phase 36 or 18 is to be recorded in the frame of this number: whether it is left out. `size`: its groups, if they are known here.
 pub(crate) fn leaves_out(frame: u64, program: u64, size: Option<[u32; 3]>) -> bool {
     let mut sky = SKY.lock().unwrap_or_else(PoisonError::into_inner);
+    if sky.frame.is_some_and(|cur| frame < cur) {
+        return false;
+    }
     if sky.frame != Some(frame) {
         let told = Told { said_us: SAID.load(Acquire), jumped_us: JUMPED.load(Relaxed) };
-        sky.begins(frame, beats::now_us(), told, !SKY_REST.works() || crate::script_watch::cutscene_plays());
+        let held = !SKY_REST.works()
+            || crate::script_watch::cutscene_plays()
+            || crate::engine::is_looked_at_closely()
+            || DISCARDS.on();
+        let rays = crate::render::finds_with_rays();
+        let most = if !rays {
+            super::motion_rest::sky_most(super::motion_rest::factor())
+        } else if super::motion_rest::still_active() {
+            super::motion_rest::sky_most(1.0)
+        } else {
+            MOST
+        };
+        let way = rays.then(super::camera_place::stance_now).flatten().map(Way::from_stance);
+        sky.begins_in(frame, beats::now_us(), told, held, most, rays, way);
         FRAMES[sky.why as usize].fetch_add(1, Relaxed);
     }
     let out = sky.leaves_out(program, size);
@@ -280,11 +397,12 @@ fn said(frames: [u64; WHYS], [out, ran, never, unknown]: [u64; 4], which: u64) -
     let of = |why: Why| frames[why as usize];
     (all > 0).then(|| {
         let mut line = format!(
-            "the sky: its steady programs rested in {} of {all} frames and ran in {} at their turn, {} behind other work than the frame before had, {} within two seconds of \
+            "the sky: its steady programs rested in {} of {all} frames and ran in {} at their turn, {} for the camera's way, {} behind other work than the frame before had, {} within two seconds of \
              that, a cut, a pause or a jump of the clock or the weather, {} that were slow, {} before the same work had come {SAME_FOR} times, {} held off or in cutscenes and {} in which \
              nobody said whether something had jumped; {out} times one was left out and {ran} times not; {never} times one ran that never rests",
             of(Why::Rests),
             of(Why::Due),
+            of(Why::Moved),
             of(Why::Another),
             of(Why::Calm),
             of(Why::Slow),
@@ -484,8 +602,143 @@ mod tests {
         assert!(STEADY.iter().all(|program| !NEVER.contains(program)));
         assert!(STEADY.iter().chain(&NEVER).enumerate().all(|(at, program)| STEADY.iter().chain(&NEVER).skip(at + 1).all(|other| other != program)));
         assert_eq!(said([0; WHYS], [0; 4], 0), None);
-        let line = said([1, 2, 3, 4, 5, 6, 7, 8], [9, 10, 11, 0], 0).unwrap();
-        assert!(line.contains("rested in 8 of 36 frames and ran in 1 at their turn") && line.contains("9 times one was left out and 10 times not") && !line.contains("nobody here knows"), "{line}");
+        let line = said([1, 2, 3, 4, 5, 6, 7, 8, 9], [10, 11, 12, 0], 0).unwrap();
+        assert!(
+            line.contains("rested in 9 of 45 frames and ran in 1 at their turn, 8 for the camera's way")
+                && line.contains("10 times one was left out and 11 times not")
+                && !line.contains("nobody here knows"),
+            "{line}"
+        );
         assert!(said([1; WHYS], [0, 0, 0, 2], 0xdead).unwrap().ends_with("2 times one nobody here knows (the last: 000000000000dead)"));
+    }
+
+    #[test]
+    fn at_speed_sky_rests_five_of_six_frames_while_never_passes_still_run() {
+        let mut title = Title::at_work();
+        while title.sky.why != Why::Due {
+            title.frame(0, &[]);
+        }
+        // At 75 fps (13.33 ms/frame) 5 rested frames stay within FAST_MAX_REST_US (12.5 Hz).
+        let mut rested = 0usize;
+        let mut due = 0usize;
+        let mut now_us = title.frame * FRAME_US;
+        for _ in 0..300 {
+            now_us += 13_333;
+            title.sky.begins_with(title.frame, now_us, Told { said_us: now_us, jumped_us: 0 }, false, 5);
+            for (at, program) in STEADY.iter().enumerate() {
+                if !title.sky.leaves_out(*program, Some(SIZE)) {
+                    title.pictures[at] = 1;
+                }
+            }
+            assert!(!title.sky.leaves_out(NEVER[0], Some(SIZE)), "NEVER passes must always run");
+            match title.sky.why {
+                Why::Rests => rested += 1,
+                Why::Due => due += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+            title.frame += 1;
+        }
+        assert_eq!((rested, due), (250, 50));
+
+        // At 42 fps (23.8 ms/frame) FAST_MAX_REST_US caps rest streaks so sky/clouds stay above 10 Hz instead of dropping to 7 Hz.
+        let mut due_42 = 0usize;
+        for _ in 0..240 {
+            now_us += 23_809;
+            title.sky.begins_with(title.frame, now_us, Told { said_us: now_us, jumped_us: 0 }, false, 5);
+            for program in &STEADY {
+                let _ = title.sky.leaves_out(*program, Some(SIZE));
+            }
+            if title.sky.why == Why::Due {
+                due_42 += 1;
+            }
+            title.frame += 1;
+        }
+        assert_eq!(due_42, 60, "expected 1-in-4 (10.5 Hz) at 42 fps, got {due_42}/240");
+    }
+
+    #[test]
+    fn rays_on_camera_way_guard_prevents_sky_reflection_stepping() {
+        let way = |x: f32, z: f32, deg: f32, fov: f32| {
+            let r = deg.to_radians();
+            Way { back: [r.sin(), r.cos(), 0.0], place: [x, 0.0, z], fov }
+        };
+        let step = |title: &mut Title, now_us: &mut u64, dt_us: u64, w: Option<Way>| {
+            *now_us += dt_us;
+            title.sky.begins_in(title.frame, *now_us, Told { said_us: *now_us, jumped_us: 0 }, false, MOST, true, w);
+            for program in &STEADY {
+                let _ = title.sky.leaves_out(*program, Some(SIZE));
+            }
+            title.frame += 1;
+            title.sky.why
+        };
+
+        let mut title = Title::at_work();
+        let mut now_us = title.frame * FRAME_US;
+        let base = way(0.0, 2.0, 0.0, 60.0);
+        // First rays-on frame has no ran_way yet -> runs and seeds ran_way.
+        assert_ne!(step(&mut title, &mut now_us, 14_085, Some(base)), Why::Rests);
+        while title.sky.why != Why::Due {
+            step(&mut title, &mut now_us, 14_085, Some(base));
+        }
+
+        // Missing camera fails closed with rays on; next valid frame seeds ran_way without resting.
+        assert_eq!(step(&mut title, &mut now_us, 14_085, None), Why::Moved);
+        assert_eq!(step(&mut title, &mut now_us, 14_085, Some(base)), Why::Moved);
+
+        // 12 m/s city cruise at 71 fps (0.17 m -> 0.34 m over 2 rested frames <= WAY_MOVE_M): rests 2 of 3.
+        let mut x = 0.0f32;
+        let (mut rested, mut due, mut moved) = (0usize, 0usize, 0usize);
+        for _ in 0..30 {
+            x += 12.0 * 0.014_085;
+            match step(&mut title, &mut now_us, 14_085, Some(way(x, 2.0, 0.0, 60.0))) {
+                Why::Rests => rested += 1,
+                Why::Due => due += 1,
+                Why::Moved => moved += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!((rested, due, moved), (20, 10, 0));
+
+        // 40 m/s highway at 71 fps (0.56 m -> 1.13 m > WAY_MOVE_M): tightens to 1 of 2 via Why::Moved.
+        let (mut rested, mut due, mut moved) = (0usize, 0usize, 0usize);
+        for _ in 0..20 {
+            x += 40.0 * 0.014_085;
+            match step(&mut title, &mut now_us, 14_085, Some(way(x, 2.0, 0.0, 60.0))) {
+                Why::Rests => rested += 1,
+                Why::Due => due += 1,
+                Why::Moved => moved += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!((rested, due, moved), (10, 0, 10));
+
+        // 70 m/s supercar/jet at 71 fps (0.99 m/frame > WAY_MOVE_M): runs every frame.
+        for _ in 0..10 {
+            x += 70.0 * 0.014_085;
+            assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x, 2.0, 0.0, 60.0))), Why::Moved);
+        }
+
+        // Vertical climb (0.15 m -> 0.30 m > WAY_CLIMB_M) wakes on the second frame even with zero horizontal motion.
+        assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x, 2.15, 0.0, 60.0))), Why::Rests);
+        assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x, 2.30, 0.0, 60.0))), Why::Moved);
+
+        // Turning: 1.0 deg/frame (2.0 deg <= 2.5 deg) rests 2 of 3; 1.5 deg/frame (3.0 deg > 2.5 deg) wakes on frame 2; 3.0 deg wakes at once.
+        assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x, 2.30, 1.0, 60.0))), Why::Rests);
+        assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x, 2.30, 2.0, 60.0))), Why::Rests);
+        assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x, 2.30, 3.0, 60.0))), Why::Due);
+        assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x, 2.30, 4.5, 60.0))), Why::Rests);
+        assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x, 2.30, 6.0, 60.0))), Why::Moved);
+        assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x, 2.30, 9.0, 60.0))), Why::Moved);
+        // Non-unit valid back vectors do not false-wake; opposite directions and degenerate vectors do.
+        assert!(!turned([0.0, 0.9, 0.0], [0.0, 0.9, 0.0]));
+        assert!(turned([0.0, 1.0, 0.0], [0.0, -1.0, 0.0]));
+        assert!(turned([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+
+        // FOV zoom > WAY_FOV_DEG wakes at once.
+        assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x, 2.30, 9.0, 60.6))), Why::Moved);
+
+        // Unflagged teleport (>= WAY_CUT_M) triggers the 2-second Calm window.
+        assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x + 60.0, 2.30, 9.0, 60.6))), Why::Calm);
+        assert_eq!(step(&mut title, &mut now_us, 14_085, Some(way(x + 60.0, 2.30, 9.0, 60.6))), Why::Calm);
     }
 }

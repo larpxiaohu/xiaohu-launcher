@@ -217,4 +217,30 @@ mod tests {
         shut.step(false, &mut held, &KEYS);
         assert_eq!(held, vec![0x0D]);
     }
+
+    #[test]
+    fn without_a_mark_nothing_changes_for_any_key_it_touches() {
+        // Every key hand_over or Shut can touch (arrows, wheel, mouse buttons, Enter, Esc, Backspace, plus W/S/Space/LCtrl).
+        let all_touched = [0x26, 0x28, WHEEL_UP, WHEEL_DOWN, 0x0D, 0x01, 0x1B, 0x08, 0x02, 0x57, 0x53, 0x20, 0xA2];
+        let (on_without_mark, notes) = crate::config::Config::parse("[options]\nsave_menu = on\n");
+        assert!(notes.is_empty() && on_without_mark.save_menu && on_without_mark.save_menu_screens == crate::config::SAVE_SCREENS);
+        let mark_sets: &[&[ScreenMarks]] = &[crate::config::SAVE_SCREENS, &on_without_mark.save_menu_screens, &[ScreenMarks::default()]];
+        for screens in mark_sets {
+            let mut shut = Shut::default();
+            let mut was_open = false;
+            // Single key at a time, then all touched keys held at once, even when every context/widget/HUD reports active.
+            let mut cases: Vec<Vec<u16>> = all_touched.iter().map(|&c| vec![c]).collect();
+            cases.push(all_touched.to_vec());
+            for input in cases {
+                let is_open = open(screens, &[0x4418_DF2D, 0x0C80_CAC7], &[(0x1234_5678, 0)], |_| true);
+                assert!(!is_open);
+                let mut held = input.clone();
+                shut.step(is_open != was_open, &mut held, &KEYS);
+                let press = if is_open { hand_over(&mut held, &KEYS) } else { Vec::new() };
+                was_open = is_open;
+                assert_eq!(held, input);
+                assert!(press.is_empty());
+            }
+        }
+    }
 }

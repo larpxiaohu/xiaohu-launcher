@@ -38,9 +38,12 @@ pub const NO_BOXES: u32 = 1 << 10;
 /// On the cards after the RX 6000: the moving bodies of people without the test an RX 7000's compiler is reported to take the wrong side of ([`folds_search`]).
 /// Off unless asked for: no Radeon has run it here.
 pub const PEOPLE: u32 = 1 << 11;
+/// Seven compute programs of the Coroq contributors' hand (`shaders/radeon`), which an RX 9060 XT runs faster than the translation. On by itself on an
+/// RX 9000 alone: no other Radeon has run them.
+pub const QUICK: u32 = 1 << 12;
 
 /// Each with its switch's name.
-pub const GROUPS: [(u32, &str); 12] = [
+pub const GROUPS: [(u32, &str); 13] = [
     (CURES, "XIAOHU_NATIVE_RADEON_CURES"),
     (JOINS, "XIAOHU_NATIVE_RADEON_JOINS"),
     (TAILS, "XIAOHU_NATIVE_RADEON_TAILS"),
@@ -53,14 +56,15 @@ pub const GROUPS: [(u32, &str); 12] = [
     (KILLS, "XIAOHU_NATIVE_RADEON_KILLS_GO_ON"),
     (NO_BOXES, "XIAOHU_NATIVE_RADEON_NO_BOXES"),
     (PEOPLE, "XIAOHU_NATIVE_RADEON_PEOPLE"),
+    (QUICK, "XIAOHU_NATIVE_RADEON_QUICK"),
 ];
 pub const ALL: u32 = (1 << GROUPS.len()) - 1;
 /// Those that are on where nothing is asked, but on an RX 9000 ([`usual`]).
-pub const USUAL: u32 = ALL & !(TEST | WAVES | KILLS | NO_BOXES | PEOPLE);
+pub const USUAL: u32 = ALL & !(TEST | WAVES | KILLS | NO_BOXES | PEOPLE | QUICK);
 
 /// Those that are on where nothing is asked: each kind of card has the form that has run on it, and an RX 7000 the RX 6000's.
 pub const fn usual(rx_9000: bool) -> u32 {
-    if rx_9000 { USUAL | WAVES | KILLS } else { USUAL }
+    if rx_9000 { USUAL | WAVES | KILLS | QUICK } else { USUAL }
 }
 
 static ON: AtomicU32 = AtomicU32::new(USUAL);
@@ -140,11 +144,13 @@ pub(crate) fn places_differ() -> bool {
 /// timed them there one by one: 0.001 to 0.055 ms each). The same threads run the same code.
 ///
 /// Not here: the clouds' density (`0908c3a85098c08c`), for which there is a program by hand of a third of the size.
-const WHOLE_WAVES: [u64; 23] = [
+const WHOLE_WAVES: [u64; 24] = [
     0xb58e_b3ca_6ee4_6427, 0x8cb2_7ccf_2d50_c606, 0xc381_deae_d1ad_b29e, 0x6802_9c67_dca0_1425, 0x4fb4_1636_9fc5_0b6e, 0x0016_7d58_cc5a_78d7,
     0x53bf_43a0_abcc_da0e, 0x6bb4_93a3_9685_ddcc, 0x09a7_3f5b_cb3e_e2e8, 0x1171_43a2_78e9_a631, 0xe10b_afd8_8a74_67ad, 0x565c_c0b3_8920_b229,
     0xef05_293f_6107_fc99, 0x9f01_7d90_1137_7efa, 0x7ddd_1b51_1732_d145, 0x11bb_ed94_ee7a_3243, 0x87bf_9e3f_2bf2_f052, 0xdce0_85c0_7b94_14b6,
     0x5ee3_4f7a_7bda_e85b, 0x914e_8614_1fa3_b37f, 0x5d11_3aa6_8307_60b6, 0x0452_fc2d_2e2f_c4c3, 0xd46d_fa0a_9022_64ca,
+    // `CS_ReconstructRaymarchClassifiedNoAlpha`: 14% faster in waves of 64 lanes (0.095 -> 0.081 ms on RX 9060 XT).
+    0x982f_3ccc_d5c0_4294,
 ];
 
 pub(crate) fn whole_waves() -> bool {
@@ -154,6 +160,17 @@ pub(crate) fn whole_waves() -> bool {
 /// Whether a scalar read through a root view, which has no end for the card, is held to the first half of the addresses: past that it is one of a
 /// place before the view's beginning, and an RX 9000 stops at such a read.
 pub(crate) fn holds_scalar_reads() -> bool {
+    rx_9000_has(CURES)
+}
+
+/// Whether a computed row of a constant buffer is held to the rows there are (`Lower::row_within`): an RX 9000's compiler goes 4 GiB past the buffer over the
+/// sum some rows are made by. Not on the others: an RX 6950 XT ran the same programs with rays for 82 minutes, and nobody has run theirs with the mask.
+pub(crate) fn holds_rows() -> bool {
+    rx_9000_has(CURES)
+}
+
+/// Whether the halves of a word are widened without a mask that says nothing (`bitcode/opt/halves.rs`): an RX 9000's compiler loses one of them over it.
+pub(crate) fn bare_halves() -> bool {
     rx_9000_has(CURES)
 }
 
@@ -221,15 +238,19 @@ mod tests {
             assert!(!with(Some(Radeon::Rdna2), ALL, false, || kills_go_on(hash)), "{hash:016x}");
         }
         assert!(!with(None, ALL, false, || kills_go_on(some)));
-        assert_eq!((usual(false) & (WAVES | KILLS | TEST), usual(true) & (WAVES | KILLS | TEST)), (0, WAVES | KILLS));
+        let asked = WAVES | KILLS | QUICK | TEST;
+        assert_eq!((usual(false) & asked, usual(true) & asked), (0, WAVES | KILLS | QUICK));
         assert_eq!([false, true].map(|rx_9000| usual(rx_9000) & (NO_BOXES | PEOPLE)), [0; 2], "only when it is asked for");
     }
 
     #[test]
     fn what_is_for_an_rx_9000_is_for_no_other() {
-        assert!(with(Some(Radeon::Later), ALL, true, holds_scalar_reads));
-        assert!(!with(Some(Radeon::Later), ALL, false, holds_scalar_reads));
-        assert!(!with(Some(Radeon::Later), ALL & !CURES, true, holds_scalar_reads));
-        assert!(!with(None, ALL, true, holds_scalar_reads));
+        for cure in [holds_scalar_reads, holds_rows, bare_halves] {
+            assert!(with(Some(Radeon::Later), ALL, true, cure));
+            assert!(!with(Some(Radeon::Later), ALL, false, cure));
+            assert!(!with(Some(Radeon::Rdna2), ALL, false, cure));
+            assert!(!with(Some(Radeon::Later), ALL & !CURES, true, cure));
+            assert!(!with(None, ALL, true, cure));
+        }
     }
 }

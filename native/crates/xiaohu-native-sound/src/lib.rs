@@ -36,6 +36,7 @@ mod reverb;
 mod watched;
 mod xma;
 
+pub use crew::{packets_yielded, set_packets_yield};
 pub use imports::imports;
 pub use memory::stays;
 pub use quiet::quiet_behind;
@@ -68,6 +69,7 @@ struct Sound {
     once: once::Once,
     rooms: reverb::Rooms,
     counts: counts::Counts,
+    quiet_count: bool,
     record: Option<record::Recorder>,
 }
 
@@ -82,6 +84,7 @@ impl Sound {
             once: once::Once::new(xiaohu_native_core::switch::on(once::SWITCH), false),
             rooms: reverb::Rooms::new(),
             counts: counts::Counts::default(),
+            quiet_count: xiaohu_native_core::switch::on(counts::QUIET_COUNT_SWITCH),
             record: record.map(record::Recorder::new),
         }
     }
@@ -109,6 +112,9 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     if sound().once.on {
         tracing::info!("sound: a packet is decoded once for all streams that have had the same ones from their beginning ({}=1)", once::SWITCH);
     }
+    if sound().quiet_count {
+        tracing::info!("sound: counting silent and under -60 dB Opus packets ({}=1)", counts::QUIET_COUNT_SWITCH);
+    }
     // SAFETY: by contract.
     let count = unsafe { program::install(base) }?;
     tracing::info!("sound: {count} places of the game's program are ours");
@@ -117,7 +123,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
 
 /// What happened since it was asked last, for the log, every ten seconds or so.
 pub fn line() -> String {
-    SOUND.get().map_or_else(|| "sound: not installed".into(), |sound| sound.counts.line())
+    SOUND.get().map_or_else(|| "sound: not installed".into(), |sound| sound.counts.line_with(sound.quiet_count))
 }
 
 /// Runs ours where the engine called: nothing may unwind into it.
@@ -210,6 +216,29 @@ mod tests {
             at += 1;
         });
         say("an Opus packet in stereo", packet, 7000.0);
+        // The same with the transform by eights, and whether anybody could hear it.
+        let whole = |by_eights| {
+            // SAFETY: this test runs alone, and here nothing decodes.
+            let there = unsafe { xiaohu_native_opus::transform_by_eights(by_eights) };
+            let mut decoder = xiaohu_native_opus::Decoder::new(48_000, 2).unwrap();
+            let mut all = Vec::new();
+            for packet in &packets {
+                let mut samples = vec![0.0f32; 1920];
+                decoder.decode(&packet[2..], 960, &mut samples).unwrap();
+                all.extend(samples);
+            }
+            (there, all)
+        };
+        let ((_, library), (there, ours)) = (whole(false), whole(true));
+        let apart = library.iter().zip(&ours).fold(0.0f32, |most, (a, b)| most.max((a - b).abs()));
+        let packet = each(|| {
+            decoder.decode(&packets[at % packets.len()][2..], 960, &mut samples).unwrap();
+            at += 1;
+        });
+        println!("the same packet with its transform by eights ({there}): {:.1} us; the samples differ by {apart:.1e} at the most", packet.as_secs_f64() * 1e6);
+        assert!(apart < 1e-4);
+        // SAFETY: as above.
+        unsafe { xiaohu_native_opus::transform_by_eights(false) };
         println!("(packets of {} bytes)", packets.iter().map(|packet| packet.len()).sum::<usize>() / packets.len());
         let mut dice = Dice(5);
         let response = spectra(&(0..233 * BLOCK).map(|_| dice.below(1000) as f32 * 1e-6).collect::<Vec<_>>());

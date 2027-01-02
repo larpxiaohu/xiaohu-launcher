@@ -22,7 +22,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,7 @@ use super::cvv;
 use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
 use super::files::{self, FileTexture, Files, For, Seen, Shows};
+use super::kept_runs::{self, KeptRuns};
 use super::kept_views::{self, KeptViews};
 use super::places::Places;
 use super::rays::Rays;
@@ -45,7 +46,7 @@ use super::room_left::Limit;
 use super::space::{Space, Wants};
 use super::textures::{self, Shape, Tex, Textures, as_desc};
 use crate::d3d::err;
-use crate::engine::parts::{SECONDS_BACK, fast_stage_on, kept_views_on, kept_views_wanted, lists_once_on, lists_once_wanted};
+use crate::engine::parts::{SECONDS_BACK, fast_stage_on, kept_runs_on, kept_runs_wanted, kept_views_on, kept_views_wanted, lists_once_on, lists_once_wanted};
 use crate::system::pieces;
 use crate::title::get;
 
@@ -811,8 +812,16 @@ enum HeapTarget {
 /// The live sampler parts that work just now ([`samplers::CAP`] and the others).
 #[inline]
 fn sampler_parts_mask() -> u8 {
-    use crate::engine::parts::{ANISO_CAP, ANISO_SEEN, CALM_MIP};
-    [(&ANISO_CAP, samplers::CAP), (&CALM_MIP, samplers::CALM), (&ANISO_SEEN, samplers::SEEN)].iter().filter(|(part, _)| part.works()).map(|(_, bit)| bit).sum()
+    use crate::engine::parts::{ANISO_AT_SPEED, ANISO_CAP, ANISO_SEEN, CALM_MIP};
+    let mut mask: u8 = [(&ANISO_CAP, samplers::CAP), (&CALM_MIP, samplers::CALM), (&ANISO_SEEN, samplers::SEEN)]
+        .iter()
+        .filter(|(part, _)| part.works())
+        .map(|(_, bit)| *bit)
+        .sum();
+    if ANISO_AT_SPEED.is_in_place() && ANISO_AT_SPEED.works() && samplers::is_fast() {
+        mask |= samplers::SPEED;
+    }
+    mask
 }
 
 /// See the module.
@@ -871,11 +880,17 @@ pub(crate) struct Views {
     pub(crate) blocks: Blocks,
     /// Places behind the ring's blocks for draws' own views of buffers, where [`crate::engine::parts::KEPT_VIEWS`] is put in place.
     kept: Option<KeptViews>,
+    /// Places behind the ring's blocks for copied multi-view runs of persistent slots, where [`crate::engine::parts::KEPT_RUNS`] is put in place.
+    kept_runs: Option<KeptRuns>,
+    /// Odd/even seqlock revisions of persistent descriptor slots (`0..TITLE`), allocated only when [`crate::engine::parts::KEPT_RUNS`] is wanted.
+    rev: Box<[AtomicU32]>,
     copies: Mutex<Copies>,
     /// Frames count only because a list does not end ([`super::ends::Ends::hangs`]): what it reads must not go.
     pub(super) hangs: AtomicBool,
-    /// Which second addresses slots showed when that was last looked at ([`Views::seconds_go`]).
-    named_before: Mutex<Vec<bool>>,
+    /// Which second addresses slots showed when that was last looked at ([`Views::seconds_go`]), and incremental sweep state (`XIAOHU_NATIVE_VIEWS_NAMED_PORTIONS=1`).
+    named_before: Mutex<(Vec<bool>, NamedSweep)>,
+    /// Whether an incremental [`NamedSweep`] is currently in progress (avoids locking `named_before` on idle frames).
+    named_active: AtomicBool,
     /// The card's address of their memory, and the short one (`0` until lazily allocated under `XIAOHU_NATIVE_LAZY_COPIES=1`).
     copies_at: (AtomicU64, AtomicU64),
     pub(crate) space: Arc<Space>,
@@ -907,10 +922,13 @@ impl Views {
         let copies = if lazy_copies() { None } else { Some(space.near(copies_bytes())?) };
         let (copies_va, copies_short) = copies.as_ref().map_or((0, 0), |m| (m.va, m.short));
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // (Kept views have the last blocks of the ring's, which never go round then: 32 of 1,535. Each view that is found there takes no slot of the ring.)
+        // (Kept views and kept runs have the last blocks of the ring's, which never go round then: 32 and 256 of 1,535.)
         let all = u64::from((SLOTS - 1 - RING) / BLOCK);
         let keeps = kept_views_wanted();
-        let round = if keeps { all - u64::from(kept_views::PLACES.div_ceil(BLOCK)) } else { all };
+        let keeps_runs = kept_runs_wanted();
+        let view_blocks = if keeps { u64::from(kept_views::PLACES.div_ceil(BLOCK)) } else { 0 };
+        let run_blocks = if keeps_runs { u64::from(kept_runs::SLOTS.div_ceil(BLOCK)) } else { 0 };
+        let round = all - view_blocks - run_blocks;
         let v = Arc::new(Views {
             device: device.clone(),
             seen: Heap::new(device, kind, SLOTS, true)?,
@@ -946,9 +964,12 @@ impl Views {
             went: AtomicU64::new(0),
             blocks: Blocks::new(round, asked_for("XIAOHU_NATIVE_PC_RING_BLOCKS")),
             kept: keeps.then(|| KeptViews::new(Self::ring_slot(round, 0))),
+            kept_runs: keeps_runs.then(|| KeptRuns::new(Self::ring_slot(round + view_blocks, 0))),
+            rev: if keeps_runs { (0..TITLE).map(|_| AtomicU32::new(0)).collect() } else { Box::default() },
             copies_at: (AtomicU64::new(copies_va), AtomicU64::new(copies_short)),
             hangs: AtomicBool::new(false),
-            named_before: Mutex::default(),
+            named_before: Mutex::new((Vec::new(), NamedSweep::new())),
+            named_active: AtomicBool::new(false),
             copies: Mutex::new(Copies {
                 memory: copies,
                 free: Default::default(),
@@ -1076,6 +1097,32 @@ impl Views {
         }
     }
 
+    /// Fills a writable unsigned-integer view at `slot` of `resource` with `bits` in every channel. `false` if the plain heap has no copy of `slot`.
+    ///
+    /// # Safety
+    /// An open list with [`Self::heaps`] set; `slot` holds a writable unsigned-integer view of `resource`, which lies in `UNORDERED_ACCESS`.
+    pub(crate) unsafe fn fill(&self, list: &ID3D12GraphicsCommandList7, slot: u32, resource: &ID3D12Resource, bits: u32) -> bool {
+        if !self.has_plain(slot) {
+            return false;
+        }
+        // SAFETY: the caller's list, heaps and layout; `slot` is present in both heaps.
+        unsafe { list.ClearUnorderedAccessViewUint(self.card(slot), self.plain.at(slot), resource, &[bits; 4], &[]) };
+        true
+    }
+
+    /// Fills a writable floating-point or normalized view at `slot` of `resource` with `values`. `false` if the plain heap has no copy of `slot`.
+    ///
+    /// # Safety
+    /// An open list with [`Self::heaps`] set; `slot` holds a writable float/UNORM/SNORM view of `resource`, which lies in `UNORDERED_ACCESS`.
+    pub(crate) unsafe fn clear_float(&self, list: &ID3D12GraphicsCommandList7, slot: u32, resource: &ID3D12Resource, values: [f32; 4]) -> bool {
+        if !self.has_plain(slot) {
+            return false;
+        }
+        // SAFETY: the caller's list, heaps and layout; `slot` is present in both heaps.
+        unsafe { list.ClearUnorderedAccessViewFloat(self.card(slot), self.plain.at(slot), resource, &values, &[]) };
+        true
+    }
+
     #[inline]
     fn set_plain(&self, slot: u32, ready: bool) {
         if let Some((word, bit)) = Self::plain_bit(slot) {
@@ -1102,6 +1149,10 @@ impl Views {
 
     #[inline]
     fn for_heaps(&self, slot: u32, target: HeapTarget, mut write: impl FnMut(&Heap)) {
+        let rev = self.rev.get(slot as usize);
+        if let Some(r) = rev {
+            r.fetch_add(1, AcqRel);
+        }
         match target {
             HeapTarget::Both => {
                 write(&self.plain);
@@ -1116,6 +1167,9 @@ impl Views {
                 write(&self.plain);
                 self.set_plain(slot, true);
             }
+        }
+        if let Some(r) = rev {
+            r.fetch_add(1, Release);
         }
     }
 
@@ -1163,10 +1217,10 @@ impl Views {
                 Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
             },
         };
-        for h in [&self.plain, &self.seen] {
+        self.for_heaps(slot, HeapTarget::Both, |h| {
             // SAFETY: live 2D texture in our own descriptor heap.
             unsafe { self.device.CreateShaderResourceView(tex, Some(&desc), h.at(slot)) };
-        }
+        });
     }
 
     fn raw(&self, slot: u32, buffer: &ID3D12Resource, first: u64, dwords: u32) {
@@ -2115,10 +2169,10 @@ impl Views {
                 RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: at },
             },
         };
-        for h in [&self.plain, &self.seen] {
+        self.for_heaps(slot, HeapTarget::Both, |h| {
             // SAFETY: a view of a structure that stands, by its address, in our own heap.
             unsafe { self.device.CreateShaderResourceView(None, Some(&desc), h.at(slot)) };
-        }
+        });
     }
 
     /// The slot's next turn shows `what`, a texture of the files' kind.
@@ -2751,6 +2805,9 @@ impl Views {
     /// (The one heap used to be written again while the card stood still. At a frame's end there is always a list begun already, so that never came, each frame
     /// of such a turn waited 20 ms for it, and the samplers stayed as they were: what such runs said of `aniso_cap` and `calm_mip` up to 1 January 2027 is void.)
     pub(super) fn turn_samplers(&self) -> Option<[usize; 2]> {
+        if self.described.has_speed() || samplers::tracks_speed() {
+            samplers::frame();
+        }
         let (stands, mask) = (self.sampler_parts.load(Relaxed), sampler_parts_mask());
         if !self.described.has_parts() || stands == mask || stands == 0xff {
             return None;
@@ -2808,24 +2865,25 @@ impl Views {
         }
         let mut at = 0;
         while at < from.len() {
-            let mut dst = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 16];
+            let start = at;
             let mut src = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 16];
             let mut sizes = [0u32; 16];
             let mut n = 0;
             while at < from.len() && n < 16 {
                 let same = (1..from.len() - at).take_while(|&k| from[at + k] == from[at] + k as u32).count() + 1;
-                dst[n] = self.seen.at(to + at as u32);
                 src[n] = self.plain.at(from[at]);
                 sizes[n] = same as u32;
                 n += 1;
                 at += same;
             }
-            // SAFETY: slots of our own heaps, the source the plain one; the arrays live for the call.
+            let dst = self.seen.at(to + start as u32);
+            let total = (at - start) as u32;
+            // SAFETY: slots of our own heaps, the source the plain one; the destination range is contiguous and matches `sum(sizes[..n])`.
             unsafe {
                 self.device.CopyDescriptors(
-                    n as u32,
-                    dst.as_ptr(),
-                    Some(sizes.as_ptr()),
+                    1,
+                    std::ptr::from_ref(&dst),
+                    Some(std::ptr::from_ref(&total)),
                     n as u32,
                     src.as_ptr(),
                     Some(sizes.as_ptr()),
@@ -2833,6 +2891,46 @@ impl Views {
                 );
             }
         }
+    }
+
+    /// Reuses or populates a cached copy of a persistent multi-view run (`KEPT_RUNS`).
+    /// Returns `Some((first_slot, hit))` where `hit` is `true` if reused without calling `CopyDescriptors`,
+    /// or `false` if copied into the kept place just now. Returns `None` to fall back to the ring path.
+    pub(crate) fn kept_run(&self, from: &[u32]) -> Option<(u32, bool)> {
+        let kept = self.kept_runs.as_ref()?;
+        if !kept_runs_on() {
+            return None;
+        }
+        if from.len() < 2 || from.len() > kept_runs::MAX_LEN {
+            kept.note_left();
+            return None;
+        }
+        let mut key = [0u64; kept_runs::MAX_LEN];
+        for (dst, &slot) in key.iter_mut().zip(from) {
+            if slot > NULL {
+                kept.note_left();
+                return None;
+            }
+            let r = if slot < TITLE {
+                let r = self.rev[slot as usize].load(Acquire);
+                if r & 1 != 0 {
+                    kept.note_busy();
+                    return None;
+                }
+                r
+            } else {
+                0
+            };
+            *dst = u64::from(slot) | u64::from(r) << 32;
+        }
+        let key = &key[..from.len()];
+        let now = self.now();
+        let may_go = !self.hangs.load(Relaxed);
+        kept.slot(key, now, may_go, |first| {
+            self.copy_run(first, from);
+            fence(Acquire);
+            from.iter().zip(key).all(|(&slot, &word)| slot == NULL || self.rev[slot as usize].load(Acquire) == (word >> 32) as u32)
+        })
     }
 
     pub(crate) fn frame(&self) {
@@ -2885,18 +2983,8 @@ impl Views {
     /// How many slots name something by a short address now, and how many granules of the second addresses they do name: with those that are given
     /// out ([`Space::line`]) it says how many could be taken back.
     fn named(&self) -> (usize, Vec<bool>) {
-        let (mut slots, mut granules) = (0, vec![false; 1 << 15]);
         // (What a slot of the ring shows was asked for in the frame it was made, and is over long before that is long ago.)
-        for word in &self.short_of[..TITLE as usize] {
-            let word = word.load(Relaxed);
-            if word & BYTES != 0 {
-                slots += 1;
-                if let Some(there) = self.space.second_at(u64::from(word & !BYTES) * 16).and_then(|n| granules.get_mut(n)) {
-                    *there = true;
-                }
-            }
-        }
-        (slots, granules)
+        named_in(&self.short_of[..TITLE as usize], |addr| self.space.second_at(addr))
     }
 
     /// What there is only so much of here, and what happened for want of it.
@@ -2921,10 +3009,48 @@ impl Views {
         const OFTEN: u64 = 128;
         /// The same where they are nearly out ([`Space::seconds_scarce`]).
         const SOON: u64 = 32;
-        if now % SOON != 0 || !SECONDS_BACK.on() || now % OFTEN != 0 && !self.space.seconds_scarce() {
+        if !SECONDS_BACK.on() {
             return;
         }
-        let mut before = self.named_before.lock().unwrap_or_else(|e| e.into_inner());
+        let due = now % SOON == 0 && (now % OFTEN == 0 || self.space.seconds_scarce());
+        if named_portions() {
+            if !due && !self.named_active.load(Relaxed) {
+                return;
+            }
+            let mut state = self.named_before.lock().unwrap_or_else(|e| e.into_inner());
+            let (before, sweep) = &mut *state;
+            if self.hangs.load(Relaxed) || !self.space.seconds_low() {
+                before.clear();
+                sweep.reset();
+                self.named_active.store(false, Relaxed);
+                return;
+            }
+            if !sweep.active(TITLE as usize) {
+                if !due {
+                    self.named_active.store(false, Relaxed);
+                    return;
+                }
+                sweep.begin();
+                self.named_active.store(true, Relaxed);
+            }
+            let began = Instant::now();
+            if let Some((_, named)) = sweep.step(&self.short_of[..TITLE as usize], NAMED_PORTION, now, |addr| self.space.second_at(addr)) {
+                self.named_active.store(false, Relaxed);
+                // (One that was shown the last time may still be read. So the first time says only what is.)
+                if before.len() == named.len() {
+                    before.iter_mut().zip(&named).for_each(|(before, now)| *before |= now);
+                    self.space.seconds_go(before);
+                }
+                *before = named;
+            }
+            self.space.counts.second_longest.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+            return;
+        }
+        if !due {
+            return;
+        }
+        let mut state = self.named_before.lock().unwrap_or_else(|e| e.into_inner());
+        let before = &mut state.0;
         if self.hangs.load(Relaxed) || !self.space.seconds_low() {
             before.clear();
             return;
@@ -2934,15 +3060,21 @@ impl Views {
         // (One that was shown the last time may still be read. So the first time says only what is.)
         if before.len() == named.len() {
             before.iter_mut().zip(&named).for_each(|(before, now)| *before |= now);
-            self.space.seconds_go(&before);
+            self.space.seconds_go(before);
         }
         *before = named;
         self.space.counts.second_longest.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     }
 
     pub(crate) fn line(&self) -> String {
-        let (naming, named) = self.named();
-        let named = named.iter().filter(|&&there| there).count();
+        let (naming, named) = if named_portions()
+            && let Some(cached) = self.named_before.lock().unwrap_or_else(|e| e.into_inner()).1.recent(self.frame.load(Relaxed))
+        {
+            cached
+        } else {
+            let (naming, named) = self.named();
+            (naming, named.iter().filter(|&&there| there).count())
+        };
         let c = &self.counts;
         let mut n: Vec<(String, u64)> = self.nulls.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect();
         n.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
@@ -2961,9 +3093,10 @@ impl Views {
             String::new()
         };
         let kept = self.kept.as_ref().map_or(String::new(), KeptViews::line);
+        let kept_runs = self.kept_runs.as_ref().map_or(String::new(), KeptRuns::line);
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         format!(
-            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{lamps}{lazy}{kept}",
+            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{lamps}{lazy}{kept}{kept_runs}",
             c.ended.load(Relaxed),
             c.ended_bytes.load(Relaxed) >> 20,
             c.records.load(Relaxed),
@@ -3761,6 +3894,76 @@ mod tests {
         let read = gpu.read_buffer(window, at, 8192);
         assert_eq!(read.iter().position(|&byte| byte != 0), Some(1024));
         assert!(read[1024..].iter().all(|&byte| byte == 0xaa));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn fill_writes_every_texel_of_a_16_bit_unsigned_texture() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures.clone(), tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        // 2D 16x16 R16_UINT (format 57), writable by compute (UNORDERED = 4).
+        let shape = [3, 0, 0, 0, 16, 0, 16, 1 | 1 << 16, 57, 1, 0, 0, 4, 0];
+        let tex = textures.of(0x9000, &shape).expect("a texture");
+        v.own(70, 0x9000, &shape, None, true);
+        let out = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_READBACK, 16 * 256, D3D12_RESOURCE_FLAG_NONE);
+        let tex_bar = |sync_before, sync_after, acc_before, acc_after, lay_before, lay_after| D3D12_TEXTURE_BARRIER {
+            SyncBefore: sync_before,
+            SyncAfter: sync_after,
+            AccessBefore: acc_before,
+            AccessAfter: acc_after,
+            LayoutBefore: lay_before,
+            LayoutAfter: lay_after,
+            pResource: std::mem::ManuallyDrop::new(Some(tex.resource.clone())),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        gpu.run(|l| {
+            // SAFETY: our own heaps, texture and UAV view; layout moved to UNORDERED_ACCESS for the clear, COPY_SOURCE for readback, then COMMON.
+            unsafe {
+                let mut to_uav = tex_bar(
+                    D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                );
+                let mut to_copy = tex_bar(
+                    D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW, D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+                );
+                let mut to_home = tex_bar(
+                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_NONE,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMMON,
+                );
+                let group = |b: &D3D12_TEXTURE_BARRIER| D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: b },
+                };
+                l.SetDescriptorHeaps(&v.heaps());
+                l.Barrier(&[group(&to_uav)]);
+                assert!(v.fill(l, 70, &tex.resource, 255));
+                l.Barrier(&[group(&to_copy)]);
+                Gpu::records_rows(l, &tex.resource, &out, DXGI_FORMAT_R16_UINT, [16, 16], 256, false);
+                l.Barrier(&[group(&to_home)]);
+                std::mem::ManuallyDrop::drop(&mut to_uav.pResource);
+                std::mem::ManuallyDrop::drop(&mut to_copy.pResource);
+                std::mem::ManuallyDrop::drop(&mut to_home.pResource);
+            }
+        });
+        let mut p = std::ptr::null_mut();
+        // SAFETY: readback buffer mapped after `gpu.run` completed.
+        let bytes = unsafe {
+            out.Map(0, None, Some(&mut p)).expect("mapped");
+            std::slice::from_raw_parts(p.cast::<u8>(), 16 * 256).to_vec()
+        };
+        for row in 0..16 {
+            let line = &bytes[row * 256..row * 256 + 32];
+            assert!(line.chunks_exact(2).all(|px| u16::from_le_bytes([px[0], px[1]]) == 255), "row {row}");
+        }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
@@ -4629,6 +4832,77 @@ mod kept_views_tests {
 }
 
 #[cfg(test)]
+mod kept_runs_tests {
+    use super::*;
+    use crate::engine::parts::{TEST_KEPT_RUNS, TEST_KEPT_VIEWS};
+    use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn persistent_multi_view_runs_stay_cached_across_frames_and_invalidate_on_write() {
+        let Some(gpu) = Gpu::get() else { return };
+        TEST_KEPT_VIEWS.set(Some(false));
+        let made = |on: bool| {
+            TEST_KEPT_RUNS.set(Some(on));
+            let space = Arc::new(Space::new(&gpu.device).expect("space"));
+            let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+            let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+            let v = Views::new(&gpu.device, space.clone(), textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+            (v, space)
+        };
+        let all = u64::from((SLOTS - 1 - RING) / BLOCK);
+        let run_blocks = u64::from(kept_runs::SLOTS.div_ceil(BLOCK));
+
+        // Off: no kept_runs region, no rev array, always returns None.
+        let (v, _space) = made(false);
+        assert!(v.kept_runs.is_none() && v.rev.is_empty());
+        assert_eq!(v.blocks.waste, (all - WASTE, WASTE));
+        assert_eq!(v.kept_run(&[10, 25, NULL]), None);
+        drop(v);
+
+        // On: reserves 256 blocks at the top of the ring and caches persistent runs across frames.
+        let (v, space) = made(true);
+        assert_eq!(v.blocks.waste, (all - run_blocks - WASTE, WASTE));
+        let first_kept = Views::ring_slot(all - run_blocks, 0);
+        let base = (160u64 << 30) + 0x77_0000;
+        space.hold(base, 8192).expect("held");
+        let buf = |off| BufferView { unordered: false, form: Form::Raw, address: base + off, count: 16, shift: 0, stride: 4 };
+        assert!(v.buffer(10, &buf(0)));
+        assert!(v.buffer(25, &buf(256)));
+        let run = [10u32, 25, NULL];
+
+        let (slot, hit) = v.kept_run(&run).expect("first copy");
+        assert!(!hit && (first_kept..first_kept + kept_runs::SLOTS).contains(&slot));
+        // Repeated across frames: hits the same slot without re-copying.
+        for _ in 0..3 * FRAMES {
+            assert_eq!(v.kept_run(&run), Some((slot, true)));
+            v.frame();
+        }
+        // Rewriting a persistent slot bumps its revision and forces a fresh copy.
+        let rev_before = v.rev[10].load(Relaxed);
+        assert!(v.buffer(10, &buf(512)));
+        assert_eq!(v.rev[10].load(Relaxed), rev_before + 2);
+        let (slot2, hit2) = v.kept_run(&run).expect("re-copied after write");
+        assert!(!hit2 && slot2 != slot && (first_kept..first_kept + kept_runs::SLOTS).contains(&slot2));
+        assert_eq!(v.kept_run(&run), Some((slot2, true)));
+
+        // Runs containing a ring slot bypass the cache.
+        assert_eq!(v.kept_run(&[10, RING]), None);
+
+        // Live toggle off returns None; toggling back on finds the cached run intact.
+        TEST_KEPT_RUNS.set(Some(false));
+        assert_eq!(v.kept_run(&run), None);
+        TEST_KEPT_RUNS.set(Some(true));
+        assert_eq!(v.kept_run(&run), Some((slot2, true)));
+
+        let line = v.line();
+        assert!(line.contains("runs of views kept from frame to frame:") && line.contains("2 made, 0 without a place"), "{line}");
+        TEST_KEPT_RUNS.set(None);
+        TEST_KEPT_VIEWS.set(None);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
 mod lazy_copies_tests {
     use super::*;
     use crate::render::testgpu::Gpu;
@@ -4654,5 +4928,186 @@ mod lazy_copies_tests {
         assert_eq!(after, before, "lazy copies must not allocate Space::near upfront");
         assert_eq!(views.copies_at.1.load(Acquire), 0);
         assert!(line.contains("lazy constant copies:") && line.contains("MiB saved (unallocated"), "{line}");
+    }
+}
+
+/// Slots of `short_of` scanned per frame when `XIAOHU_NATIVE_VIEWS_NAMED_PORTIONS=1` (128 KiB/frame; `TITLE` finishes in 19 frames < `SOON = 32`).
+const NAMED_PORTION: usize = 32_768;
+
+/// `XIAOHU_NATIVE_VIEWS_NAMED_PORTIONS=1` (off by default): scans `short_of` in portions of [`NAMED_PORTION`]
+/// slots per frame during [`Views::seconds_go`] instead of walking all 606,782 slots (2.43 MiB) in one frame.
+fn named_portions() -> bool {
+    #[cfg(test)]
+    if let Some(on) = named_portions_tests::OVERRIDE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_VIEWS_NAMED_PORTIONS");
+        if on {
+            tracing::info!("PC renderer: view short-address scan runs in portions of {NAMED_PORTION} slots a frame (XIAOHU_NATIVE_VIEWS_NAMED_PORTIONS=1)");
+        }
+        on
+    })
+}
+
+/// Whole-table scan of `short_of`, counting short-addressed slots and marking their second-address granules.
+fn named_in(short_of: &[AtomicU32], second_at: impl Fn(u64) -> Option<usize>) -> (usize, Vec<bool>) {
+    let (mut slots, mut granules) = (0, vec![false; 1 << 15]);
+    for word in short_of {
+        let word = word.load(Relaxed);
+        if word & BYTES != 0 {
+            slots += 1;
+            if let Some(there) = second_at(u64::from(word & !BYTES) * 16).and_then(|n| granules.get_mut(n)) {
+                *there = true;
+            }
+        }
+    }
+    (slots, granules)
+}
+
+/// Incremental portioned scanner over `short_of` for [`Views::seconds_go`].
+struct NamedSweep {
+    cursor: usize,
+    slots: usize,
+    granules: Vec<bool>,
+    /// Last completed `(frame, slots, active_granules)` for [`Views::line`].
+    last: Option<(u64, usize, usize)>,
+}
+
+impl NamedSweep {
+    fn new() -> Self {
+        Self { cursor: usize::MAX, slots: 0, granules: Vec::new(), last: None }
+    }
+
+    fn active(&self, len: usize) -> bool {
+        self.cursor < len
+    }
+
+    fn begin(&mut self) {
+        self.cursor = 0;
+        self.slots = 0;
+        if self.granules.len() == 1 << 15 {
+            self.granules.fill(false);
+        } else {
+            self.granules = vec![false; 1 << 15];
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cursor = usize::MAX;
+        self.slots = 0;
+    }
+
+    fn recent(&self, now: u64) -> Option<(usize, usize)> {
+        self.last.filter(|&(frame, ..)| now.saturating_sub(frame) <= 300).map(|(_, slots, active)| (slots, active))
+    }
+
+    fn step(&mut self, short_of: &[AtomicU32], portion: usize, now: u64, second_at: impl Fn(u64) -> Option<usize>) -> Option<(usize, Vec<bool>)> {
+        let portion = portion.max(1);
+        let end = self.cursor.saturating_add(portion).min(short_of.len());
+        for word in &short_of[self.cursor..end] {
+            let word = word.load(Relaxed);
+            if word & BYTES != 0 {
+                self.slots += 1;
+                if let Some(there) = second_at(u64::from(word & !BYTES) * 16).and_then(|n| self.granules.get_mut(n)) {
+                    *there = true;
+                }
+            }
+        }
+        self.cursor = end;
+        if end >= short_of.len() {
+            let slots = self.slots;
+            let active = self.granules.iter().filter(|&&there| there).count();
+            self.last = Some((now, slots, active));
+            self.cursor = usize::MAX;
+            let done = std::mem::replace(&mut self.granules, vec![false; 1 << 15]);
+            return Some((slots, done));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod named_portions_tests {
+    use super::*;
+
+    thread_local! {
+        pub(super) static OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn named_sweep_in_portions_matches_whole_scan_on_thousands_of_slots() {
+        if std::env::var_os("XIAOHU_NATIVE_VIEWS_NAMED_PORTIONS").is_none() {
+            assert!(!named_portions());
+        }
+        const SECOND_FROM: u64 = 0x4000_0000;
+        const SHORT_END: u64 = 0x7fff_0000;
+        let second_at = |addr: u64| (SECOND_FROM..SHORT_END).contains(&addr).then(|| ((addr - SECOND_FROM) / 65536) as usize);
+
+        let mut seed: u64 = 0x71e5_0001_9876_5432;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut short_of: Vec<AtomicU32> = (0..4_500usize)
+            .map(|i| {
+                let r = next();
+                let word = match i % 5 {
+                    0 => 0,
+                    1 => (r as u32) & !BYTES, // non-short slot
+                    2 => short_word(0x1000_0000 + ((r >> 8) % 0x1000) * 16), // below second_from
+                    3 => short_word(SECOND_FROM + ((r >> 8) % 16_000) * 65536 + ((r >> 24) % 4096) * 16),
+                    _ => short_word(SECOND_FROM + ((r >> 8) % 512) * 65536), // duplicates
+                };
+                AtomicU32::new(word)
+            })
+            .collect();
+        // Boundary granules: first, last valid, and out-of-range.
+        short_of.push(AtomicU32::new(short_word(SECOND_FROM)));
+        short_of.push(AtomicU32::new(short_word(SHORT_END - 16)));
+        short_of.push(AtomicU32::new(short_word(SHORT_END)));
+
+        let (old_slots, old_granules) = named_in(&short_of, second_at);
+        assert!(old_slots > 1_000 && old_granules.contains(&true) && old_granules.contains(&false));
+
+        let mut sweep = NamedSweep::new();
+        for portion in [1, 137, 512, NAMED_PORTION] {
+            sweep.begin();
+            let mut steps = 0usize;
+            let result = loop {
+                assert!(sweep.active(short_of.len()));
+                steps += 1;
+                if let Some(done) = sweep.step(&short_of, portion, 100, second_at) {
+                    break done;
+                }
+            };
+            assert!(!sweep.active(short_of.len()));
+            assert_eq!(steps, short_of.len().div_ceil(portion));
+            assert_eq!(result.0, old_slots);
+            assert_eq!(result.1, old_granules);
+            assert_eq!(sweep.recent(100), Some((old_slots, old_granules.iter().filter(|&&b| b).count())));
+        }
+
+        // Mid-sweep reset and a second pass after mutating slots clears stale bits cleanly.
+        sweep.begin();
+        assert!(sweep.step(&short_of, 137, 200, second_at).is_none());
+        sweep.reset();
+        assert!(!sweep.active(short_of.len()));
+        for slot in short_of.iter().take(1_000) {
+            slot.store(0, Relaxed);
+        }
+        short_of[0].store(short_word(SECOND_FROM + 12_345 * 65536), Relaxed);
+        let (old_slots2, old_granules2) = named_in(&short_of, second_at);
+        sweep.begin();
+        let res2 = loop {
+            if let Some(done) = sweep.step(&short_of, 250, 250, second_at) {
+                break done;
+            }
+        };
+        assert_eq!((res2.0, res2.1), (old_slots2, old_granules2));
+        assert_eq!(sweep.recent(600), None, "stale cache expires after 300 frames");
     }
 }

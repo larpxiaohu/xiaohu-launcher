@@ -123,6 +123,8 @@ struct Build {
     /// Where it lies. (`to` may be a name: [`rays::Rays::lies`].)
     at: u64,
     of: Inputs,
+    /// Resolved D3D12 build flags for this build (after any live-toggle room fallback).
+    flags: u32,
     again: bool,
     /// The engine does not know of it ([`Recorder::again`]).
     ours: bool,
@@ -490,7 +492,7 @@ impl Recorder {
             batch.unpacking.push(self.descriptions(&kept.of, all.pool() + kept.place, descriptions, NOWHERE, instances, true));
             let notes = self.bench(notes);
             all.tells_of_ours(&kept, to, self.began);
-            batch.builds.push(Build { to, at: to, of: kept.of, again: false, ours: true, instances, geometries: Vec::new(), notes, size: None });
+            batch.builds.push(Build { to, at: to, of: kept.of, flags: kept.of.wanted(), again: false, ours: true, instances, geometries: Vec::new(), notes, size: None });
         }
     }
 
@@ -624,12 +626,15 @@ impl Recorder {
         let top = job.of.kind == TOP;
         // SAFETY: the caller's: geometry the engine has described.
         let geometries = unsafe { job.of.geometries() };
-        let sum = job.of.sum(&geometries);
+        let raw_flags = job.of.wanted_raw();
+        let mut flags = job.of.wanted();
+        let mut promoted = !top && !job.of_file && flags != raw_flags;
+        let mut sum = job.of.sum_with(flags, &geometries);
         let again = job.again
             && before.is_some_and(|b| {
                 b.sum == sum
                     && b.flags & ALLOW_UPDATE != 0
-                    && all.may_be_updated(top, b.flags, job.of.wanted())
+                    && all.may_be_updated(top, b.flags, flags)
                     && (top || all.source_submitted(job.to, self.number))
             });
         // (Far away: every second or third time. What is there is whole and is what its kept triangles are of.)
@@ -643,7 +648,15 @@ impl Recorder {
             (b.update_scratch, b.update_scratch.max(256).next_multiple_of(256))
         } else {
             // (Asked now: what the engine was told once may have been for fewer instances.)
-            let sizes = all.sizes(&job.of, &geometries);
+            let mut sizes = all.sizes_with(&job.of, flags, &geometries);
+            if !again && sizes[0] > room && promoted {
+                // Engine sized this allocation before a live `ray_still_trace` turn began; keep its original flags.
+                flags = raw_flags;
+                promoted = false;
+                sum = job.of.sum_with(flags, &geometries);
+                all.counts.still_trace_fallback.fetch_add(1, Relaxed);
+                sizes = all.sizes_with(&job.of, flags, &geometries);
+            }
             if !again && sizes[0] > room {
                 return Err("a structure that takes more than its memory".into());
             }
@@ -670,28 +683,42 @@ impl Recorder {
         // (From the first update on and not from the build: what is not all there yet when a structure is built is looked at once more. The switch is asked
         // only where there is something to keep, and costs nothing where it is off.)
         let has_packed = !top && geometries.iter().any(|g| g.packed() && g.counts().0 != 0);
+        let use_ib_cache = cache_on && !top && (job.of.wanted() & ALLOW_UPDATE) != 0;
+        let pre_hits = if use_ib_cache && again && has_packed {
+            all.cached_ib_hits(job.to, &geometries, self.number)
+        } else {
+            Vec::new()
+        };
         let keeps_lengths = has_packed && again && RAY_LENGTHS_KEPT.on();
         let mut lengths = Lengths::new(if keeps_lengths { all.packed_before(job.to) } else { Vec::new() });
         let mut places = Vec::with_capacity(geometries.len());
-        for g in &geometries {
+        for (i, g) in geometries.iter().enumerate() {
             if !g.of_triangles() {
                 // (No program here takes one for a hit, and `XIAOHU_NATIVE_RADEON_NO_BOXES` counts on there being none.)
                 r.why("a geometry of boxes for rays");
             }
             let [base_numbers, corners] = g.bytes();
-            let numbers = if !g.packed() || g.counts().0 == 0 {
-                base_numbers
-            } else if let Some(bytes) = lengths.known(g.packed_key()) {
-                all.counts.lengths_kept.fetch_add(1, Relaxed);
-                bytes
-            } else {
-                let (bytes, read) = self.packed_input_bytes(g);
-                if keeps_lengths && read {
-                    lengths.learned(g.packed_key(), bytes);
+            let (numbers, numbers_at, numbers_backed) = if let Some(va) = pre_hits.get(i).copied().flatten() {
+                if keeps_lengths {
+                    let _ = lengths.known(g.packed_key());
                 }
-                bytes
+                (0, va, 0)
+            } else {
+                let numbers = if !g.packed() || g.counts().0 == 0 {
+                    base_numbers
+                } else if let Some(bytes) = lengths.known(g.packed_key()) {
+                    all.counts.lengths_kept.fetch_add(1, Relaxed);
+                    bytes
+                } else {
+                    let (bytes, read) = self.packed_input_bytes(g);
+                    if keeps_lengths && read {
+                        lengths.learned(g.packed_key(), bytes);
+                    }
+                    bytes
+                };
+                let (numbers_at, numbers_backed) = if g.counts().0 != 0 && numbers != 0 { self.on_card(g.numbers_at(), numbers) } else { (0, 0) };
+                (numbers, numbers_at, numbers_backed)
             };
-            let (numbers_at, numbers_backed) = if g.counts().0 != 0 && numbers != 0 { self.on_card(g.numbers_at(), numbers) } else { (0, 0) };
             // (What says how to read small corners lies in front of them.)
             let head = if g.small() { SMALL_HEAD } else { 0 };
             let (corners_at, corners_backed) = if corners != 0 {
@@ -716,15 +743,25 @@ impl Recorder {
             unsafe { self.look_at(job) };
         }
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
-        let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+        let needs = notes
+            + 512
+            + descriptions
+            + geometries
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let [numbers, corners] = g.unpacked();
+                    (if pre_hits.get(i).copied().flatten().is_some() { 0 } else { numbers }) + corners
+                })
+                .sum::<u64>();
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
         let at = all.lies(job.to).map_or(job.to, |(at, _)| at);
-        let mut build = Build { to: job.to, at, of: job.of, again, ours: false, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
+        let mut build = Build { to: job.to, at, of: job.of, flags, again, ours: false, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let (keeping, beside) = all.keeps(geometries.len() as u64, triangles.into());
         let kept = if top { 4 * u64::from(job.of.count) } else { beside };
-        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), update_scratch };
+        let is = Built { flags, sum, small: again && before.is_some_and(|b| b.small), update_scratch };
         let place = all.built_with(job.to, is, kept, top.then_some((self.number, job.of.count)));
         if !top && !again {
             all.built_on(job.to, self.number);
@@ -748,7 +785,6 @@ impl Recorder {
                 watch.builds(job.to, self.began);
             }
         }
-        let use_ib_cache = cache_on && !top && (is.flags & ALLOW_UPDATE) != 0;
         if all.has_ib_cache() && !top && (!again || !use_ib_cache) {
             all.clear_cached_ibs(job.to);
         }
@@ -760,28 +796,39 @@ impl Recorder {
             let mut numbers_shown = numbers_len;
             let mut corners_shown = corners_len;
             if numbers != 0 {
-                let (from, at) = split(numbers_at);
-                let end = end_of_shown(at, numbers_len, numbers_backed);
-                let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
-                let key = (g.numbers_at(), g.triangles(), g.counts().1, g.turned());
-                let cached = use_ib_cache.then(|| all.cached_ib(job.to, i, key, numbers, again, self.number)).flatten();
-                numbers_at = match cached {
-                    Some((va, true)) => va,
-                    Some((va, false)) => {
-                        let groups = g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD);
-                        batch.unpack(Run { step: Step::Triangles, words, from: [from; 2], to: va, beside: 0, groups }, once);
-                        va
-                    }
-                    None => match batch.unpacked_at(Step::Triangles, &words, from) {
-                        Some(there) => there,
-                        None => {
-                            let to = self.bench(numbers);
-                            let groups = g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD);
-                            batch.unpack(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups }, once);
-                            to
+                if let Some(va) = pre_hits.get(i).copied().flatten() {
+                    numbers_at = va;
+                    all.counts.ib_cached.fetch_add(1, Relaxed);
+                } else {
+                    let (from, at) = split(numbers_at);
+                    let end = end_of_shown(at, numbers_len, numbers_backed);
+                    let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+                    let key = (g.numbers_at(), g.triangles(), g.counts().1, g.turned());
+                    let cached = use_ib_cache.then(|| all.cached_ib(job.to, i, key, numbers, again, self.number)).flatten();
+                    numbers_at = match cached {
+                        Some((va, true)) => {
+                            all.counts.ib_cached.fetch_add(1, Relaxed);
+                            va
                         }
-                    },
-                };
+                        Some((va, false)) => {
+                            let groups = g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD);
+                            batch.unpack(Run { step: Step::Triangles, words, from: [from; 2], to: va, beside: 0, groups }, once);
+                            va
+                        }
+                        None => match batch.unpacked_at(Step::Triangles, &words, from) {
+                            Some(there) => {
+                                all.counts.unpacked_shared.fetch_add(1, Relaxed);
+                                there
+                            }
+                            None => {
+                                let to = self.bench(numbers);
+                                let groups = g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD);
+                                batch.unpack(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups }, once);
+                                to
+                            }
+                        },
+                    };
+                }
                 numbers_shown = 12 * u64::from(g.triangles().div_ceil(2));
                 numbers_backed = numbers;
             } else if g.turned() {
@@ -792,7 +839,10 @@ impl Recorder {
                 let end = end_of_shown(at, SMALL_HEAD + corners_len, corners_backed);
                 let words = vec![g.counts().1, at, end, g.stride() as u32, 0];
                 corners_at = match batch.unpacked_at(Step::Corners, &words, from) {
-                    Some(there) => there,
+                    Some(there) => {
+                        all.counts.unpacked_shared.fetch_add(1, Relaxed);
+                        there
+                    }
                     None => {
                         let to = self.bench(corners);
                         batch.unpack(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, groups: g.counts().1.div_ceil(THREADS) }, once);
@@ -865,6 +915,9 @@ impl Recorder {
             c.triangles.fetch_add(triangles.into(), Relaxed);
             if !again && !job.of_file && is.flags & ALLOW_UPDATE == 0 {
                 c.still[rays::made_for(is.flags)].fetch_add(1, Relaxed);
+                if promoted {
+                    c.still_trace_promoted.fetch_add(1, Relaxed);
+                }
             }
         }
         Ok(())
@@ -1012,8 +1065,8 @@ impl Recorder {
                 if at_once.is_some_and(|most| i != 0 && i % most == 0) {
                     rays::wait(&list, waits, Place::Row);
                 }
-                self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
-                let flags = if b.again { r.rays.again(b.of.wanted()) } else { b.of.wanted() };
+                self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.flags, if b.again { " again" } else { "" }));
+                let flags = if b.again { r.rays.again(b.flags) } else { b.flags };
                 let count = if b.of.kind == TOP { b.of.count } else { b.geometries.len() as u32 };
                 let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: b.at,

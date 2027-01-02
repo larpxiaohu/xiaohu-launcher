@@ -63,6 +63,7 @@ fn a_mend_is_there_when_it_is_asked_for() {
     // Bits of its own: 512 is the picture without its interface.
     let others = DEPTH_INVERTED | LINEAR | SHOW_B | 512 | rules("nogap,noedge,noshade,nocore,noboth,mvflip,nofringe");
     assert_eq!(mends("1,arm,light") & others, 0);
+    assert_eq!(NO_LVL0_CLEAR & (others | mends("1,arm,light")), 0);
 }
 
 /// What a scene shows at a place: no two places a few pixels apart are alike.
@@ -384,6 +385,41 @@ fn many_frames_go_round_in_the_tables() {
     // SAFETY: as above; nothing is recorded.
     gpu.run(|list| assert!(unsafe { context.record(list, &Work { picture: &picture, into: &into, inputs: &other, reset: false }) }.is_err()));
     assert!(ready(&gpu.device));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// Skipping the clear of level 0 gives the exact same pixels in both 16-pass and 6-pass forms.
+#[test]
+fn no_level_0_clear_makes_the_same_picture() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [256, 128];
+    const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let texture = |size, format, flags| generate::texture(&gpu.device, &generate::plain(size, format, flags)).unwrap();
+    let depth = texture(SAID.render, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    fill(&gpu, &depth, DXGI_FORMAT_R32_FLOAT, SAID.render, &[0.1f32.to_bits(); 128 * 64]);
+    let vectors = texture(SAID.render, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    fill(&gpu, &vectors, DXGI_FORMAT_R16G16_FLOAT, SAID.render, &[0xC400; 128 * 64]);
+    let inputs = Inputs { copies: Arc::new(Copies::for_tests(depth, vectors)), said: SAID, view: None, consumed: Default::default() };
+    let pictures = [0.0, 8.0].map(|by| {
+        let t = texture(SIZE, FORMAT, D3D12_RESOURCE_FLAG_NONE);
+        fill(&gpu, &t, FORMAT, SIZE, &moved(SIZE, by));
+        t
+    });
+    for fewer in [false, true] {
+        let out = [false, true].map(|no_clear| {
+            let mut programs = Programs::with(&gpu.device, true, fewer, 0).unwrap();
+            programs.no_clear = no_clear;
+            let context = Context::with(Arc::new(programs), For { size: SIZE, format: FORMAT, render: SAID.render }, marks(&SAID)).unwrap();
+            let into = [0, 1].map(|_| texture(SIZE, FORMAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+            for (picture, reset) in [(&pictures[0], true), (&pictures[1], false)] {
+                // SAFETY: a list that has run before anything goes.
+                gpu.run(|list| unsafe { context.record(list, &Work { picture, into: &into, inputs: &inputs, reset }) }.unwrap());
+            }
+            into.map(|t| words(&gpu, &t, FORMAT, SIZE))
+        });
+        assert!(out[0] == out[1], "fewer {fewer}: level 0 without clear differs");
+    }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

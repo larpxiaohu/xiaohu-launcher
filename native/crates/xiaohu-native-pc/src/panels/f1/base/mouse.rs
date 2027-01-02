@@ -1089,7 +1089,7 @@ pub(crate) fn clear_control(row: &str) -> Result<PathBuf, String> {
 /// The labels of the other rows with that key.
 pub(crate) fn rows_sharing_key(row: &str, vk: u8) -> Vec<&'static str> {
     let key = vk_name(normalize_rebind_vk(vk));
-    CONTROLS.iter().filter(|m| m.key != row && keys_of(m.key).contains(&key)).map(|m| m.label).collect()
+    CONTROLS.iter().filter(|m| m.key != row && keys_of(m.key).contains(&key)).map(|m| xiaohu_native_core::i18n::lookup(&name_key(m.key)).unwrap_or(m.label)).collect()
 }
 
 pub(crate) fn profile() -> Profile {

@@ -66,6 +66,8 @@ pub(super) struct Beside {
     at: HashMap<Name, usize>,
     /// The turn in which each piece of [`PIECE`] was given out last, nought for never.
     given: Vec<AtomicU32>,
+    /// Per-entry cooldown turn for [`Self::beside_near`] (`calm_pipelines`), nought for never.
+    given_near: Vec<AtomicU32>,
 }
 
 /// `XIAOHU_NATIVE_PC_RENDER_BESIDE=1` (off): a draw that waits brings those beside it. A thread of its own looks them up. Nobody has measured here whether that is
@@ -77,12 +79,17 @@ fn brings_those_beside() -> bool {
 
 /// So many are made together, and as many again if the one that is waited for stands in the second half of its piece.
 const PIECE: usize = 64;
+/// With `calm_pipelines`: neighbours on each side of `at` (nearest first, at most `2 * CALM_REACH` = 16, skipping `at` itself).
+pub(super) const CALM_REACH: usize = 8;
+/// With `drawn_warm` alongside `calm_pipelines` and 1 yielding background worker (`beside_yields`): wider nearest-first radius (at most 48).
+pub(super) const WARM_REACH: usize = 24;
 
 impl Beside {
     pub(super) fn of(met: Vec<Wanted>) -> Beside {
         let at = met.iter().enumerate().map(|(i, (of, quad))| (name_of(of, *quad), i)).collect();
         let given = (0..met.len().div_ceil(PIECE)).map(|_| AtomicU32::new(0)).collect();
-        Beside { met, at, given }
+        let given_near = (0..met.len()).map(|_| AtomicU32::new(0)).collect();
+        Beside { met, at, given, given_near }
     }
 
     pub(super) fn contains(&self, name: Name) -> bool {
@@ -101,6 +108,39 @@ impl Beside {
             })
         };
         pieces.filter(fresh).flat_map(|piece| self.met.iter().skip(piece * PIECE).take(PIECE))
+    }
+
+    /// Nearest-first neighbours within [`CALM_REACH`] on either side of `name` (skipping `name` itself),
+    /// each gated by its own `lately`-turn cooldown so overlapping misses do not dump 64-128 coarse chunks.
+    pub(super) fn beside_near(&self, name: Name, turn: u32, lately: u32) -> Vec<&Wanted> {
+        self.beside_near_within(name, turn, lately, CALM_REACH)
+    }
+
+    /// As [`Self::beside_near`], with a caller-chosen per-side radius `reach` (`CALM_REACH` or `WARM_REACH`).
+    pub(super) fn beside_near_within(&self, name: Name, turn: u32, lately: u32, reach: usize) -> Vec<&Wanted> {
+        let Some(&at) = self.at.get(&name) else { return Vec::new() };
+        let turn = turn.max(1);
+        self.given_near[at].store(turn, Ordering::Relaxed);
+        let mut out = Vec::with_capacity(reach * 2);
+        let mut take = |i: usize| {
+            if let Some(given) = self.given_near.get(i) {
+                let last = given.load(Ordering::Relaxed);
+                if (last == 0 || turn.saturating_sub(last) > lately)
+                    && given.compare_exchange(last, turn, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                {
+                    out.push(&self.met[i]);
+                }
+            }
+        };
+        for d in 1..=reach {
+            if let Some(right) = at.checked_add(d).filter(|&i| i < self.met.len()) {
+                take(right);
+            }
+            if let Some(left) = at.checked_sub(d) {
+                take(left);
+            }
+        }
+        out
     }
 }
 
@@ -189,6 +229,7 @@ impl Drop for Drawn {
 struct Said<'a> {
     met: Vec<(Wanted, &'a [u8])>,
     lists: Vec<(usize, Vec<usize>)>,
+    lists_bytes: usize,
     names: HashMap<Name, usize>,
     whole: usize,
 }
@@ -201,6 +242,7 @@ impl<'a> Said<'a> {
         while let Some((words, kind)) = one(rest) {
             rest = &rest[BEFORE + words.len()..];
             if let Some(names) = words.strip_prefix(&NAMES).filter(|_| kind == USED) {
+                said.lists_bytes += BEFORE + words.len();
                 let known = |n: &[u8]| said.names.get(&Name::from_le_bytes(n.try_into().expect("sixteen bytes"))).copied();
                 said.lists.push((said.met.len(), names.as_chunks::<16>().0.iter().filter_map(|n| known(n)).collect()));
             } else if let Ok(of) = created::pipeline(words) {
@@ -250,11 +292,16 @@ fn record(words: &[u8], kind: u32) -> Vec<u8> {
 /// Puts another file in the place of one, or leaves that.
 fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let beside = path.with_extension("new");
-    let mut file = File::create(&beside)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&beside, path)
+    let done = File::create(&beside)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| Patience::of(Duration::from_secs(2)).with(|| std::fs::rename(&beside, path)));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    done
 }
 
 /// Writes a record at a file's end, whole or not at all: behind half of one (the disk is full) nobody could read those that come later.
@@ -285,8 +332,17 @@ impl Drawn {
         let said = Said::of(&have);
         let order = said.by_use();
         let mut whole = said.whole;
-        if said.lists.iter().map(|l| 16 * l.1.len()).sum::<usize>() > LISTS {
-            let anew = order.iter().fold(TAG.to_vec(), |all, &i| [all, record(said.met[i].1, u32::from(said.met[i].0.1))].concat());
+        if said.lists_bytes > LISTS {
+            let total = TAG.len() + order.iter().map(|&i| BEFORE + said.met[i].1.len()).sum::<usize>();
+            let mut anew = Vec::with_capacity(total);
+            anew.extend_from_slice(TAG);
+            for &i in &order {
+                let (of, words) = &said.met[i];
+                anew.extend_from_slice(&(words.len() as u32).to_le_bytes());
+                anew.extend_from_slice(&u32::from(of.1).to_le_bytes());
+                anew.extend_from_slice(&sum(words).to_le_bytes());
+                anew.extend_from_slice(words);
+            }
             drop(file);
             match replace(&path, &anew) {
                 Ok(()) => whole = anew.len(),
@@ -324,6 +380,16 @@ impl Drawn {
     /// What earlier runs met beside a pipeline, but for what was asked for that way within the last `lately` turns ([`Beside`]).
     pub(crate) fn beside(&self, of: &Pipeline, quad: bool, turn: u32, lately: u32) -> impl Iterator<Item = &Wanted> {
         self.beside.beside(name_of(of, quad), turn, lately)
+    }
+
+    /// Narrow nearest-first variant of [`Self::beside`] for `calm_pipelines`.
+    pub(crate) fn beside_near(&self, of: &Pipeline, quad: bool, turn: u32, lately: u32) -> Vec<&Wanted> {
+        self.beside.beside_near(name_of(of, quad), turn, lately)
+    }
+
+    /// Nearest-first variant of [`Self::beside`] with an explicit per-side radius `reach` (`drawn_warm`).
+    pub(crate) fn beside_near_within(&self, of: &Pipeline, quad: bool, turn: u32, lately: u32, reach: usize) -> Vec<&Wanted> {
+        self.beside.beside_near_within(name_of(of, quad), turn, lately, reach)
     }
 
     /// Something is drawn with a pipeline. `words`: how the engine described it. Returns `true` if nobody had drawn with it yet.
@@ -1092,5 +1158,40 @@ pub(super) mod tests {
         }
         // (The rule for the other cards is as it was: another maker's card gets none, whatever the PC has.)
         assert_eq!(SingleTarget::of(false, false, 16, 64 << 30, true), SingleTarget::None);
+    }
+
+    #[test]
+    fn beside_near_is_bounded_nearest_first_and_cools_down_per_entry() {
+        let list: Vec<Wanted> = (1..=140u64).map(|h| (of(&compute(h)), false)).collect();
+        let beside = Beside::of(list.clone());
+        let id = |(p, _): &Wanted| p.compute.unwrap();
+        // Centered around index 63 (a 64-chunk boundary where stock `beside` returns 128): returns at most 16 nearest, skipping index 63 itself.
+        let at63 = name_of(&list[63].0, false);
+        let first: Vec<u64> = beside.beside_near(at63, 1, 60).into_iter().map(id).collect();
+        assert_eq!(first.len(), CALM_REACH * 2);
+        assert_eq!(&first[..4], &[65, 63, 66, 62]);
+        assert!(!first.contains(&64));
+        // An overlapping miss 3 entries away within cooldown only yields the 3 newly reached entries (and skips already-missed index 63).
+        let at66 = name_of(&list[66].0, false);
+        let overlap: Vec<u64> = beside.beside_near(at66, 2, 60).into_iter().map(id).collect();
+        assert_eq!(overlap, vec![73, 74, 75]);
+        // Past cooldown (turn 63 > 2 + 60), the window opens again; unknown name yields nothing.
+        assert_eq!(beside.beside_near(at63, 63, 60).len(), CALM_REACH * 2);
+        assert!(beside.beside_near(name_of(&of(&compute(999)), false), 63, 60).is_empty());
+    }
+
+    #[test]
+    fn beside_near_within_widens_nearest_first_with_per_entry_cooldown() {
+        let list: Vec<Wanted> = (1..=140u64).map(|h| (of(&compute(h)), false)).collect();
+        let beside = Beside::of(list.clone());
+        let id = |(p, _): &Wanted| p.compute.unwrap();
+        let at63 = name_of(&list[63].0, false);
+        let wide: Vec<u64> = beside.beside_near_within(at63, 1, 60, WARM_REACH).into_iter().map(id).collect();
+        assert_eq!(wide.len(), WARM_REACH * 2);
+        assert_eq!(&wide[..4], &[65, 63, 66, 62]);
+        assert!(!wide.contains(&64));
+        // Edge index 0 clamps cleanly without underflow.
+        let at0 = name_of(&list[0].0, false);
+        assert_eq!(beside.beside_near_within(at0, 1, 60, WARM_REACH).len(), WARM_REACH);
     }
 }

@@ -1245,6 +1245,9 @@ impl State {
         if count == self.generated && !lets_go {
             return Ok(());
         }
+        if count > 0 {
+            super::driver_threads::quiet(false);
+        }
         let (mut made, mut code) = (count, self.set(f, count, retain, size));
         if !fine(code) && count > 1 {
             tracing::warn!("Streamline: {}x is refused ({}), 2x is tried", count + 1, abi::result_name(code));
@@ -1260,6 +1263,7 @@ impl State {
             super::guard::set_fg_live(self.on);
         }
         if !fine(code) {
+            super::driver_threads::quiet(!self.on);
             return well(code, "slDLSSGSetOptions");
         }
         tracing::info!("Streamline: frame generation {} ({})", if made > 0 { format!("on, {}x", made + 1) } else { format!("off, {why}") }, abi::result_name(code));

@@ -5,7 +5,7 @@
 //!
 //! The driver holds a lock while it reads its files of programs, and pages that have to come back meanwhile have stopped a start in Xiaohu Native. So nothing is
 //! done while a pipeline is wanted or the driver's own threads work, nor for a while after ([`Why::quiet`], [`FILES_QUIET`]).
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Once;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -171,14 +171,20 @@ pub(super) fn take(at: usize, bytes: usize) -> u64 {
 struct Stretch {
     at: usize,
     bytes: usize,
+    mapping: usize,
     driver: bool,
 }
 
 /// The mapped files outside the game's memory, those of the driver first.
 fn files(all: bool) -> Vec<Stretch> {
+    files_from(OTHERS_FROM, all)
+}
+
+/// Mapped files from address `from` on, those of the driver first.
+fn files_from(from: usize, all: bool) -> Vec<Stretch> {
     const SMALLEST: usize = 1 << 20;
     let mut names: HashMap<usize, Option<bool>> = HashMap::new();
-    let (mut list, mut at, mut asked) = (Vec::new(), OTHERS_FROM, 0u32);
+    let (mut list, mut at, mut asked) = (Vec::new(), from, 0u32);
     // SAFETY: noughts are fine for it.
     let mut said: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a question about this process, with room for the answer.
@@ -194,12 +200,15 @@ fn files(all: bool) -> Vec<Stretch> {
             });
             let only_read = said.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE) == 0 && matches!(said.Protect & 0xff, PAGE_READONLY | PAGE_EXECUTE_READ);
             match driver {
-                Some(true) => list.push(Stretch { at: base, bytes, driver: true }),
-                Some(false) if all && only_read && bytes >= SMALLEST => list.push(Stretch { at: base, bytes, driver: false }),
+                Some(true) => list.push(Stretch { at: base, bytes, mapping: said.AllocationBase as usize, driver: true }),
+                Some(false) if all && only_read && bytes >= SMALLEST => list.push(Stretch { at: base, bytes, mapping: said.AllocationBase as usize, driver: false }),
                 _ => {}
             }
         }
         let Some(next) = base.checked_add(bytes.max(PAGE)) else { break };
+        if next <= at {
+            break;
+        }
         at = next;
         asked += 1;
         // (Each question takes a lock that others want as well.)
@@ -209,6 +218,79 @@ fn files(all: bool) -> Vec<Stretch> {
     }
     list.sort_by_key(|s| !s.driver);
     list
+}
+
+/// What mapped files lie in the process, for one log line a minute after the world is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FilesSummary {
+    driver_files: usize,
+    driver_bytes: u64,
+    driver_there: u64,
+    other_files: usize,
+    other_bytes: u64,
+    other_there: u64,
+    lowest: Option<usize>,
+    below_floor: usize,
+}
+
+fn summarise_files(list: &[Stretch], mut in_ws: impl FnMut(usize, usize) -> u64) -> FilesSummary {
+    let (mut driver_seen, mut other_seen) = (HashSet::new(), HashSet::new());
+    let mut out = FilesSummary::default();
+    for s in list {
+        let ws = in_ws(s.at, s.bytes);
+        out.lowest = Some(out.lowest.map_or(s.at, |low| low.min(s.at)));
+        if s.at < OTHERS_FROM {
+            out.below_floor += 1;
+        }
+        if s.driver {
+            driver_seen.insert(s.mapping);
+            out.driver_bytes += s.bytes as u64;
+            out.driver_there += ws;
+        } else {
+            other_seen.insert(s.mapping);
+            out.other_bytes += s.bytes as u64;
+            out.other_there += ws;
+        }
+    }
+    out.driver_files = driver_seen.len();
+    out.other_files = other_seen.len();
+    out
+}
+
+/// Working-set bytes of a stretch, asked 16 MiB at a time with a short rest so Windows' lock is not held.
+fn there_gently(at: usize, bytes: usize) -> u64 {
+    const STEP: usize = 16 << 20;
+    let (mut in_ws, mut off) = (0, 0);
+    while off < bytes {
+        let chunk = STEP.min(bytes - off);
+        in_ws += there(at + off, chunk);
+        off += chunk;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    in_ws
+}
+
+/// `XIAOHU_NATIVE_RAM_TRIM_TELLS=1` (off by default): that line. (It looks through all of the process' memory, the game's too, which nobody needs who plays.)
+fn tells_files() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RAM_TRIM_TELLS"))
+}
+
+/// One log line, once in a run: every mapped file of the driver and of the rest, from address 0 on, without changing what is trimmed.
+fn tell_files() {
+    let s = summarise_files(&files_from(0, true), there_gently);
+    tracing::info!(
+        "system: mapped files: {} of the driver ({} MiB, {} in the working set), {} others ({} MiB, {} in the working set); lowest at {:#x} ({} stretches below {:#x})",
+        s.driver_files,
+        s.driver_bytes / MIB,
+        s.driver_there / MIB,
+        s.other_files,
+        s.other_bytes / MIB,
+        s.other_there / MIB,
+        s.lowest.unwrap_or(0),
+        s.below_floor,
+        OTHERS_FROM
+    );
 }
 
 /// The PC's memory and what is free of it.
@@ -236,11 +318,16 @@ fn work() {
     let mut list = Vec::new();
     let mut whole: Option<(Instant, Duration)> = None;
     let mut told = (Instant::now(), 0);
+    let (mut world_since, mut told_files) = (None, false);
     loop {
         std::thread::sleep(LOOKS);
         let mode = mode();
         if crate::render::compiles() {
             busy = Instant::now();
+        }
+        if !told_files && tells_files() && crate::render::frames::world_drawn() && world_since.get_or_insert_with(Instant::now).elapsed() >= LISTED && busy.elapsed() >= FILES_QUIET {
+            told_files = true;
+            tell_files();
         }
         let Some((total, free)) = memory() else { continue };
         let why = wanted(mode, total, free, has(), on, super::ram::is_careful());
@@ -321,5 +408,30 @@ mod tests {
         assert!(there(bytes.as_ptr() as usize, bytes.len()) <= bytes.len() as u64 / 2);
         assert_eq!(bytes, copy);
         assert!(there(bytes.as_ptr() as usize, bytes.len()) >= bytes.len() as u64 / 2);
+    }
+
+    #[test]
+    fn files_summary_counts_driver_and_other_mappings_and_lowest_address() {
+        let list = [
+            Stretch { at: 0x2000_0000, bytes: 10 << 20, mapping: 0x2000_0000, driver: true },
+            Stretch { at: 0x2100_0000, bytes: 6 << 20, mapping: 0x2000_0000, driver: true },
+            Stretch { at: OTHERS_FROM + 0x1000, bytes: 40 << 20, mapping: OTHERS_FROM + 0x1000, driver: false },
+            Stretch { at: OTHERS_FROM + 0x500_0000, bytes: 20 << 20, mapping: OTHERS_FROM + 0x500_0000, driver: false },
+        ];
+        let s = summarise_files(&list, |_, bytes| (bytes / 2) as u64);
+        assert_eq!(
+            s,
+            FilesSummary {
+                driver_files: 1,
+                driver_bytes: 16 * MIB,
+                driver_there: 8 * MIB,
+                other_files: 2,
+                other_bytes: 60 * MIB,
+                other_there: 30 * MIB,
+                lowest: Some(0x2000_0000),
+                below_floor: 2,
+            }
+        );
+        assert_eq!(summarise_files(&[], |_, _| 0), FilesSummary::default());
     }
 }

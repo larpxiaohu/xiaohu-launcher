@@ -609,7 +609,14 @@ impl Recorder {
             let api = get::<usize>(object + 0x20);
             self.shared().textures.read_late(api, "a copy for the processor");
             let done = match self.shared().textures.touched(api) {
-                Some(t) => self.rows_of_item(item, &t),
+                Some(t) => {
+                    if let Some(target) = super::super::light::enlarged_watch_next(|| self.r.space.frames())
+                        && t.id == target.id
+                    {
+                        super::super::light::enlarged_was_read("copy_item", "Recorder::copy_item", crate::engine::order::phase());
+                    }
+                    self.rows_of_item(item, &t)
+                }
                 // (Nothing was drawn into it so far.)
                 None if self.r.draws(api) => return,
                 None => self.copy_bytes(to, (self.r.engine.address_of)(object), u64::from(get::<u32>(item + 0x24))),
@@ -748,6 +755,12 @@ impl Recorder {
         // SAFETY: the caller's.
         unsafe {
             let from_side = self.side(get(from + end::OBJECT), false)?;
+            if let Side::Ours(t) = &from_side
+                && let Some(target) = super::super::light::enlarged_watch_next(|| self.r.space.frames())
+                && t.id == target.id
+            {
+                super::super::light::enlarged_was_read("copy", "Recorder::texels", crate::engine::order::phase());
+            }
             let to_side = self.side(get(to + end::OBJECT), true)?;
             let (n_to, n_from) = (get::<u32>(to + end::PART), get::<u32>(from + end::PART));
             let all = n_to == u32::MAX || n_from == u32::MAX;

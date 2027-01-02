@@ -4,7 +4,7 @@ Everything here is on by itself for AMD's cards and does nothing for any other: 
 programs are byte for byte what they are without this file. (To see it again: `crates/xiaohu-native-pack/tests/forms.rs`, once before and once after.)
 
 ## Groups, each with a switch
-`0`, `off`, `false` or `no` turns one off, `1` and the like on. All but `TEST`, `NO_BOXES`, `PEOPLE` and `KILLS_GO_ON` are on: they are what Radeons run with in our classic engine. What is
+`0`, `off`, `false` or `no` turns one off, `1` and the like on. All but `TEST`, `NO_BOXES`, `PEOPLE`, `KILLS_GO_ON` and `QUICK` are on everywhere: they are what Radeons run with in our classic engine. What is
 otherwise stands in the word for the kind of card (`amd-64-later-other4`), so the pack is made again with it.
 
 | Switch `XIAOHU_NATIVE_RADEON_...` | What | Where |
@@ -17,10 +17,28 @@ otherwise stands in the word for the kind of card (`amd-64-later-other4`), so th
 | `WAVES` | RX 9000 alone: waves of 64 lanes for 23 compute programs | `emit/radeon.rs` |
 | `OWN` | The probes' light and the mask of the reflections, by hand for a Radeon | `pack/build_radeon.rs` |
 | `LONGER` | The converter's where the program by hand is longer in a Radeon's code | `pack/src/radeon.rs` |
+| `QUICK` (on with an RX 9000, off with the others) | Seven compute programs by hand of the Coroq contributors: the sky, the reflections over the frames, the filter of the sun's shadows, the light of the frames before, and which groups of triangles are drawn (three). Below | `shaders/radeon`, `pack/src/radeon.rs`, `quick` |
 | `TEST` (off) | What no Radeon has run: four more programs with rays by the converter, and the light of the frames before by hand | `pack/src/radeon.rs` |
 | `NO_BOXES` (off) | The rays of the programs by hand are told that there are only triangles (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`), as the converter's always are: 53 of the 64 looked for boxes, too. Needs `CURES`; `TEST` goes before it for its four | `pack/build_radeon.rs`, `boxless` |
 | `PEOPLE` (off) | RX 7000 and 9000: in `dd24ff46af3ae6ee` (how people's bodies moved, with rays) a test made twice is made once. AMD's compiler for the RX 7000 is reported to take the wrong side of the second | `emit/bitcode/opt/people.rs` |
 | `KILLS_GO_ON` (on with an RX 9000, off with an RX 7000) | Killed lanes of a pixel program go on to its end, but for the seven programs cards were lost over. Off, they leave at the kill as on an RX 6000. An RX 9060 XT ran 36,000 frames with it on | `emit/radeon.rs`, `kills_go_on` |
+
+## The quick programs (`shaders/radeon`)
+They take their views from the registers the translation has them in, which the `.tabled` beside each lists (`shaders/replace/README.md` has its lines). Where the
+translation shows something else at one of them, the translation runs. `asks unordered` is a view the translation takes out of its table's list, for it writes to one
+of two there; the program has both at registers. Four have other registers than in Coroq's text, and two of those differ in more:
+- `191ecaed66eea3b1` reads the column of a tile from 9 bits, as all programs here write it. With 8 the sun's light comes in stripes.
+- `71883e40620a567a` keeps what its group looks at in 64 places. That is enough while two pixels or more share a reflection; with one for each
+  ("Global illumination quality" at Ultra) 144 are wanted, and there each pixel reads its own.
+
+On an RX 9060 XT (driver 32.0.32031.5009, Ryzen 5 9600X, an output of 2560x1440), over the same 2,445 frames of a fixed way through the city, twice each, in turns:
+
+| | Frames a second | 1 % low | 0.1 % low |
+|---|---|---|---|
+| Without | 62.5, 62.5 | 37.3, 38.0 | 32.9, 34.6 |
+| With | 64.1, 64.0 | 38.1, 38.0 | 34.6, 35.3 |
+
+The mean gains 2.5 %; the lows are within what two runs differ by. No other card has been tried.
 
 ## The cures
 - No ray with an infinity or a NaN in it, without a direction, or that ends before it begins, reaches the card: `emit_ray_sound` in `emit/rayquery.rs` for the converter's,
@@ -31,7 +49,8 @@ otherwise stands in the word for the kind of card (`amd-64-later-other4`), so th
   `emit/shader.rs`). Not on the later cards: there that brought the driver down (NOTICE#04). It is no fault to leave it out: the pack shows that all its lanes
   go through the decals by one count, and take the same place at each.
 - A lane at a loop's limit takes the loop's own way out (`emit/lower/radeon.rs`).
-- RX 9000: a scalar read through a root view, which has no end for the card, is held to where a buffer can be (there too).
+- RX 9000: a scalar read through a root view, which has no end for the card, is held to where a buffer can be (there too). So is a computed row of a constant buffer, and a
+  half is widened without a mask (two faults of the compiler, below).
 - An instance left out of a scene for rays has no mask, and none lies flat in the world (`shaders/rays.hlsl` with `RADEON`).
 - A walk along a ray by hand ends after 65,536 hits where the title lets it go on for 4,294,967,295 (six programs).
 
@@ -73,7 +92,9 @@ Additional ray-structure diagnostic switches (off by default on every card):
 
 ### An RX 9000 with rays
 Three of three RX 9000 cards were lost with ray tracing on (29 Dec 2026: two RX 9070 XT runs, one RX 9060 XT), none without. Twice the card could not read an
-address where only a heap was. The cause is not proven. What follows is for such a card alone (device 0x7500 to 0x75ff), under Windows and while ray tracing is
+address where only a heap was. One cause is proven since, on an RX 9060 XT (next heading). Whether the RX 9070 XT runs died of it too is not known, but likely: in all
+three losses on record of that card the first program that had not ended was one of the two named there, and in the one of an RX 9060 XT a third with the same reads
+(`dbdf9f9df42b2c69`). What follows is for such a card alone (device 0x7500 to 0x75ff), under Windows and while ray tracing is
 on (`render/careful.rs`, with a test over all numbers of cards). No other pack is needed.
 
 **By themselves only `PIECES` and `RECORD` are on; `1` turns another on.** In 4.1.2 `NOTHING`, `PLACES`, `INPUTS` and `HITS` were on as well, and an RX 9070 XT hung 26 s
@@ -88,6 +109,29 @@ after the start, as the world appeared. With those four off it went on (30 Dec 2
 | `RECORD` | A lost card's report says what of ours lies at the address, before it and behind it (the game's memory shown or not, windows, heaps, structures, what builds work in, textures), what a read out of all bounds began in, and names all pieces begun, not 38 | `render/careful.rs`, `render/crash.rs`, `around_it` |
 | `UNBUILT` | Of the passes before a first build only `3592426e3e9142d8` is left out, as in Classic; the others write that nothing was hit. Radeons were reported to stop there, and no loss of an RX 9000 on record came while a world was loading | `render/structures.rs`, `runs_unbuilt` |
 | `HITS` | The programs that shade hits wait for what is before them, sixteen at a time, and what is computed behind waits for them | `render/recorder.rs`, `turn_of_hits` |
+
+### Two faults of AMD's compiler on an RX 9000
+Found on an RX 9060 XT (gfx1200, driver 32.0.32031.5009, 1 Jan 2027). Both are cured in the translation, with `CURES`, for RX 9000 cards
+alone, whose pack is made again (15). Every other card's programs are byte for byte what they were, and its pack stays. (Found and cured by Luislariosss, pull request 37.)
+
+- **The card stops with rays on.** `0926a680fc26dcba` and `9a6eb0b35e956927` read a root constant buffer at the row `((c << 4) - 16) >> 4`. The compiler makes that
+  `((c & 0xfffffff) + 0xfffffff) << 4` in 64 bits and keeps the carry, so the scalar read goes 4 GiB past the buffer (`s_add_nc_u64 s[28:29], s[28:29], 0xfffffff0`).
+  Every computed row is held to the 4096 there are (`lower/radeon.rs`, `row_within`). With the mask taken out of three programs alone the card stops again.
+  Not on an RX 6000 or 7000: nobody has seen the fault there, and nobody has run their programs with the mask. A row past the end of a whole buffer, which
+  reads nought through a view, would be another row of it with the mask.
+- **Lamps and windows tremble as the camera moves.** `00ae3e9b98a0ae26` hands the movement of all glass to the upscaler: `f16tof32(v & 0xffff)` and
+  `f16tof32((v >> 16) & 0xffff)` to a target of two halves. The compiler writes `v >> 16`, that is (high, 0). The masks say nothing and are left out (`bitcode/opt/halves.rs`, RX 9000
+  alone); 22 programs had them so. Counted in the game: 11 of 104,286 pixels of glass right before, 56,592 of 56,592 after.
+
+With both an RX 9060 XT (1002:7590) draws `3f1c61d954b46f31` (the glass of lamps, which "sparkled") again. Every other RX 9000 leaves it out as before, for nobody has
+seen one draw it since. `06a8af4c912176a2`, over which such cards were lost, stays left out on all of them: an RX 9060 XT drew it in a few runs without a fault, but neither it
+nor the three pixel programs drawn with it read a computed row, so the first cure does nothing for it, and why it lost cards is not known.
+`XIAOHU_NATIVE_RADEON_LEAVE_OUT=0` draws both on any RX 9000, `1` leaves both out on an RX 9060 XT too, and with `RADEON_CURES=0` both are always left out. The log says which it
+was (`an RX 9000: the glass of lamps`). `cad3ecfdcdcf2a7d` stays left out: its pipelines are made without a complaint, but it was never seen to draw. `XIAOHU_NATIVE_RADEON_GLASS=1` draws it on an RX 9000.
+
+**For somebody with an RX 9000:** the line `XIAOHU_NATIVE_RADEON_LEAVE_OUT=0` in `victory-settings.txt`, ray tracing on, ten minutes. Look at the lamps of cars at
+night while the camera moves (do they tremble or sparkle?), and blow up a car or two (`06a8af4c912176a2` belongs to explosions, by another project's name for it; the game may stop there). Back: take the line out. No pack is made
+again for it.
 
 F1 says beside Ray tracing on every RX 9000 that it is experimental there, with rays or without: that is the one thing such a card has otherwise without them.
 

@@ -675,15 +675,25 @@ pub(crate) fn says_yes(text: &str, usually: bool) -> bool {
 /// Loads what the player has switched on. Everything of ours is in place, and nothing of the game has run. Whatever fails here, the game starts.
 /// `data`: the folder with the player's settings.
 pub(crate) fn start(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInfo) {
-    if std::panic::catch_unwind(|| begin(program, data, game, base, image)).is_err() {
-        tracing::warn!("mods: something of ours failed (it stands above). The game goes on with what is loaded by now");
-    }
+    let report = match std::panic::catch_unwind(|| begin(program, data, game, base, image)) {
+        Ok(report) => Some(report),
+        Err(_) => {
+            tracing::warn!("mods: something of ours failed (it stands above). The game goes on with what is loaded by now");
+            None
+        }
+    };
     // (Who changes what the game reads is asked for from here on. Nothing without mods. The second: whether Native brings textures itself; then no mod does.)
     crate::system::mods_are_in(vise::brings_textures(), crate::system::mod_textures::come());
+    // (Only words for the log: whatever fails in them, the game starts.)
+    if let Some(report) = report.filter(|r| r.active)
+        && std::panic::catch_unwind(|| report_start(&report)).is_err()
+    {
+        tracing::warn!("mods: the list of this start's mods could not be told");
+    }
 }
 
 /// VISE, then the plain mods.
-fn begin(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInfo) {
+fn begin(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInfo) -> StartReport {
     let settings = data.join("settings.ini");
     let mut kept = crate::panels::mods_kept(&settings);
     let asks = || says_yes(&format!("{}\n\n{}", i18n::text("look.mods.vise.before"), i18n::text("look.mods.ask.about")), false);
@@ -700,7 +710,7 @@ fn begin(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInf
         if (plain.on || vise.on) && says_yes(&i18n::format("look.mods.last_time", &[&names]), true) {
             tracing::info!("mods: off for this start, as the player wants it");
             here().mark = Some(data.join(RUNNING));
-            return;
+            return StartReport::default();
         }
     }
     {
@@ -726,7 +736,8 @@ fn begin(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInf
     if plain.on || vise.on {
         crate::system::mods_come();
     }
-    vise::start(program, game, base, image, kept.vise);
+    let mut report = StartReport { active: plain.on || vise.on, plain_on: plain.on, vise_on: vise.on, ..StartReport::default() };
+    report.vise_err = vise::start(program, game, base, image, kept.vise);
     if vise_runs() {
         mod_cost::loading(began.elapsed());
     }
@@ -734,10 +745,11 @@ fn begin(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInf
         if let Some(by) = plain.fixed.filter(|_| kept.plain) {
             tracing::info!("mods: off (plain mods skipped, by {by})");
         }
-        return;
+        return report;
     }
     let folder = program.join("mods");
     let listed = list(&folder, Kind::Plain);
+    report.plain_listed = listed.iter().map(|entry| (entry.id.clone(), entry.on)).collect();
     let listed = if smart_order_on() { order_for_load(listed) } else { listed };
     let along = if helpers_on() { pack::brought_along(&folder) } else { HashSet::new() };
     let (along, mods): (Vec<Entry>, Vec<Entry>) = listed.into_iter().partition(|entry| entry.on && along.contains(&entry.id.to_lowercase()));
@@ -747,6 +759,7 @@ fn begin(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInf
         let (came, left): (Vec<Entry>, Vec<Entry>) = along.into_iter().partition(|entry| is_loaded(Path::new(&entry.id)));
         for entry in came {
             tracing::info!("mods: {} came in with those that ask for it", shown(&entry.id));
+            report.plain_loaded.insert(shown(&entry.id));
             // (Code in it is a mod's, too.)
             if is_loaded(&entry.path) {
                 LOADED_PATHS.lock().unwrap_or_else(PoisonError::into_inner).push(entry.path);
@@ -761,6 +774,181 @@ fn begin(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInf
         tracing::warn!("mods: {name} did not load: {why}. The game goes on without it");
     }
     tracing::info!("mods: plain mods loaded: {}{}", there.len(), if there.is_empty() { String::new() } else { format!(" ({})", there.join(", ")) });
+    report.plain_loaded.extend(there);
+    report.plain_failed = not;
+    report
+}
+
+/// Outcome of one installed mod at start, for the log summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StartState {
+    Loaded,
+    NotLoaded(String),
+    SwitchedOff,
+    HandedToVise,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StartMod {
+    name: String,
+    state: StartState,
+}
+
+#[derive(Default)]
+struct StartReport {
+    active: bool,
+    plain_on: bool,
+    vise_on: bool,
+    vise_err: Option<String>,
+    plain_listed: Vec<(String, bool)>,
+    plain_loaded: HashSet<String>,
+    plain_failed: Vec<(String, String)>,
+}
+
+/// A failure reason as it may stand in one log line: no control or BiDi marks, and bounded length.
+fn clean_reason(text: &str) -> String {
+    const MOST: usize = 160;
+    let harmless = |c: char| match c {
+        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => '_',
+        c if c.is_control() => ' ',
+        c => c,
+    };
+    let cleaned: String = text.chars().map(harmless).collect();
+    let trimmed = cleaned.trim();
+    let mut out: String = trimmed.chars().take(MOST).collect();
+    if trimmed.chars().nth(MOST).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Fixed-form log lines for a start's mods: one header line, then one line per mod. Of a kind whose switch is off none is named, for its folder is not
+/// looked into; the header says which (`plain`, `vise`). The launcher may read these lines: a new form needs new words there.
+fn start_lines(items: &[StartMod], plain: bool, vise: bool) -> Vec<String> {
+    let mut lines = Vec::with_capacity(items.len() + 1);
+    let word = |on: bool| if on { "on" } else { "off" };
+    lines.push(format!("mods: this start: {} installed; plain mods {}, VISE {}", items.len(), word(plain), word(vise)));
+    for item in items {
+        let name = shown(&item.name);
+        let line = match &item.state {
+            StartState::Loaded => format!("mod: {name}: loaded"),
+            StartState::NotLoaded(why) => format!("mod: {name}: not loaded: {}", clean_reason(why)),
+            StartState::SwitchedOff => format!("mod: {name}: switched off"),
+            StartState::HandedToVise => format!("mod: {name}: handed to VISE, which does not say"),
+        };
+        lines.push(line);
+    }
+    lines
+}
+
+/// Packages in `VISE\packages` by directory name alone, without opening any file inside them.
+fn vise_packages(folder: &Path) -> Vec<(String, bool)> {
+    if !is_a_folder(folder) {
+        return Vec::new();
+    }
+    let Ok(items) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut all: Vec<(String, bool)> = items
+        .flatten()
+        .filter_map(|item| {
+            let name = item.file_name().into_string().ok()?;
+            if !is_a_folder(&item.path()) {
+                return None;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("removed-") || lower == ".packs" {
+                return None;
+            }
+            if let Some(end) = name.len().checked_sub(OFF.len()).filter(|&end| end > 0 && name.get(end..).is_some_and(|rest| rest.eq_ignore_ascii_case(OFF))) {
+                return Some((name[..end].to_owned(), false));
+            }
+            if let Some(rest) = name.strip_prefix('.') {
+                return (!rest.is_empty()).then(|| (rest.to_owned(), false));
+            }
+            Some((name, true))
+        })
+        .collect();
+    all.sort_by_cached_key(|(name, on)| (name.to_lowercase(), !on));
+    all.dedup_by(|later, first| later.0.to_lowercase() == first.0.to_lowercase());
+    all
+}
+
+/// Logs one fixed-form line for every installed mod in the active folders once loading is through.
+fn report_start(report: &StartReport) {
+    let mut items = Vec::new();
+    if report.plain_on {
+        for (id, on) in &report.plain_listed {
+            let key = shown(id);
+            let state = if !*on {
+                StartState::SwitchedOff
+            } else if let Some((_, why)) = report.plain_failed.iter().find(|(failed, _)| failed == &key) {
+                StartState::NotLoaded(why.clone())
+            } else if report.plain_loaded.contains(&key) {
+                StartState::Loaded
+            } else {
+                StartState::NotLoaded("did not load".into())
+            };
+            items.push(StartMod { name: id.clone(), state });
+        }
+    }
+    if report.vise_on
+        && let Ok(vise_dir) = vise::folder()
+    {
+        let vise_ok = vise_runs();
+        let vise_why = || match &report.vise_err {
+            Some(why) => format!("VISE did not load: {why}"),
+            None => "VISE did not load".into(),
+        };
+        for entry in list(&vise_dir.join("plugins"), Kind::Plugin) {
+            let state = if !entry.on {
+                StartState::SwitchedOff
+            } else if !vise_ok {
+                StartState::NotLoaded(vise_why())
+            } else if entry.loaded {
+                StartState::Loaded
+            } else {
+                StartState::HandedToVise
+            };
+            items.push(StartMod { name: entry.id, state });
+        }
+        for entry in list(&vise_dir.join("scripts"), Kind::Script) {
+            let state = if !entry.on {
+                StartState::SwitchedOff
+            } else if !vise_ok {
+                StartState::NotLoaded(vise_why())
+            } else {
+                StartState::HandedToVise
+            };
+            items.push(StartMod { name: entry.id, state });
+        }
+        for (name, on) in vise_packages(&vise_dir.join("packages")) {
+            let state = if !on {
+                StartState::SwitchedOff
+            } else if !vise_ok {
+                StartState::NotLoaded(vise_why())
+            } else {
+                StartState::HandedToVise
+            };
+            items.push(StartMod { name, state });
+        }
+    }
+    // (None that fits and none that does not: there are no textures of mods.)
+    if let Some(found) = crate::system::mod_textures::found().filter(|found| found.replaced + found.not > 0) {
+        let state = if found.replaced > 0 {
+            StartState::Loaded
+        } else {
+            StartState::NotLoaded(format!("{} files did not fit", found.not))
+        };
+        items.push(StartMod { name: "textures".into(), state });
+    } else {
+        match vise::textures_are() {
+            vise::Textures::Come => items.push(StartMod { name: "textures".into(), state: StartState::HandedToVise }),
+            vise::Textures::Old => items.push(StartMod { name: "textures".into(), state: StartState::NotLoaded("vise-textures.asi is older than VISE 1.0".into()) }),
+            vise::Textures::None => {}
+        }
+    }
+    for line in start_lines(&items, report.plain_on, report.vise_on) {
+        tracing::info!("{line}");
+    }
 }
 
 /// Has the textures of mods stand in place of the game's: from `mods` and the folders in it while plain mods are on, from `mods\textures` in VISE's folder
@@ -1338,5 +1526,44 @@ mod tests {
         let small = |files: usize| is_small(&folder.0.join("src/Menu"), &mut { files }, &mut 0);
         // (Two files and a folder.)
         assert_eq!([0, MAX_COMPANION_FILES - 3, MAX_COMPANION_FILES - 2].map(small), [true, true, false]);
+    }
+
+    #[test]
+    fn start_lines_format_every_mod_outcome() {
+        assert_eq!(start_lines(&[], true, false), vec!["mods: this start: 0 installed; plain mods on, VISE off"]);
+        let items = [
+            StartMod { name: "Trainer.asi".into(), state: StartState::Loaded },
+            StartMod { name: "Broken.dll".into(), state: StartState::NotLoaded("not a library\nline2".into()) },
+            StartMod { name: "Old.dll".into(), state: StartState::SwitchedOff },
+            StartMod { name: "DriveHUD.luau".into(), state: StartState::HandedToVise },
+            StartMod { name: "kziox-real".into(), state: StartState::HandedToVise },
+            StartMod { name: "textures".into(), state: StartState::Loaded },
+        ];
+        assert_eq!(
+            start_lines(&items, true, true),
+            vec![
+                "mods: this start: 6 installed; plain mods on, VISE on",
+                "mod: Trainer.asi: loaded",
+                "mod: Broken.dll: not loaded: not a library line2",
+                "mod: Old.dll: switched off",
+                "mod: DriveHUD.luau: handed to VISE, which does not say",
+                "mod: kziox-real: handed to VISE, which does not say",
+                "mod: textures: loaded",
+            ]
+        );
+    }
+
+    #[test]
+    fn vise_packages_lists_active_and_switched_off_folders_only() {
+        let folder = Folder::new("vise-packages");
+        let pkgs = folder.0.join("packages");
+        for dir in ["car", "car.off", "old.off", ".hidden", ".packs", "removed-2027-01-01", "\u{6c7d}\u{8f66}"] {
+            std::fs::create_dir_all(pkgs.join(dir)).unwrap();
+        }
+        folder.put("packages/readme.txt", b"x");
+        assert_eq!(
+            vise_packages(&pkgs),
+            vec![("car".into(), true), ("hidden".into(), false), ("old".into(), false), ("\u{6c7d}\u{8f66}".into(), true)]
+        );
     }
 }

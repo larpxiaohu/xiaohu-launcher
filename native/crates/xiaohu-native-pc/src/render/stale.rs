@@ -10,6 +10,8 @@
 //! When there is not enough of the card's memory for everybody, Windows puts away what counts least, and what was ever drawn into counts more than all the
 //! rest by itself: so the textures of the files went, which the picture is made of, and the forgotten ones stayed. What is surely over with counts least
 //! instead. Nothing of it is lost, and it counts as before from the moment something is done with it again.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -39,6 +41,23 @@ const FEW: usize = 16;
 pub(super) fn idle_targets_beside() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_IDLE_TARGETS_BESIDE"))
+}
+
+/// `XIAOHU_NATIVE_STALE_SWEEP=1` (off by default): computes [`over_with`] and [`written_over_all`] in O(N log N)
+/// via a descending-frame merged-interval sweep instead of O(N^2) pairwise scans.
+pub(super) fn fast_sweep() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::FAST_SWEEP_OVERRIDE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_STALE_SWEEP");
+        if on {
+            tracing::info!("PC renderer: stale target overlap checks use interval sweep (XIAOHU_NATIVE_STALE_SWEEP=1)");
+        }
+        on
+    })
 }
 
 /// Frames since the start.
@@ -159,6 +178,14 @@ pub(super) struct Lies {
 ///
 /// All others may be read without being written: maps of shadows and of the world are.
 pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
+    if fast_sweep() {
+        over_with_sweep(all, now)
+    } else {
+        over_with_naive(all, now)
+    }
+}
+
+fn over_with_naive(all: &[Lies], now: u32) -> Vec<bool> {
     let mut sizes: Vec<([u64; 2], usize)> = Vec::new();
     for l in all.iter().filter(|l| l.size[0] >= WIDE && l.size[0] != l.size[1] && now.saturating_sub(l.last) < LATELY) {
         match sizes.iter_mut().find(|(size, _)| *size == rounded(l.size)) {
@@ -176,6 +203,129 @@ pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
 pub(super) fn written_over(l: &Lies, all: &[Lies]) -> bool {
     let known = |l: &Lies| l.at != 0 && l.bytes != 0;
     known(l) && all.iter().any(|o| known(o) && o.last > l.last && o.at < l.at.saturating_add(l.bytes) && l.at < o.at.saturating_add(o.bytes))
+}
+
+/// Whether others of `all` were written in every byte of this one's memory since it was written itself. ([`written_over`] is content with one byte: of a large
+/// texture or an array the rest can stand there still, and be read.)
+pub(super) fn written_over_whole(l: &Lies, all: &[Lies]) -> bool {
+    let end = l.at.saturating_add(l.bytes);
+    let mut later: Vec<[u64; 2]> = all.iter().filter(|o| o.last > l.last && o.at != 0 && o.bytes != 0).map(|o| [o.at, o.at.saturating_add(o.bytes)]).collect();
+    later.retain(|[from, to]| *from < end && l.at < *to);
+    later.sort_unstable();
+    let mut upto = l.at;
+    for [from, to] in later {
+        if from > upto {
+            return false;
+        }
+        upto = upto.max(to);
+    }
+    l.at != 0 && l.bytes != 0 && upto >= end
+}
+
+/// Batch version of [`written_over`] (`whole == false`) or [`written_over_whole`] (`whole == true`) for every entry of `all`, in the same order.
+pub(super) fn written_over_all(all: &[Lies], whole: bool) -> Vec<bool> {
+    if fast_sweep() {
+        written_over_sweep(all, whole)
+    } else if whole {
+        all.iter().map(|l| written_over_whole(l, all)).collect()
+    } else {
+        all.iter().map(|l| written_over(l, all)).collect()
+    }
+}
+
+/// Inserts half-open `[start, end)` into a disjoint interval map.
+/// When `merge_touching` is false, adjacent `[a, b)` and `[b, c)` stay separate so zero-byte point queries match pairwise `<` checks.
+fn insert_interval(map: &mut BTreeMap<u64, u64>, mut start: u64, mut end: u64, merge_touching: bool) {
+    if start >= end {
+        return;
+    }
+    if let Some((&ps, &pe)) = map.range(..=start).next_back()
+        && if merge_touching { pe >= start } else { pe > start }
+    {
+        start = ps;
+        end = end.max(pe);
+    }
+    let covered: Vec<(u64, u64)> = if merge_touching {
+        map.range(start..=end).map(|(&s, &e)| (s, e)).collect()
+    } else {
+        map.range(start..end).map(|(&s, &e)| (s, e)).collect()
+    };
+    for (s, e) in covered {
+        end = end.max(e);
+        map.remove(&s);
+    }
+    map.insert(start, end);
+}
+
+fn over_with_sweep(all: &[Lies], now: u32) -> Vec<bool> {
+    let mut sizes: HashMap<[u64; 2], usize> = HashMap::new();
+    for l in all.iter().filter(|l| l.size[0] >= WIDE && l.size[0] != l.size[1] && now.saturating_sub(l.last) < LATELY) {
+        *sizes.entry(rounded(l.size)).or_insert(0) += 1;
+    }
+    let picture = |l: &Lies| l.size[0] != l.size[1] && sizes.get(&rounded(l.size)).is_some_and(|&n| n >= PICTURES);
+    let mut out = vec![false; all.len()];
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_unstable_by_key(|&i| std::cmp::Reverse(all[i].last));
+    let mut map: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut zeros: BTreeSet<u64> = BTreeSet::new();
+    for group in order.chunk_by(|&a, &b| all[a].last == all[b].last) {
+        for &i in group {
+            let l = &all[i];
+            if now.saturating_sub(l.last) >= OLD_PICTURE && picture(l) {
+                out[i] = true;
+            } else if is_old(l.last, now) && l.at != 0 {
+                let end = l.at.saturating_add(l.bytes);
+                out[i] = if l.bytes == 0 {
+                    map.range(..l.at).next_back().is_some_and(|(_, &e)| e > l.at)
+                } else if end <= l.at {
+                    false
+                } else {
+                    map.range(..end).next_back().is_some_and(|(_, &e)| e > l.at)
+                        || (l.at.saturating_add(1) < end && zeros.range((Bound::Excluded(l.at), Bound::Excluded(end))).next().is_some())
+                };
+            }
+        }
+        for &i in group {
+            let l = &all[i];
+            if l.at == 0 {
+                continue;
+            }
+            if l.bytes == 0 {
+                zeros.insert(l.at);
+            } else {
+                insert_interval(&mut map, l.at, l.at.saturating_add(l.bytes), false);
+            }
+        }
+    }
+    out
+}
+
+fn written_over_sweep(all: &[Lies], whole: bool) -> Vec<bool> {
+    let mut out = vec![false; all.len()];
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_unstable_by_key(|&i| std::cmp::Reverse(all[i].last));
+    let mut map: BTreeMap<u64, u64> = BTreeMap::new();
+    for group in order.chunk_by(|&a, &b| all[a].last == all[b].last) {
+        for &i in group {
+            let l = &all[i];
+            if l.at == 0 || l.bytes == 0 {
+                continue;
+            }
+            let end = l.at.saturating_add(l.bytes);
+            out[i] = if whole {
+                end == l.at || map.range(..=l.at).next_back().is_some_and(|(_, &e)| e >= end)
+            } else {
+                map.range(..end).next_back().is_some_and(|(_, &e)| e > l.at)
+            };
+        }
+        for &i in group {
+            let l = &all[i];
+            if l.at != 0 && l.bytes != 0 {
+                insert_interval(&mut map, l.at, l.at.saturating_add(l.bytes), true);
+            }
+        }
+    }
+    out
 }
 
 /// Of which of these nothing at all is left on the console: every page behind it was written by another since. `pages`: the numbers of the pages behind one, if
@@ -408,6 +558,23 @@ mod tests {
     }
 
     #[test]
+    fn what_others_were_written_into_in_part_is_not_written_over_whole() {
+        const MIB: u64 = 1 << 20;
+        let at = |at: u64, bytes: u64, last: u32| Lies { at, bytes, size: [1024, 1024], last };
+        let one = at(0x1000_0000, 4 * MIB, 100);
+        // One page of it, for which the other rule gives all of it up.
+        let page = at(0x1000_0000 + 4 * MIB - 0x1_0000, MIB, 101);
+        assert!(written_over(&one, &[one, page]) && !written_over_whole(&one, &[one, page]));
+        // Two together, whatever their order, but for a hole between them.
+        let [first, second] = [at(0x1000_0000 - MIB, 3 * MIB, 105), at(0x1000_0000 + 2 * MIB, 3 * MIB, 101)];
+        assert!(written_over_whole(&one, &[second, one, first]));
+        assert!(!written_over_whole(&one, &[at(0x1000_0000 + 2 * MIB + 0x1_0000, 3 * MIB, 101), one, first]));
+        // Written before it, or nobody knows where or how large.
+        assert!(!written_over_whole(&one, &[one, at(0x1000_0000, 4 * MIB, 100), at(0, u64::MAX, 101)]));
+        assert!(!written_over_whole(&at(0, 4 * MIB, 1), &[at(0x1000_0000, 4 * MIB, 101)]) && !written_over_whole(&at(0x1000_0000, 0, 1), &[one]));
+    }
+
+    #[test]
     fn a_target_is_buried_when_others_were_written_on_all_of_its_pages() {
         let at = |at: u64, last: u32| Lies { at, bytes: 4, size: [1024, 1024], last };
         // (Each at an address of its own; the pages say who lies over whom.)
@@ -433,5 +600,75 @@ mod tests {
         assert_eq!((buried(&two, 101, pages)[0], buried(&two, 102, pages)[0]), (true, false));
         // Nobody knows its pages, its address or its size.
         assert_eq!(of(&[at(7, 1), at(0, 1), Lies { bytes: 0, ..at(1, 1) }, at(1, 9)]), [false; 4]);
+    }
+
+    thread_local! {
+        pub(super) static FAST_SWEEP_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn sweep_matches_naive_on_thousands_of_rows() {
+        if std::env::var_os("XIAOHU_NATIVE_STALE_SWEEP").is_none() {
+            assert!(!fast_sweep());
+        }
+        let now = 20 * OLD;
+        let mut seed: u64 = 0x51a7_e501_2345_6789;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let sizes: [[u64; 2]; 6] = [[2560, 1440], [2560, 1448], [1920, 1080], [1024, 1024], [512, 512], [64, 32]];
+        let mut rows: Vec<Lies> = Vec::with_capacity(3_020);
+        // Edge cases: touching intervals, zero-byte probes, unknown addresses, u64::MAX saturation, equal frames.
+        rows.extend([
+            Lies { at: 0x1000, bytes: 0x1000, size: [1024, 1024], last: now - OLD },
+            Lies { at: 0x2000, bytes: 0x1000, size: [1024, 1024], last: now - OLD },
+            Lies { at: 0x2000, bytes: 0, size: [1024, 1024], last: now - 2 * OLD },
+            Lies { at: 0x1800, bytes: 0, size: [1024, 1024], last: now - 2 * OLD },
+            Lies { at: 0x1400, bytes: 0x1000, size: [1024, 1024], last: now - 3 * OLD },
+            Lies { at: 0x1800, bytes: 0, size: [1024, 1024], last: now - 5 },
+            Lies { at: 0, bytes: 0x4000, size: [2560, 1440], last: now - OLD_PICTURE },
+            Lies { at: u64::MAX, bytes: 64, size: [1024, 1024], last: now - 2 * OLD },
+            Lies { at: u64::MAX - 16, bytes: 64, size: [1024, 1024], last: now - 2 * OLD },
+            Lies { at: u64::MAX - 32, bytes: 64, size: [1024, 1024], last: now - 10 },
+        ]);
+        for i in 0..3_000usize {
+            let r0 = next();
+            let r1 = next();
+            let at = if r0 % 19 == 0 { 0 } else { 0x1000_0000 + ((r0 >> 8) % 256) * 0x1_0000 };
+            let bytes = if r1 % 23 == 0 { 0 } else { (1 + ((r1 >> 8) % 16)) * 0x1_0000 };
+            let size = sizes[(r0 as usize >> 24) % sizes.len()];
+            let ago = match i % 5 {
+                0 => (r1 as u32) % LATELY,
+                1 => OLD_PICTURE + ((r1 as u32) % OLD),
+                2 => OLD + ((r1 as u32) % (4 * OLD)),
+                3 => 3 * OLD + ((r1 as u32) % 32),
+                _ => (r1 as u32) % (6 * OLD),
+            };
+            rows.push(Lies { at, bytes, size, last: now.saturating_sub(ago) });
+        }
+        let old_over = over_with_naive(&rows, now);
+        let new_over = over_with_sweep(&rows, now);
+        assert_eq!(new_over, old_over);
+        let old_written: Vec<bool> = rows.iter().map(|l| written_over(l, &rows)).collect();
+        let new_written = written_over_sweep(&rows, false);
+        assert_eq!(new_written, old_written);
+        let old_whole: Vec<bool> = rows.iter().map(|l| written_over_whole(l, &rows)).collect();
+        let new_whole = written_over_sweep(&rows, true);
+        assert_eq!(new_whole, old_whole);
+        assert!(new_over.contains(&true) && new_over.contains(&false));
+        assert!(new_written.contains(&true) && new_written.contains(&false));
+        assert!(new_whole.contains(&true) && new_whole.contains(&false));
+        let prev = FAST_SWEEP_OVERRIDE.replace(Some(false));
+        assert_eq!(over_with(&rows, now), old_over);
+        assert_eq!(written_over_all(&rows, false), old_written);
+        assert_eq!(written_over_all(&rows, true), old_whole);
+        FAST_SWEEP_OVERRIDE.set(Some(true));
+        assert_eq!(over_with(&rows, now), old_over);
+        assert_eq!(written_over_all(&rows, false), old_written);
+        assert_eq!(written_over_all(&rows, true), old_whole);
+        FAST_SWEEP_OVERRIDE.set(prev);
     }
 }

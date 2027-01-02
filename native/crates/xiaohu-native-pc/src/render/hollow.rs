@@ -47,15 +47,31 @@ const GROUP: [(usize, u64, bool); 15] = [
     (83, OF_THE_PICTURE, true),
 ];
 
+/// Whether it comes by itself where `XIAOHU_NATIVE_RAYLESS_LEAN` counts, which has what would read these buffers rest. **Not yet**: no run has shown it.
+const WITH_LEAN: bool = false;
+
+/// `said`: whether somebody said a word of this switch's own, and which; it goes first. `lean`: that one counts in this run.
+fn asked(said: Option<bool>, with_lean: bool, lean: impl FnOnce() -> bool) -> bool {
+    said.unwrap_or_else(|| with_lean && lean())
+}
+
 /// Whether the switch is on and there are no rays in this run.
 pub(super) fn small() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| xiaohu_native_core::switch::on(SWITCH) && !super::light::rays())
+    *ON.get_or_init(|| {
+        let said = std::env::var_os(SWITCH).is_some_and(|v| !v.is_empty()).then(|| xiaohu_native_core::switch::on(SWITCH));
+        !super::light::rays() && asked(said, WITH_LEAN, crate::engine::parts::lean_without_rays)
+    })
 }
 
-/// Whether what would read them rests for all of the run: then it is known that nobody does.
+/// Whether what would read them rests for all of the run, on a card where unmapping live tiles is proven: then it is known that nobody reads them and
+/// returning their tiles will not lose the card.
 pub(super) fn wanted() -> bool {
-    small() && HITS_REST.wanted() && !HITS_REST.turns()
+    wanted_for(small(), HITS_REST.wanted(), HITS_REST.turns(), super::card::is_nvidias())
+}
+
+fn wanted_for(small: bool, hits_rest: bool, turns: bool, nvidia: bool) -> bool {
+    small && hits_rest && !turns && nvidia
 }
 
 /// The buffers only hits need, if the one of `object`, `len` bytes long, is the last of the group to come. `is`: the address and the length of the buffer an
@@ -77,6 +93,12 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn a_word_of_its_own_goes_before_what_comes_with_the_lean_parts() {
+        assert!(asked(Some(true), false, || false) && !asked(Some(false), true, || true));
+        assert!(asked(None, true, || true) && !asked(None, true, || false) && !asked(None, false, || true));
+    }
 
     #[test]
     fn the_lengths_are_those_of_the_recordings() {
@@ -108,5 +130,14 @@ mod tests {
             assert!(of(&some, if gone == 0 { 1 } else { 0 }).is_none(), "{gone}");
         }
         assert!(group(first, 4096, |_| unreachable!("a length of none of them")).is_none());
+    }
+
+    #[test]
+    fn hollowing_requires_nvidia_and_steady_hits_rest() {
+        assert!(wanted_for(true, true, false, true));
+        assert!(!wanted_for(false, true, false, true));
+        assert!(!wanted_for(true, false, false, true));
+        assert!(!wanted_for(true, true, true, true));
+        assert!(!wanted_for(true, true, false, false));
     }
 }

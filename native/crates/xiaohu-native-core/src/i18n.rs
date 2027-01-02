@@ -191,6 +191,72 @@ fn format_template(mut message: &str, args: &[&dyn Display]) -> String {
     out
 }
 
+/// The keys of sentences that the program puts together in English, for its log as well: [`said`] finds them by their English words.
+const SAID: &str = "said.";
+
+fn sentences(of: &'static Catalog) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let from = of.messages.partition_point(|(key, _)| *key < SAID);
+    of.messages[from..].iter().copied().take_while(|(key, _)| key.starts_with(SAID))
+}
+
+/// A finished English text in the language shown, line by line. What no sentence of the language files fits stays as it is, and so does what stands in a
+/// sentence's places unless that is a sentence of its own.
+pub fn said(text: &str) -> String {
+    said_in(current_catalog(), text)
+}
+
+/// The same for a text without places for anything: a whole sentence, or the text again.
+pub fn said_whole(text: &'static str) -> &'static str {
+    let shown = current_catalog();
+    sentences(&CATALOGS[ENGLISH]).find(|(_, english)| *english == text).and_then(|(key, _)| shown.message(key)).unwrap_or(text)
+}
+
+fn said_in(shown: &'static Catalog, text: &str) -> String {
+    if std::ptr::eq(shown, &CATALOGS[ENGLISH]) {
+        return text.to_owned();
+    }
+    // (A tab parts a note's plain words from the others.)
+    text.split_inclusive(['\n', '\t']).map(|part| sentence(shown, part, 3)).collect()
+}
+
+fn sentence(shown: &'static Catalog, text: &str, deep: usize) -> String {
+    let plain = text.trim();
+    if plain.is_empty() || deep == 0 {
+        return text.to_owned();
+    }
+    // (Of several that fit the one that says the most itself: "it is not there" before "{0} is not there".)
+    let fits = sentences(&CATALOGS[ENGLISH]).filter_map(|(key, english)| {
+        let places = places_in(english, plain)?;
+        Some((english.len() - "{0}".len() * places.len(), key, places))
+    });
+    let Some((_, key, places)) = fits.max_by_key(|(long, ..)| *long) else { return text.to_owned() };
+    let Some(message) = shown.message(key) else { return text.to_owned() };
+    let places: Vec<String> = places.into_iter().map(|place| sentence(shown, place, deep - 1)).collect();
+    let args: Vec<&dyn Display> = places.iter().map(|place| place as &dyn Display).collect();
+    text.replacen(plain, &format_template(message, &args), 1)
+}
+
+/// What stands in `text` at the places `{0}`, `{1}` ... of `template`, which has them in this order. None: it is another text.
+fn places_in<'a>(template: &str, text: &'a str) -> Option<Vec<&'a str>> {
+    let mut parts = Vec::new();
+    let mut rest = template;
+    for n in 0.. {
+        let Some((before, after)) = rest.split_once(&format!("{{{n}}}")) else { break };
+        parts.push(before);
+        rest = after;
+    }
+    let Some((first, others)) = parts.split_first() else { return (template == text).then(Vec::new) };
+    let mut left = text.strip_prefix(*first)?.strip_suffix(rest)?;
+    let mut places = Vec::new();
+    for part in others {
+        let (place, after) = left.split_once(*part)?;
+        places.push(place);
+        left = after;
+    }
+    places.push(left);
+    Some(places)
+}
+
 pub fn format(key: &str, args: &[&dyn Display]) -> String {
     format_template(text(key), args)
 }
@@ -270,6 +336,37 @@ mod tests {
         assert_eq!(tag(select_index(None, None, ["cs-CZ", "en-US"])), "cs");
         // An unknown explicit tag falls back to English rather than picking a different language.
         assert_eq!(tag(select_index(Some("xx-YY"), Some("zh-CN"), ["zh-CN"])), "en");
+    }
+
+    #[test]
+    fn a_finished_sentence_is_taken_apart() {
+        assert_eq!(places_in("Off: {0}.", "Off: no card."), Some(vec!["no card"]));
+        assert_eq!(places_in("{0} ({1})", "It rests (why)"), Some(vec!["It rests", "why"]));
+        assert_eq!(places_in("At most {0} frames, {1} with them", "At most 48 frames, 96 with them"), Some(vec!["48", "96"]));
+        assert_eq!((places_in("Back", "Back"), places_in("Back", "Back.")), (Some(vec![]), None));
+        // (The end may not be taken out of the beginning.)
+        assert_eq!(places_in("on{0}on", "on"), None);
+    }
+
+    /// Each sentence comes back whole in every language with what stood in its places, and no two are the same in English.
+    #[test]
+    fn what_the_program_says_is_said_in_every_language() {
+        let english: Vec<_> = sentences(&CATALOGS[ENGLISH]).collect();
+        let different: BTreeSet<_> = english.iter().map(|(_, text)| text).collect();
+        assert_eq!(different.len(), english.len());
+        for shown in CATALOGS.iter().filter(|shown| shown.tag != "en") {
+            assert_eq!(sentences(shown).count(), english.len(), "{}", shown.tag);
+            for (key, template) in &english {
+                let marks: Vec<String> = (0..placeholders(template).len()).map(|n| format!("<{n}>")).collect();
+                let args: Vec<&dyn Display> = marks.iter().map(|mark| mark as &dyn Display).collect();
+                let says = said_in(shown, &format_template(template, &args));
+                assert_eq!(says, format_template(shown.message(key).unwrap(), &args), "{}: {key}", shown.tag);
+                assert!(marks.iter().all(|mark| says.contains(mark.as_str())), "{}: {key}: {says}", shown.tag);
+            }
+        }
+        // English stays as it is, and so does what nobody knows.
+        assert_eq!(said_in(&CATALOGS[ENGLISH], "Off: x."), "Off: x.");
+        assert_eq!(said_in(&CATALOGS[find_index("de").unwrap()], "!\tno such sentence\nat all"), "!\tno such sentence\nat all");
     }
 
     #[test]

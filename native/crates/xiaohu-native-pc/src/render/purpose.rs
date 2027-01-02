@@ -245,10 +245,12 @@ pub(super) fn post_draw_rests(title: &str, phase: Option<u32>) -> bool {
 }
 
 /// Whether a compute dispatch in phase 36 (`sky and environment prepass`) or phase 18 (`reflection map`) is an explicitly named sky/cloud/atmosphere
-/// prepass shader: which of them may rest says `engine/sky_rest.rs`. Excludes skinning, culling, GI probes, unnamed shaders, and phase 11
-/// (`scene, water`, handled by `FOG_REST`).
+/// prepass shader: which of them may rest says `engine/sky_rest.rs`. Excludes skinning, culling, GI probes, unnamed shaders, phase 11
+/// (`scene, water`, handled by `FOG_REST`), and the 3D wind-field shaders that run in phase 36 when the second queue is off.
 pub(super) fn is_of_the_sky(title: &str, phase: Option<u32>) -> bool {
-    matches!(phase, Some(18 | 36)) && of_program(title) == AIR
+    matches!(phase, Some(18 | 36))
+        && of_program(title) == AIR
+        && !has_any(title, &["WindField", "GlobalWind", "BoundaryIndirection"])
 }
 
 fn has_any(name: &str, words: &[&str]) -> bool {
@@ -460,6 +462,10 @@ mod tests {
         assert!(!is_of_the_sky("CS_InterpolateStrands", Some(36)));
         assert!(!is_of_the_sky("CS_BatchCullMeshlets", Some(36)));
         assert!(!is_of_the_sky("CS_ScreenProbes_TemporalResolve", Some(18)));
+        assert!(!is_of_the_sky("CS_ApplyAeroWakesToWindField", Some(36)));
+        assert!(!is_of_the_sky("CS_GenerateBoundaryIndirectionPerCell", Some(36)));
+        assert!(!is_of_the_sky("CS_CopyLatestWindFieldForRenderingWithSmooth", Some(36)));
+        assert!(!is_of_the_sky("CS_UpdateGlobalWind", Some(36)));
         assert!(!is_of_the_sky("", Some(36)));
     }
 }

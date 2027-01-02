@@ -782,6 +782,17 @@ fn a_change_of_kind_is_learnt_once() {
     assert_eq!((changes.learn([0, 99]), changes.learn([0, 6]), changes.has([0, 0])), (None, Some(false), true));
 }
 
+/// Changes of kind known to have a batch end between them are ended from the start and leave room for six more.
+#[test]
+fn known_batch_changes_are_ended_from_the_start() {
+    let changes = hooks::Changes::with_known([[0x58, 0x62], [0x31, 0x32]]);
+    assert!(changes.has([0x58, 0x62]) && changes.has([0x31, 0x32]) && !changes.has([0x62, 0x58]));
+    assert_eq!(changes.learn([0x58, 0x62]), Some(false));
+    assert!((0..6).all(|to| changes.learn([1, to]) == Some(true)));
+    assert_eq!(changes.learn([1, 99]), None);
+    assert!(hooks::ends_at([0x58, 0x62]) && hooks::ends_at([0x31, 0x32]));
+}
+
 /// With the title's compute on queues of its own ours end at both places, unless they are to go on; at no other place is it asked.
 #[test]
 fn a_list_goes_on_where_the_engine_only_sorts_its_own() {

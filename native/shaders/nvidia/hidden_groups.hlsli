@@ -211,12 +211,33 @@ bool Behind(Texture2D<float4> pyramid, uint2 a, uint2 b, uint level, float near)
     return true;
 }
 
+#ifdef XIAOHU_READS_TOGETHER
+/// Radius tested against the depth pyramid. Batched foliage (`BATCH=1`) bends with wind outside its rest-pose
+/// bounding sphere, so inflate it slightly to stop swaying leaves from blinking at roof and wall edges.
+float TestRadius(float r)
+{
+#if BATCH
+    return mad(r, 1.05, 0.25);
+#else
+    return r * 1.0001;
+#endif
+}
+#endif
+
 /// Ours: the sphere's own outline and its own nearest depth.
 bool SphereSeen(Cull k, Texture2D<float4> pyramid, float3 c, float r)
 {
+#ifdef XIAOHU_READS_TOGETHER
+    if (!(r > 0.0)) return true;
+    r = TestRadius(r);
+    const float w = dot(k.clip[3].xyz, c) + k.clip[3].w, s = r * length(k.clip[3].xyz);
+    if (!(w > s * 1.001)) return true;
+#else
+    // (As 4.3.1 has it, to the letter: the packs players have are made of this, and their number stays.)
     r *= 1.0001;
     const float w = dot(k.clip[3].xyz, c) + k.clip[3].w, s = r * length(k.clip[3].xyz);
     if (!(w > s * 1.001) || !(r > 0.0)) return true;
+#endif
     const float inside = (w - s) * (w + s);
     const float near = Outline(k.clip[2], k.clip[3], c, r, w, inside).y * 1.00001;
     if (!(near < 1.0) || !(near > 0.0)) return true;
@@ -241,6 +262,152 @@ bool SphereSeen(Cull k, Texture2D<float4> pyramid, float3 c, float r)
     // At most 4 by 4 texels said it may be seen; at most 8 by 8 are asked again.
     return level == 0 || !Behind(pyramid, a, b, level - 1, near);
 }
+
+#ifdef XIAOHU_READS_TOGETHER
+// ---------------------------------------------------------------------------
+// The same two tests with their reads asked for together. CubeSeen and SphereSeen above read one place, look at it and read the next: up to 16, 16 and 64
+// in a row, each waited for. Here 16 places are named before any is waited for: both tests' first 16 in one go, and the finer 64 in four, each of which
+// lies over the whole rectangle, so that most of what is in sight ends at the first. At most five waits for 96, and the same answer: the same places of
+// the same levels are compared with the same depths. Where a rectangle is smaller than 4 by 4, its last places are read again, which changes nothing.
+//
+// (Gathers of four would need a view for each level: they read the finest of a view alone, and the title's view has all of them.)
+
+/// The bit of dword 0 that asks for this way of reading. Without it the program does as before, so the two can take turns in a run.
+static const uint TOGETHER = 4u;
+
+/// Whether the sphere's projected width and height in render pixels of a non-square main view are both under `min_px`.
+/// Never culls near/behind the eye, NaN/Inf, orthographic matrices (`s <= 0`), small views (< 512 px), or square shadow/reflection views.
+bool TooSmall(Cull k, float3 c, float r, float min_px)
+{
+    if (!(min_px > 0.0) || !all(k.size >= 512.0) || !all(k.size <= 16384.0) || !(abs(k.size.x - k.size.y) >= 1.0)) return false;
+    r *= 1.0001;
+    const float w = dot(k.clip[3].xyz, c) + k.clip[3].w, s = r * length(k.clip[3].xyz);
+    if (!(w > s * 1.001) || !(s > 0.0) || !(r > 0.0)) return false;
+    const float inside = (w - s) * (w + s);
+    const float near = Outline(k.clip[2], k.clip[3], c, r, w, inside).y * 1.00001;
+    if (!(near < 1.0) || !(near > 0.0)) return false;
+    const float2 xs = Outline(k.clip[0], k.clip[3], c, r, w, inside), ys = Outline(k.clip[1], k.clip[3], c, r, w, inside);
+    const float2 extent = float2(xs.y - xs.x, ys.y - ys.x) * (0.5 * k.size);
+    return extent.x < min_px && extent.y < min_px && extent.x >= 0.0 && extent.y >= 0.0;
+}
+
+/// At most 4 by 4 texels of a level.
+struct Places
+{
+    int2 from, last;    // the last one is one of them
+    int level;
+    bool any_;          // else there are none, and what is read for it means nothing
+};
+
+/// The n-th of 16 places, `apart` texels from one to the next.
+int3 PlaceOf(Places p, uint n, int apart, int2 first)
+{
+    return int3(min(p.from + first + apart * int2(n & 3, n >> 2), p.last), p.level);
+}
+
+/// What CubeSeen compares: the nearest depth of the cube in `near`, and the places. False: the cube is in sight without a look.
+bool CubePlaces(Cull k, float3 c, float r, uint levels, out float near, out Places p)
+{
+    p.from = 0; p.last = 0; p.level = 0; p.any_ = false;
+    float3 lo = float3(1, 1, 0), hi = float3(-1, -1, -1);
+    [unroll] for (uint i = 0; i < 8; i++)
+    {
+        const float4 at = float4(c + r * float3((i & 1) ? 1 : -1, (i & 2) ? 1 : -1, (i & 4) ? 1 : -1), 1);
+        const float w = dot(k.clip[3], at), z = dot(k.clip[2], at), o = 1.0 / w;
+        const float2 xy = float2(dot(k.clip[0], at), dot(k.clip[1], at)) * o;
+        lo.xy = min(lo.xy, xy); hi.xy = max(hi.xy, xy);
+        hi.z = max(hi.z, z <= w ? z * o : 1.0);
+    }
+    near = hi.z;
+    if (!(1.0 > hi.z)) return false;
+    const float2 full = exp2(floor(log2(k.size * 0.5)));
+    const float2 a = floor(full * float2(0.5 * lo.x + 0.5, -0.5 * hi.y + 0.5));
+    const float2 b = ceil(full * float2(0.5 * hi.x + 0.5, -0.5 * lo.y + 0.5));
+    const float level = max(0.0, ceil(log2(max(b.x - a.x, b.y - a.y))) - 1.0);
+    float l = max(0.0, level - 1.0);
+    int2 from = int2(floor(a * exp2(-l))), n = int2(ceil(b * exp2(-l))) - from;
+    if (n.x > 4 || n.y > 4)
+    {
+        l = level;
+        from = int2(floor(a * exp2(-l))); n = int2(ceil(b * exp2(-l))) - from;
+    }
+    n = min(n, 4);
+    p.any_ = all(n > 0);
+    p.from = from;
+    p.last = p.any_ ? from + n - 1 : from;
+    p.level = min(int(l), int(max(levels, 1u)) - 1);
+    return true;
+}
+
+/// What SphereSeen compares: the sphere's nearest depth in `near`, and the places of the coarser look and of the finer one (none where the coarser is the
+/// finest level). False: the sphere is in sight without a look.
+bool SpherePlaces(Cull k, float3 c, float r, uint levels, out float near, out Places coarse, out Places fine)
+{
+    near = 0;
+    coarse.from = 0; coarse.last = 0; coarse.level = 0; coarse.any_ = false;
+    fine = coarse;
+    if (!(r > 0.0)) return false;
+    r = TestRadius(r);
+    const float w = dot(k.clip[3].xyz, c) + k.clip[3].w, s = r * length(k.clip[3].xyz);
+    if (!(w > s * 1.001)) return false;
+    const float inside = (w - s) * (w + s);
+    near = Outline(k.clip[2], k.clip[3], c, r, w, inside).y * 1.00001;
+    if (!(near < 1.0) || !(near > 0.0)) return false;
+    const float2 xs = Outline(k.clip[0], k.clip[3], c, r, w, inside), ys = Outline(k.clip[1], k.clip[3], c, r, w, inside);
+    const float2 lo = float2(0.5 * xs.x + 0.5, 0.5 - 0.5 * ys.y) * k.size - 0.51;
+    const float2 hi = float2(0.5 * xs.y + 0.5, 0.5 - 0.5 * ys.x) * k.size + 0.51;
+    if (!all(hi > 0.0) || !all(lo < k.size) || !all(k.size >= 2.0) || !all(k.size <= 16384.0)) return false;
+    const uint2 full = 1u << firstbithigh(uint2(k.size * 0.5));
+    const float2 scale = float2(full) / k.size;
+    const uint2 a = uint2(max(lo, 0.0) * scale), b = min(uint2(hi * scale), full - 1);
+    if (any(a > b)) return false;
+    const uint span = max(b.x - a.x, b.y - a.y);
+    uint level = span <= 3 ? 0 : firstbithigh(span) - 1;
+    if (any((b >> level) - (a >> level) > 3)) level++;
+    if (level >= levels) return false;
+    coarse.from = int2(a >> level); coarse.last = int2(b >> level); coarse.level = int(level); coarse.any_ = true;
+    const uint finer = level == 0 ? 0 : level - 1;
+    fine.from = int2(a >> finer); fine.last = int2(b >> finer); fine.level = int(finer); fine.any_ = level != 0;
+    return true;
+}
+
+/// `CubeSeen(..) && (!closer || SphereSeen(..))`.
+bool SeenTogether(Cull k, Texture2D<float4> pyramid, float3 c, float r, bool closer)
+{
+    uint wide, high, levels, n;
+    pyramid.GetDimensions(0, wide, high, levels);
+    float cube_near, near;
+    Places cube, coarse, fine;
+    const bool cube_asks = CubePlaces(k, c, r, levels, cube_near, cube);
+    bool asks = SpherePlaces(k, c, r, levels, near, coarse, fine);
+    asks = asks && closer;
+
+    float first[16], second[16];
+    [unroll] for (n = 0; n < 16; n++) first[n] = pyramid.Load(PlaceOf(cube, n, 1, 0)).x;
+    [unroll] for (n = 0; n < 16; n++) second[n] = pyramid.Load(PlaceOf(coarse, n, 1, 0)).x;
+    float behind = 1.0;
+    bool shows = false;
+    [unroll] for (n = 0; n < 16; n++)
+    {
+        behind = min(behind, first[n]);
+        shows = shows || !(second[n] > near);
+    }
+    if (!cube.any_) behind = 1.0;
+    if (cube_asks && !(cube_near >= behind)) return false;
+    if (!asks) return true;
+    if (!shows) return false;
+    if (!fine.any_) return true;
+    // At most 8 by 8: every other one of them, from each of the four corners of a square of two.
+    for (uint part = 0; part < 4; part++)
+    {
+        bool here = false;
+        [unroll] for (n = 0; n < 16; n++) first[n] = pyramid.Load(PlaceOf(fine, n, 2, int2(part & 1, part >> 1))).x;
+        [unroll] for (n = 0; n < 16; n++) here = here || !(first[n] > near);
+        if (here) return true;
+    }
+    return false;
+}
+#endif
 
 struct Group { float3 c; float r; bool faced; float3 facing; float spread; };
 
@@ -300,6 +467,8 @@ void Keep(uint counts, uint record, uint places, uint entry, uint first, bool li
     list[min(first + before, 134217727u)] = asfloat(entry).xxxx;
 }
 
+// (A test takes the functions above and has a main of its own.)
+#ifndef XIAOHU_TEST_OF_READS
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
@@ -446,11 +615,22 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         keep = Wanted(k, g, flags);
         if (keep && (flags & 4) != 0)
         {
+#ifdef XIAOHU_READS_TOGETHER
+            const uint small_tenths = (ud[0].x >> 3) & 0x7Fu;
+            [branch] if (small_tenths != 0 && (flags & 8) == 0 && TooSmall(k, g.c, g.r, float(small_tenths) * 0.1)) return;
+#endif
             Texture2D<float4> pyramid = ResourceDescriptorHeap[Held(pyramid_at)];
             // The title's own answer first: never a group more than it keeps.
-            keep = CubeSeen(k, pyramid, g.c, g.r);
-            if (keep && (ud[0].x & CLOSER) != 0) keep = SphereSeen(k, pyramid, g.c, g.r);
+#ifdef XIAOHU_READS_TOGETHER
+            [branch] if ((ud[0].x & TOGETHER) != 0) keep = SeenTogether(k, pyramid, g.c, g.r, (ud[0].x & CLOSER) != 0);
+            else
+#endif
+            {
+                keep = CubeSeen(k, pyramid, g.c, g.r);
+                if (keep && (ud[0].x & CLOSER) != 0) keep = SphereSeen(k, pyramid, g.c, g.r);
+            }
         }
     }
     if (keep) Keep(counts, record, places, entry, first, true);
 }
+#endif

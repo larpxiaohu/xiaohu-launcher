@@ -555,6 +555,21 @@ impl Module {
         reads.map(goes_in).collect()
     }
 
+    /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: whether its row has a mask of `bits` for its last step.
+    #[cfg(test)]
+    pub(super) fn rows_under_mask(&self, handle: V, bits: i64) -> Vec<bool> {
+        let reads = self.insts.iter().filter_map(|inst| {
+            let Op::Call(func, args) = &inst.op else { return None };
+            let reads = self.funcs[*func as usize].name.starts_with("dx.op.cbufferLoadLegacy.") && args.get(1) == Some(&handle);
+            reads.then(|| args[2])
+        });
+        let has_mask = |row: V| {
+            let V::Inst(i) = row else { return false };
+            matches!(self.insts[i as usize].op, Op::Bin(Bin::And, a, b) if [a, b].into_iter().any(|v| self.int_value(v) == Some(bits)))
+        };
+        reads.map(has_mask).collect()
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

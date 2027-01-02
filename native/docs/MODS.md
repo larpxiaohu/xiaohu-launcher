@@ -23,6 +23,8 @@ The first switch you turn on asks about this, and `No` is picked at first.
 
 Both come behind everything of Xiaohu's and before the game's first instruction, VISE first. A mod that cannot be loaded is named in the log and left out;
 the game starts all the same.
+Once loading is through, the log lists every installed mod in the active folders (`mods: this start: <n> installed; plain mods on|off, VISE on|off`, and none of a kind that is off; then one `mod: <name>: ...` line each: `loaded`, `not loaded: <why>`, `switched off`, or `handed to VISE, which does not say`).
+Plain mods and textures brought by Native say whether they loaded; scripts, packages and plugins left to VISE say that VISE has them, because VISE does not report back.
 
 | Setting | What it does |
 | --- | --- |
@@ -79,6 +81,7 @@ it are to choose from and stay out: unpack the pack and add such a folder by its
 Some mods work on the picture after the game has drawn it (F1 > Mods names the file: "hooks the screen's output").
 
 - **Frame generation** then stays on Native's own way, by itself; Streamline and Intel's XeSS are not used for it. Such a mod sees the generated pictures too.
+  The same goes for a `dxgi.dll` beside `nxiaohu.exe` (ReShade goes in so), also with **Load mods** off: Windows loads it all the same.
   **With KZIOX REAL's AI filter keep frame generation off for now**: with both, about every second start of ours ended seconds after the world appeared (RTX 4070).
 - **HDR**: many such mods only know pictures without it, and rest or show wrong colours. If the mod's page does not name HDR, leave HDR off.
 - **DLSS 5 and sharpening** change the picture as well. Use one of the two, the mod or DLSS 5, and set sharpening lower if edges look hard.

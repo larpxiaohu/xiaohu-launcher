@@ -40,6 +40,8 @@ const PRESETS: &[(&str, Preset)] = &[
     ("max", Preset { series_s: false, x_res: "4k", s_res: "720", dlss: "dlaa", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "4", textures: "" }),
     // (Its resolution and DLSS mode go by the card and the screen: `like_a_pro`.)
     (PRO, Preset { series_s: false, x_res: "1440", s_res: "720", dlss: "quality", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "medium" }),
+    // (`Max`'s picture, plus sharper textures, crisp shadows, 16x filtering and finer rays from 10 GB on: `photo_by_memory`.)
+    (PHOTO, Preset { series_s: false, x_res: "4k", s_res: "720", dlss: "dlaa", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "" }),
 ];
 
 /// Off by itself (`settings::Opt::unblurred`), and by every preset, as depth of field is.
@@ -49,6 +51,11 @@ const MOTION_BLUR: &str = "motion_blur";
 /// where the card has the time and the memory for them, fewer where it has not. That console's ray-traced shadows of the sun are left out: the rows for
 /// them are the first that go back after a lost card (`render::crash`). The frame rate, generated pictures and Ray Reconstruction stay as they are.
 const PRO: &str = "pro";
+
+/// The best picture of the row: `Max`'s picture and, from 10 GB on, 16x filtering, sharper textures, crisp shadows and (where rays stay on) finer ray-traced
+/// light, with ultra ray-tracing structures from 20 GB on ([`photo_by_memory`]). Cards under 10 GB get no more than `Max`. Leaves untested engine rows not
+/// set by another preset, beta rows, sharpening, LOD bias and ray-traced local/sun shadows untouched.
+const PHOTO: &str = "photo";
 
 /// What [`PRO`] raises above Series X's own, where rays are on: that console has its light at medium and its reflections at low. (Not at ultra: nobody has
 /// measured that, and light at ultra is said to turn fog outside white.)
@@ -68,6 +75,30 @@ fn finer_than_series_x(sets: &mut Vec<Set>, most: f64) {
     }
     if rays && rig::is_near_a_pro(most) {
         sets.push(Set::Opt(STRUCTURES.0, STRUCTURES.1));
+    }
+}
+
+/// What [`PHOTO`] adds on top of `Max`, by the card's memory (`memory` 0: not known, which counts as the largest):
+/// - under 10 GB: nothing beyond `Max`;
+/// - from 10 GB: 16x filtering, sharper textures and "Crisp shadows";
+/// - where rays are on (the row kept them: `too_small_for_rays` and a Radeon take them away before this): light and reflections at high (`FINER`),
+///   and the structures at ultra (`STRUCTURES`) from 20 GB on.
+/// Untested engine rows not set by another preset, beta rows, sharpening, LOD bias and ray-traced local/sun shadows stay as the player has them.
+fn photo_by_memory(sets: &mut Vec<Set>, memory: u64) {
+    let at_least = |cut: u64| memory == 0 || memory >= cut;
+    if !at_least(CARD_10_GB) {
+        return;
+    }
+    sets.extend([
+        Set::Start("XIAOHU_NATIVE_ANISO", "16"),
+        Set::Opt("sharper_textures", "on"),
+        Set::Start("XIAOHU_NATIVE_CRISP_SHADOWS", "1"),
+    ]);
+    if sets.contains(&Set::Start("XIAOHU_NATIVE_MENU_RT", "hardware")) {
+        sets.extend(FINER.map(|(key, text)| Set::Opt(key, text)));
+        if at_least(CARD_20_GB) {
+            sets.push(Set::Opt(STRUCTURES.0, STRUCTURES.1));
+        }
     }
 }
 
@@ -105,11 +136,15 @@ fn below_16gb(memory: u64) -> bool {
     memory > 0 && memory < CARD_16_GB
 }
 
+/// (A card of 20 GB shows a little less.)
+const CARD_20_GB: u64 = 19 << 30;
+
+/// (A card of 10 GB shows a little less.) The same cut as `engine::crisp_shadows`' ten-gigabyte floor and `whole_textures_by_memory`'s.
+const CARD_10_GB: u64 = 19 << 29;
+
 /// All of 4K's pixels are too many for a card of 16 GB, which gets DLSS Quality for them (an RTX 5080 took 43 ms a frame and needed up to 14.5 of its 15 GB).
 /// From 20 GB on, where the memory is not known, and in a smaller picture the preset's own mode stays.
 fn four_k_by_memory(sets: &mut [Set], memory: u64) {
-    // (A card of 20 GB shows a little less.)
-    const CARD_20_GB: u64 = 19 << 30;
     let pixels = |size: &str| size.split_once('x').and_then(|(w, h)| Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()?));
     let four_k = sets.iter().any(|set| matches!(*set, Set::Opt("resolution", size) if pixels(size) >= Some(3840 * 2160)));
     if !four_k || !(1..CARD_20_GB).contains(&memory) {
@@ -128,8 +163,6 @@ fn quality_for_native(sets: &mut [Set]) {
 
 /// Series X at 2560x1440 with Quality and whole textures needs 7 GB without rays and 8 with them, so from 10 GB on no preset takes a level away there.
 fn whole_textures_by_memory(sets: &mut [Set], memory: u64) {
-    // (A card of 10 GB shows a little less.)
-    const CARD_10_GB: u64 = 19 << 29;
     if memory < CARD_10_GB || !sets.contains(&Set::Console(false)) {
         return;
     }
@@ -203,11 +236,14 @@ impl Preset {
             // (An RX 9060 XT of 16 GB took 30 ms a frame with all of 2560x1440 drawn.)
             quality_for_native(&mut sets);
         }
-        if crate::render::is_a_radeon() || too_small_for_rays(memory) {
+        if crate::render::is_a_radeon() || !crate::render::card_traces() || too_small_for_rays(memory) {
             sets.retain(leaves_rays_alone);
         }
         if let Some(most) = most {
             finer_than_series_x(&mut sets, most);
+        }
+        if name == PHOTO {
+            photo_by_memory(&mut sets, memory);
         }
         sets
     }
@@ -390,19 +426,48 @@ pub(super) fn step_preset(s: &mut State, i: usize, back: bool) {
     let now = current(s, i);
     let to = if back { (now + n - 1) % n } else { (now + 1) % n };
     set_pending(Some(to));
-    let ask = if STARTS[i].values[to].0 == PRO { "look.start.picture_preset.pro_ask" } else { "look.start.picture_preset.ask" };
+    let ask = match STARTS[i].values[to].0 {
+        PRO => "look.start.picture_preset.pro_ask",
+        PHOTO => "look.start.picture_preset.photo_ask",
+        _ => "look.start.picture_preset.ask",
+    };
     s.menu.note = Some(crate::panels::f1::base::core::i18n::text(ask).to_owned());
 }
 
-/// Enter on PRESETS: the preset shown is applied (CUSTOM: nothing changes).
+/// Takes back a start row `var` if it still holds `value` (one the player changed since stays).
+fn clear_start(s: &mut State, var: &'static str, value: &'static str) {
+    if holds(s, &Set::Start(var, value)) != Some(true) {
+        return;
+    }
+    if let Some((row, _)) = start_of(var, value)
+        && !extra::clear(s, row)
+    {
+        if STARTS[row].store == extra::Store::Menu {
+            menu::set_value(s, STARTS[row].key, None);
+        } else {
+            extra::set(s, row, 0);
+        }
+    }
+}
+
+/// Takes back what only [`PHOTO`] raises or turns on, leaving any row the player has changed since.
+fn undo_photo(s: &mut State) {
+    for (key, text) in [("sharper_textures", "on")].into_iter().chain(FINER).chain([STRUCTURES]) {
+        if holds(s, &Set::Opt(key, text)) == Some(true) {
+            apply(s, &Set::Opt(key, "default"));
+        }
+    }
+    for (var, value) in [("XIAOHU_NATIVE_ANISO", "16"), ("XIAOHU_NATIVE_CRISP_SHADOWS", "1")] {
+        clear_start(s, var, value);
+    }
+}
+
+/// Enter on PRESETS: the preset shown is applied (CUSTOM takes back extras of Pro and Photo).
 pub(super) fn apply_preset(s: &mut State, i: usize, at: usize) {
     set_pending(None);
     let Some(&(name, _)) = STARTS[i].values.get(at) else { return };
     let was = STARTS[i].values.get(extra::current(s, i)).map_or("", |(v, _)| *v);
     extra::set(s, i, at);
-    let Some((_, preset)) = PRESETS.iter().find(|(n, _)| *n == name) else {
-        return;
-    };
     if was == PRO && name != PRO {
         // (No other preset names these. One the player has changed since stays.)
         for (key, text) in FINER.into_iter().chain([STRUCTURES]) {
@@ -411,6 +476,13 @@ pub(super) fn apply_preset(s: &mut State, i: usize, at: usize) {
             }
         }
     }
+    if was == PHOTO && name != PHOTO {
+        undo_photo(s);
+    }
+    let Some((_, preset)) = PRESETS.iter().find(|(n, _)| *n == name) else {
+        s.menu.note = None;
+        return;
+    };
     for set in preset.sets(name) {
         apply(s, &set);
     }
@@ -705,7 +777,7 @@ mod tests {
             let mut sets = preset.sets_for(None, false, true);
             let all = sets.len();
             sets.retain(leaves_rays_alone);
-            assert_eq!(all - sets.len(), usize::from(["veryhigh", "max", PRO].contains(name)), "{name}");
+            assert_eq!(all - sets.len(), usize::from(["veryhigh", "max", PRO, PHOTO].contains(name)), "{name}");
         }
     }
 
@@ -743,5 +815,97 @@ mod tests {
         assert_eq!(resolution_of("medium", Some((2560, 1600)), false), "1920x1200");
         assert_eq!(resolution_of("high", Some((2560, 1600)), false), "2560x1600");
         assert_eq!(resolution_of("max", Some((3840, 2400)), false), "3840x2400");
+    }
+
+    /// The sets of `name` for a card of `mib` MiB, as [`Preset::sets`] builds them (no screen).
+    fn preset_sets(name: &str, mib: u64, radeon: bool) -> Vec<Set> {
+        let memory = mib << 20;
+        let mut sets = PRESETS.iter().find(|(n, _)| *n == name).unwrap().1.sets_for(None, false, below_16gb(memory));
+        four_k_by_memory(&mut sets, memory);
+        whole_textures_by_memory(&mut sets, memory);
+        if radeon {
+            quality_for_native(&mut sets);
+        }
+        if radeon || too_small_for_rays(memory) {
+            sets.retain(leaves_rays_alone);
+        }
+        if name == PHOTO {
+            photo_by_memory(&mut sets, memory);
+        }
+        sets
+    }
+
+    #[test]
+    fn photo_adds_only_safe_extras_from_10_gb_on_and_matches_max_below() {
+        use super::super::base::settings::Page;
+        let opt = |sets: &[Set], key: &str| sets.iter().find_map(|set| match *set { Set::Opt(k, text) if k == key => Some(text), _ => None });
+        let start = |sets: &[Set], var: &str| sets.iter().find_map(|set| match *set { Set::Start(v, value) if v == var => Some(value), _ => None });
+        // Under 10 GB (6 GB and 8 GB, NVIDIA or Radeon): no more than Max.
+        for (mib, radeon) in [(6_144, false), (8_188, false), (8_176, true)] {
+            assert_eq!(preset_sets(PHOTO, mib, radeon), preset_sets("max", mib, radeon), "{mib} radeon={radeon}");
+        }
+        // 10 GB: rays still left alone (< 11 GiB), adds 16x filtering, sharper textures and crisp shadows.
+        let ten = preset_sets(PHOTO, 10_053, false);
+        assert_eq!(start(&ten, "XIAOHU_NATIVE_MENU_RT"), None);
+        assert_eq!(start(&ten, "XIAOHU_NATIVE_ANISO"), Some("16"));
+        assert_eq!(start(&ten, "XIAOHU_NATIVE_CRISP_SHADOWS"), Some("1"));
+        assert_eq!(opt(&ten, "sharper_textures"), Some("on"));
+        for key in ["global_illumination_quality", "reflection_quality", "bvh_quality"] {
+            assert_eq!(opt(&ten, key), None, "10 GB: {key}");
+        }
+        // 12 GB: rays stay on -> FINER too; bvh_quality stays at Series X default (high).
+        let twelve = preset_sets(PHOTO, 12_282, false);
+        assert_eq!(start(&twelve, "XIAOHU_NATIVE_MENU_RT"), Some("hardware"));
+        assert_eq!((opt(&twelve, "global_illumination_quality"), opt(&twelve, "reflection_quality")), (Some("high"), Some("high")));
+        assert_eq!(opt(&twelve, "bvh_quality"), None);
+        assert_eq!((opt(&twelve, "sharper_textures"), start(&twelve, "XIAOHU_NATIVE_CRISP_SHADOWS")), (Some("on"), Some("1")));
+        // 16 GB: 4K Quality, FINER, bvh_quality still at default (ultra is the 20 GB cut).
+        let sixteen = preset_sets(PHOTO, 16_303, false);
+        assert_eq!((opt(&sixteen, "resolution"), opt(&sixteen, "upscaler_mode")), (Some("3840x2160"), Some("quality")));
+        assert_eq!((opt(&sixteen, "global_illumination_quality"), opt(&sixteen, "reflection_quality")), (Some("high"), Some("high")));
+        assert_eq!(opt(&sixteen, "bvh_quality"), None);
+        // 24 GB and unknown (0): 4K native, FINER and ultra ray-tracing structures.
+        for mib in [24_564, 0] {
+            let big = preset_sets(PHOTO, mib, false);
+            assert_eq!((opt(&big, "resolution"), opt(&big, "upscaler_mode")), (Some("3840x2160"), Some("native")), "{mib}");
+            assert_eq!(opt(&big, "sharper_textures"), Some("on"), "{mib}");
+            assert_eq!(opt(&big, "global_illumination_quality"), Some("high"), "{mib}");
+            assert_eq!(opt(&big, "reflection_quality"), Some("high"), "{mib}");
+            assert_eq!(opt(&big, "bvh_quality"), Some("ultra"), "{mib}");
+            assert_eq!(start(&big, "XIAOHU_NATIVE_ANISO"), Some("16"), "{mib}");
+            assert_eq!(start(&big, "XIAOHU_NATIVE_CRISP_SHADOWS"), Some("1"), "{mib}");
+            for key in ["rt_local_shadows", "rt_directional_shadows", "upscaler_sharpening", "tree_quality", "water_reflection_ssr"] {
+                assert_eq!(opt(&big, key), None, "{mib}: {key}");
+            }
+            for var in ["XIAOHU_NATIVE_MIP_BIAS", "XIAOHU_NATIVE_SHARPENER", "XIAOHU_NATIVE_FAR_DETAIL"] {
+                assert_eq!(start(&big, var), None, "{mib}: {var}");
+            }
+        }
+        // Radeon (16 GB): rays left alone, Quality mode, no ray-traced raises.
+        let radeon = preset_sets(PHOTO, 16_304, true);
+        assert_eq!(start(&radeon, "XIAOHU_NATIVE_MENU_RT"), None);
+        assert_eq!(opt(&radeon, "upscaler_mode"), Some("quality"));
+        assert_eq!((opt(&radeon, "sharper_textures"), start(&radeon, "XIAOHU_NATIVE_CRISP_SHADOWS")), (Some("on"), Some("1")));
+        for key in ["global_illumination_quality", "reflection_quality", "bvh_quality"] {
+            assert_eq!(opt(&radeon, key), None, "Radeon: {key}");
+        }
+        // Locale keys exist, and every row it sets is valid and never an untested row outside PRO's own FINER / STRUCTURES.
+        for key in ["look.start.picture_preset.photo", "look.start.picture_preset.photo_ask"] {
+            assert!(crate::panels::f1::base::core::i18n::lookup(key).is_some(), "{key}");
+        }
+        let rows = &super::super::base::settings::SETTINGS;
+        for (mib, is_radeon) in [(24_564, false), (16_303, false), (12_282, false), (10_053, false), (8_188, false), (6_144, false), (16_304, true)] {
+            for set in preset_sets(PHOTO, mib, is_radeon) {
+                match set {
+                    Set::Opt(key, text) => {
+                        let def = rows.iter().find(|row| row.key == key).unwrap_or_else(|| panic!("{key} has no row"));
+                        assert!(def.page != Page::Untested || FINER.iter().any(|(k, _)| *k == key) || key == STRUCTURES.0, "{mib}: untested {key}");
+                        assert!(super::super::parse(def, text).is_some(), "{mib}: {key} = {text}");
+                    }
+                    Set::Start(var, value) => assert!(start_of(var, value).is_some(), "{mib}: {var} = {value}"),
+                    Set::Console(_) => {}
+                }
+            }
+        }
     }
 }

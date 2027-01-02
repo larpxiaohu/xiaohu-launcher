@@ -3,7 +3,8 @@
 //! In a frame at rest each point of the fog's picture is looked up where the surface behind it was (`shaders/fog_rest.hlsl`). That holds while nothing but the
 //! camera moves, and the camera little. It does not hold for
 //! - **a lamp that moves or turns**, headlights, a torch: its cone of light stands in the world and would stay a frame behind it. So the fog is made where a
-//!   lamp near by goes further in a frame than [`STEP`] of its distance, the far end of its cone counted with it. The player's own headlights always do;
+//!   lamp near by goes further in a frame than [`STEP`] of its distance, the far end of its cone counted with it. The player's own headlights always do.
+//!   Not by day at speed ([`unseen_by_day`]): in the sun no cone is seen in the air, and in traffic the fog would never rest;
 //! - **a lamp that comes or goes** near by, a shot or a flash ([`Light`] of the light caches, 40 m);
 //! - **something in the air close to the camera**, smoke above all, before something far off: it is carried as far as what lies behind it. Nothing the title has
 //!   ready on the processor says whether there is smoke. So it is left to the view: what is [`CLOSE`] to the camera may go no further in a frame than [`SHIFT`] of the picture,
@@ -36,9 +37,11 @@ const STEP: f32 = 0.006;
 const LOOKED_AT: f32 = 60.0;
 const NEAREST: f32 = 2.0;
 const LEAST_REACH: f32 = 2.0;
+/// Cone reach (metres) above which a sweeping spotlight (e.g. police helicopter searchlight) still wakes volumetric fog by day.
+const SEARCHLIGHT_REACH: f32 = 80.0;
 /// How much of the picture what is [`CLOSE`] (metres) may be shifted in a frame, and what is [`FAR`].
-const SHIFT: f32 = 0.015;
-const CLOSE: f32 = 5.0;
+pub(super) const SHIFT: f32 = 0.015;
+pub(super) const CLOSE: f32 = 5.0;
 const FAR: f32 = 5000.0;
 /// So far may one weather have gone over into the next in a frame (of 1).
 const BLENDS: f32 = 0.05;
@@ -73,10 +76,17 @@ fn goes(now: &Lamp, before: &Lamp, camera: Place) -> f32 {
     (apart(now.place, before.place) + swings) / apart(now.place, camera).max(NEAREST)
 }
 
+fn is_searchlight(lamp: &Lamp) -> bool {
+    lamp.cone && lamp.reach >= SEARCHLIGHT_REACH
+}
+
 /// Whether one of `now` went further than [`STEP`]. Each is held against the nearest one of `before` within [`SAME`]; one that has none there has come, and
-/// that is [`Light`]'s to say.
-fn one_moves(now: &[Lamp], before: &[Lamp], camera: Place) -> bool {
+/// that is [`Light`]'s to say. When `day_skip` is true, ordinary headlights are ignored while long-reach sweeping searchlights still wake fog.
+fn one_moves_filtered(now: &[Lamp], before: &[Lamp], camera: Place, day_skip: bool) -> bool {
     now.iter().enumerate().any(|(n, lamp)| {
+        if day_skip && !is_searchlight(lamp) {
+            return false;
+        }
         // (Most stand still, and in one order.)
         if before.get(n) == Some(lamp) || before.contains(lamp) {
             return false;
@@ -86,9 +96,48 @@ fn one_moves(now: &[Lamp], before: &[Lamp], camera: Place) -> bool {
     })
 }
 
-/// How much of the picture what is close or far was shifted between two views at the most.
+#[cfg(test)]
+fn one_moves(now: &[Lamp], before: &[Lamp], camera: Place) -> bool {
+    one_moves_filtered(now, before, camera, false)
+}
+
+/// How much of the picture what is `close` or far was shifted between two views at the most.
+fn shifts_at(now: &Eye, before: &Eye, close: f32) -> f32 {
+    [close, FAR].into_iter().map(|far| now.unseen_by(before, far).max(before.unseen_by(now, far))).fold(0.0, f32::max)
+}
+
+/// Whether camera shift exceeds `limit` against either the previous frame or the last kept fog frame.
+fn shifts_past_at(now: Option<Eye>, before: Option<Eye>, kept: Option<Eye>, close: f32, limit: f32) -> bool {
+    now.zip(before).is_none_or(|(now, before)| shifts_at(&now, &before, close) > limit)
+        || now.zip(kept).is_some_and(|(now, kept)| shifts_at(&now, &kept, close) > limit)
+}
+
+#[cfg(test)]
 fn shifts(now: &Eye, before: &Eye) -> f32 {
-    [CLOSE, FAR].into_iter().map(|far| now.unseen_by(before, far).max(before.unseen_by(now, far))).fold(0.0, f32::max)
+    shifts_at(now, before, CLOSE)
+}
+
+#[cfg(test)]
+fn shifts_past(now: Option<Eye>, before: Option<Eye>, kept: Option<Eye>) -> bool {
+    shifts_past_at(now, before, kept, CLOSE, SHIFT)
+}
+
+/// From when to when the sun outshines ordinary headlights in the open air (hours of the title's clock; the sun rises at 6 and sets at 18).
+const DAY: std::ops::Range<i32> = 8..18;
+
+/// Whether ordinary headlights in the air are not to be seen trailing: by day, outdoors, without rain or heavy fog, and with speed rests wholly on (`speed_t`).
+fn unseen_by_day(hour: i32, dense_air: bool, indoors: bool, speed_t: f32) -> bool {
+    speed_t >= 1.0 && !dense_air && !indoors && DAY.contains(&hour)
+}
+
+/// Whether any lamp moved further than [`STEP`] since either the previous frame or the last kept fog frame.
+fn lamp_moves_since_with(now: &[Lamp], before: &[Lamp], kept: &[Lamp], camera: Place, day_skip: bool) -> bool {
+    one_moves_filtered(now, before, camera, day_skip) || (!kept.is_empty() && one_moves_filtered(now, kept, camera, day_skip))
+}
+
+#[cfg(test)]
+fn lamp_moves_since(now: &[Lamp], before: &[Lamp], kept: &[Lamp], camera: Place) -> bool {
+    lamp_moves_since_with(now, before, kept, camera, false)
 }
 
 /// Which weathers there are, and how far the one has gone over into the other.
@@ -108,42 +157,72 @@ impl Sky {
 /// Where the title has it: five numbers of weathers, and the share.
 static WEATHER: OnceLock<([usize; 5], usize)> = OnceLock::new();
 
+/// Where the title's clock is (weekday, day, month, year, hour, minute, second).
+static CLOCK: OnceLock<usize> = OnceLock::new();
+const HOUR: usize = 16;
+
 /// What the last frame leaves for the next.
 pub(super) struct Trails {
     light: Light,
     sky: Option<Sky>,
     eye: Option<Eye>,
+    kept_eye: Option<Eye>,
     looked: bool,
     before: Vec<Lamp>,
+    kept_lamps: Vec<Lamp>,
     now: Vec<Lamp>,
 }
 
 impl Trails {
     pub(super) const fn new() -> Trails {
-        Trails { light: Light::new(), sky: None, eye: None, looked: false, before: Vec::new(), now: Vec::new() }
+        Trails { light: Light::new(), sky: None, eye: None, kept_eye: None, looked: false, before: Vec::new(), kept_lamps: Vec::new(), now: Vec::new() }
     }
 
-    /// What is different from the frame before, and why the fog would trail if that is no other light as a whole. `look`: whether it could rest at all; else
-    /// only what costs nothing is looked at.
+    /// Records this frame's camera and lamps as the kept-fog baseline (`kept = true` on `Keeps`, `false` on `Runs`), so multiple consecutive rested frames at
+    /// >60 fps cannot accumulate camera or lamp drift past [`SHIFT`] or [`STEP`].
+    pub(super) fn note_made(&mut self, kept: bool) {
+        if kept {
+            self.kept_eye = self.eye;
+            self.kept_lamps.clear();
+            self.kept_lamps.extend_from_slice(&self.now);
+        } else {
+            self.kept_eye = None;
+            self.kept_lamps.clear();
+        }
+    }
+
+    /// What is different from the frame before, why the fog would trail if that is no other light as a whole, and whether daytime moving-headlight
+    /// suppression was active in this frame. `look`: whether it could rest at all; else only what costs nothing is looked at.
     ///
     /// # Safety
     /// On the thread of the title's update, and [`is_there`] found everything in its place.
-    pub(super) unsafe fn look(&mut self, title: Title, look: bool) -> (Change, Option<Why>) {
+    pub(super) unsafe fn look(&mut self, title: Title, look: bool, speed_t: f32) -> (Change, Option<Why>, bool) {
+        let by_rooms = super::parts::REST_BY_ROOMS.on() || speed_t > 0.0;
         // SAFETY: by contract.
-        let (change, eye, sky) = unsafe { (self.light.changes(title, look), Eye::of(title), sky(title)) };
+        let (change, eye, sky) = unsafe { (self.light.changes_by(title, look, by_rooms), Eye::of(title), sky(title)) };
         let before = std::mem::replace(&mut self.sky, sky);
         let another = sky.zip(before).is_some_and(|(now, before)| now.is_another(&before));
         let before = std::mem::replace(&mut self.eye, eye);
+        let (close, limit) = super::motion_rest::fog_limits(speed_t);
         // (Without a camera to tell by nothing is carried anywhere.)
-        let view = eye.zip(before).is_none_or(|(now, before)| shifts(&now, &before) > SHIFT);
+        let view = shifts_past_at(eye, before, self.kept_eye, close, limit);
+        // SAFETY: a number of the title's own clock, in its data, by the table of this build.
+        let day_skip = look
+            && speed_t >= 1.0
+            && !self.light.is_indoors()
+            && CLOCK.get().is_some_and(|at| {
+                let hour: i32 = unsafe { title.read(at + HOUR) };
+                DAY.contains(&hour) && unseen_by_day(hour, super::rain::is_raining_or_foggy(title.0), false, speed_t)
+            });
         // SAFETY: by contract.
-        let moves = unsafe { self.one_moves(title, look) };
-        said(if another { Change::Whole } else { change }, look && moves, look && view)
+        let moves = unsafe { self.one_moves(title, look, day_skip) };
+        let (change, why) = said(if another { Change::Whole } else { change }, look && moves, look && view);
+        (change, why, day_skip)
     }
 
     /// # Safety
     /// As [`Trails::look`].
-    unsafe fn one_moves(&mut self, title: Title, look: bool) -> bool {
+    unsafe fn one_moves(&mut self, title: Title, look: bool, day_skip: bool) -> bool {
         std::mem::swap(&mut self.before, &mut self.now);
         self.now.clear();
         let looked = std::mem::replace(&mut self.looked, look);
@@ -168,7 +247,7 @@ impl Trails {
                 self.now.push(lamp);
             }
         }
-        looked && one_moves(&self.now, &self.before, camera)
+        looked && lamp_moves_since_with(&self.now, &self.before, &self.kept_lamps, camera, day_skip)
     }
 }
 
@@ -206,6 +285,7 @@ pub(super) unsafe fn is_there(base: usize) -> Result<(), String> {
     let globals = super::places()?.weather.ok_or("nothing is known of this build's weather")?.globals;
     let kinds = [globals.over_type_idx, globals.force_type_idx, globals.override_type_idx, globals.script_trans_prev, globals.script_trans_next];
     let _ = WEATHER.set((kinds, globals.transition_frac));
+    let _ = CLOCK.set(globals.clock);
     Ok(())
 }
 
@@ -216,6 +296,20 @@ mod tests {
 
     const FRAME: f32 = 1.0 / 60.0;
     const CAMERA_AT: Place = [0.0, 0.0, 1.6];
+
+    #[test]
+    fn by_day_at_speed_alone_a_lamp_that_moves_does_not_wake_the_fog() {
+        assert_eq!([6, 7, 8, 12, 16, 17, 18, 23].map(|hour| unseen_by_day(hour, false, false, 1.0)), [false, false, true, true, true, true, false, false]);
+        assert!(!unseen_by_day(12, true, false, 1.0), "rain or heavy fog: cones are seen in it");
+        assert!(!unseen_by_day(12, false, true, 1.0), "tunnel or garage: dark inside, cones are seen");
+        assert!(!unseen_by_day(12, false, false, 0.9) && !unseen_by_day(12, false, false, 0.0), "standing and slow");
+        // Ordinary car headlights are suppressed under day_skip, while a sweeping long-reach searchlight still wakes fog.
+        let car = [lamp(10.0, 3.0)];
+        assert!(!one_moves_filtered(&later(&car, 15.0 * FRAME), &car, CAMERA_AT, true));
+        let heli = [Lamp { place: [10.0, 0.0, 20.0], aims: [0.0, 0.0, -1.0], reach: 100.0, cone: true }];
+        let heli_next = [Lamp { aims: [0.05, 0.0, -0.9987], ..heli[0] }];
+        assert!(one_moves_filtered(&heli_next, &heli, CAMERA_AT, true));
+    }
 
     fn lamp(x: f32, y: f32) -> Lamp {
         Lamp { place: [x, y, 1.6], aims: [1.0, 0.0, 0.0], reach: 20.0, cone: true }
@@ -286,5 +380,23 @@ mod tests {
         assert_eq!(said(Change::Nothing, true, true), (Change::Lamp, Some(Why::Moves)));
         assert_eq!(said(Change::Nothing, false, true), (Change::Lamp, Some(Why::View)));
         assert_eq!(said(Change::Nothing, false, false), (Change::Nothing, None));
+    }
+
+    #[test]
+    fn cumulative_drift_across_rested_frames_wakes_fog() {
+        // At 120 fps, two half-frame steps of a car at 15 m each stay below STEP (0.006), but together exceed STEP against the kept frame.
+        let f0 = [lamp(15.0, 0.0)];
+        let f1 = later(&f0, 0.08);
+        let f2 = later(&f1, 0.08);
+        assert!(!one_moves(&f1, &f0, CAMERA_AT) && !one_moves(&f2, &f1, CAMERA_AT));
+        assert!(lamp_moves_since(&f2, &f1, &f0, CAMERA_AT));
+
+        // Same for camera shift: two sub-SHIFT turns (0.5 deg each, ~0.0093 <= 0.015) accumulate past SHIFT (~0.0188 > 0.015) against the kept eye.
+        let e0 = looking(0.0, [0.0; 3]);
+        let e1 = looking(0.5, [0.0; 3]);
+        let e2 = looking(1.0, [0.0; 3]);
+        assert!(shifts(&e1, &e0) <= SHIFT && shifts(&e2, &e1) <= SHIFT && shifts(&e2, &e0) > SHIFT);
+        assert!(!shifts_past(Some(e1), Some(e0), Some(e0)));
+        assert!(shifts_past(Some(e2), Some(e1), Some(e0)));
     }
 }

@@ -23,6 +23,7 @@ foreach ($pass in 0, 2, 3, 6, 9) { $all += , @("mvfg_${pass}_fine", 'mvfg.hlsl',
 foreach ($pass in 6, 9) { $all += , @("mvfg_${pass}_light", 'mvfg.hlsl', 'cs_6_0', 'main', @("PASS=$pass", 'MVFG_FINE=1', 'MVFG_LIGHT=1')) }
 $all += , @('mvfg_depth', 'mvfg_depth.hlsl', 'cs_6_0', 'main', @())
 foreach ($pass in 0, 1, 2) { $all += , @("world_icons_$pass", 'world_icons.hlsl', 'cs_6_0', 'main', @("PASS=$pass")) }
+$all += , @('screen_texel', 'screen.hlsl', 'ps_6_6', 'texel', @())
 $all += , @('screen_moved_texel', 'screen.hlsl', 'ps_6_6', 'texel', @('MOVED=1'))
 $all += , @('screen_sharp_texel', 'screen.hlsl', 'ps_6_6', 'texel', @('SHARP=1'))
 $all += , @('screen_piece_corner', 'screen.hlsl', 'vs_6_6', 'piece_corner', @('MOVED=1'))
@@ -38,6 +39,8 @@ $all += , @('screen_sharp_texel_crisp', 'screen.hlsl', 'ps_6_6', 'texel', @('SHA
 $all += , @('screen_texel_grade', 'screen.hlsl', 'ps_6_6', 'texel', @('GRADE=1'))
 $all += , @('screen_moved_texel_grade', 'screen.hlsl', 'ps_6_6', 'texel', @('MOVED=1', 'GRADE=1'))
 $all += , @('screen_sharp_texel_grade', 'screen.hlsl', 'ps_6_6', 'texel', @('SHARP=1', 'GRADE=1'))
+$all += , @('screen_texel_deband', 'screen.hlsl', 'ps_6_6', 'texel', @('DEBAND=1'))
+$all += , @('screen_sharp_texel_deband', 'screen.hlsl', 'ps_6_6', 'texel', @('SHARP=1', 'DEBAND=1'))
 
 $all += , @('mirrored_calm', 'mirrored_calm.hlsl', 'cs_6_0', 'main', @())
 $all += , @('mirrored_calm_copy', 'mirrored_calm.hlsl', 'cs_6_0', 'main', @('COPY=1'))

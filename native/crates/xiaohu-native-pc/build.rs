@@ -13,6 +13,8 @@ struct Locale {
 }
 
 struct Parser<'a> {
+    /// The file, and the same as bytes.
+    text: &'a str,
     src: &'a [u8],
     pos: usize,
 }
@@ -20,7 +22,7 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-        Self { src: src.as_bytes(), pos: 0 }
+        Self { text: src, src: src.as_bytes(), pos: 0 }
     }
 
     fn skip_ws(&mut self) {
@@ -114,8 +116,8 @@ impl<'a> Parser<'a> {
             if b < 0x20 {
                 return Err(format!("unescaped control byte 0x{b:02X} in string"));
             }
-            let rest = std::str::from_utf8(&self.src[self.pos..]).map_err(|e| format!("invalid UTF-8: {e}"))?;
-            let ch = rest.chars().next().unwrap();
+            // (Not by `from_utf8` of the rest: that looks through all of it again for each letter, a minute for the twelve files.)
+            let ch = self.text.get(self.pos..).and_then(|rest| rest.chars().next()).ok_or("a letter cut in two")?;
             out.push(ch);
             self.pos += ch.len_utf8();
         }

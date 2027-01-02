@@ -47,7 +47,7 @@ const NOTES: Place = (1, 17);
 const PROGRAM: &[u8] = include_bytes!("../../shaders/programs/71883e40620a567a.rested.dxil");
 const TABLED: &[u8] = include_bytes!("../../shaders/programs/71883e40620a567a.rested.tabled.dxil");
 /// As the translations have them. (The first: as a frame of 30 Dec 2026 had them with NVIDIA's pack number 9.)
-static FORMS: [StandIn; 2] = [
+static FORMS: [StandIn; 3] = [
     StandIn::new(
         "the reflections",
         TABLED,
@@ -72,6 +72,19 @@ static FORMS: [StandIn; 2] = [
             table_1: None,
         },
     ),
+    // (As the first, beside the quick program of an RX 9000's pack (`shaders/radeon`), which has both outputs at registers too. They stay in the tables' lists.)
+    StandIn::new(
+        "the reflections",
+        TABLED,
+        Wants {
+            constants: &[(0, 129), (1, 19)],
+            raw: &[(0, 22), (1, 1), (0, 34)],
+            read: &[(1, 13), (0, 94), (1, 6), (1, 9), (1, 10), (0, 56), (0, 66), (0, 86), (1, 0), (1, 2), (1, 5), (1, 7), (1, 8), (1, 11)],
+            written: &[(1, 14), (1, 15), (1, 17), (1, 18), (1, 16)],
+            shifts: 11,
+            table_1: Some(5),
+        },
+    ),
 ];
 /// The one of them this run's pack asks for.
 static FORM: OnceLock<&'static StandIn> = OnceLock::new();
@@ -83,6 +96,8 @@ fn again(device: &ID3D12Device, made: &Made) -> Option<ID3D12PipelineState> {
 
 static ASKED: AtomicBool = AtomicBool::new(false);
 static RESTS: AtomicBool = AtomicBool::new(false);
+/// Whether the next traced frame should copy hit distances aside (false while the turn settling window guarantees the next two frames cannot rest).
+static KEEP: AtomicBool = AtomicBool::new(true);
 /// The last traced frame's distances were kept; something went wrong in a frame at rest.
 static KEEPS: AtomicBool = AtomicBool::new(false);
 static MISSED: Misses = Misses::new();
@@ -111,6 +126,11 @@ pub(crate) fn asks() {
 /// The frame that is recorded next rests or not. (Said by the title's update before it has the frame recorded.)
 pub(crate) fn frame(rests: bool) {
     RESTS.store(rests, Release);
+}
+
+/// Whether the next traced frame needs to copy hit distances aside for a possible following rested frame.
+pub(crate) fn keep(want: bool) {
+    KEEP.store(want, Release);
 }
 
 /// Whether a frame could rest. (Ray Reconstruction makes its picture from the rays of every frame, and [`CALM_REFLECTIONS`] its history from every mixing.)
@@ -166,6 +186,9 @@ impl Recorder {
     pub(super) unsafe fn keeps_mirrors(&mut self, pipe: Pipe) {
         if super::rr::makes() || MISSED.are_too_many() {
             return KEEPS.store(false, Release);
+        }
+        if KEEPS.load(Acquire) && !KEEP.load(Acquire) {
+            return;
         }
         // SAFETY: the caller's.
         let done = unsafe { self.keeps_hits(pipe) };
@@ -292,7 +315,7 @@ mod tests {
         let number = |text: &str| text.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<usize>().ok();
         let forms = SOURCE.split_once("#if TABLED").and_then(|(_, rest)| rest.split_once("#endif")).and_then(|(both, _)| both.split_once("#else"));
         let (tabled, plain) = forms.expect("the registers of the two forms");
-        for (form, text) in FORMS.iter().zip([tabled, plain]) {
+        for (form, text) in FORMS.iter().zip([tabled, plain, tabled]) {
             for (name, place) in [("FLAG", (1, 7)), ("CLASS", (0, 56)), ("PAST_NOTE", (1, 5))] {
                 let register = text.split_once(&format!("#define {name} t")).and_then(|(_, rest)| number(rest));
                 assert_eq!(register.and_then(|n| form.reads(n)), Some(place), "{name}");

@@ -22,6 +22,7 @@ use crate::panels::f1::base::modules::gameinput::bindings::{self, Action};
 use crate::panels::f1::base::modules::gameinput::mouse;
 
 use super::{State, icons, neural};
+use crate::panels::f1::base::core::i18n::{said, said_whole};
 use crate::panels::brand::canvas::MenuIcon;
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
 
@@ -260,7 +261,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             (
                 "look.section.effects",
-                &["+vignette", "+aim_vignette", "+darkening_strength", "+screen_gradient", "+screen_overlay", "+film_grain", "+lens_flare", "+depth_of_field", "+heat_haze", "+fog_filter", "+weather"],
+                &["+vignette", "+aim_vignette", "+darkening_strength", "+screen_gradient", "+screen_overlay", "+film_grain", "+lens_flare", "+depth_of_field", "+heat_haze", "+fog_filter", "+deband", "+weather"],
             ),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
@@ -572,7 +573,7 @@ fn start_mapping(s: &mut State) {
 }
 
 fn map_prompt(step: usize) -> String {
-    crate::panels::f1::base::core::i18n::format("look.padmap.prompt", &[&MAP_STEPS[step], &(step + 1)])
+    crate::panels::f1::base::core::i18n::format("look.padmap.prompt", &[&said_whole(MAP_STEPS[step]), &(step + 1)])
 }
 
 /// The map's end: kept when anything was taken (`save`), the note given.
@@ -613,7 +614,7 @@ pub(super) fn map_poll(s: &mut State, raw_vks: &[u8], now: std::time::Instant) -
             Some(true)
         }
         MapStep::Taken(other) => {
-            s.menu.note = Some(crate::panels::f1::base::core::i18n::format("look.padmap.taken", &[&MAP_STEPS[other], &MAP_STEPS[m.step]]));
+            s.menu.note = Some(crate::panels::f1::base::core::i18n::format("look.padmap.taken", &[&said_whole(MAP_STEPS[other]), &said_whole(MAP_STEPS[m.step])]));
             Some(true)
         }
         MapStep::Next => {
@@ -1355,7 +1356,7 @@ fn waiting(s: &State, i: usize) -> Option<&'static str> {
 /// another shape stays open, to be put back.
 fn shape_note(chosen: Option<(u32, u32)>, at: usize) -> Option<&'static str> {
     let has_its_own = chosen.is_some_and(|size| !crate::settings::can_be_reshaped(size));
-    (at == 0 && has_its_own).then_some("The Resolution you chose has a shape of its own. Leave this on 16:9, or choose 1920x1080, 2560x1440 or 3840x2160 there.")
+    (at == 0 && has_its_own).then_some("look.shape.own")
 }
 
 #[test]
@@ -1878,15 +1879,20 @@ fn opt_index(opt: &super::Opt, picks: &[super::Pick]) -> usize {
     }
 }
 
+/// The word with a large first letter.
+fn large_first(word: &str) -> String {
+    let mut letters = word.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
 /// What the simple view calls an option nobody chose here. One that the player has in the launcher or in Classic counts all the same, and is named: frame
 /// generation from the launcher ran at 2x, and the row said "Off (Default)".
 pub(super) fn name_of_nobodys(opt: &super::Opt) -> String {
     match opt.def.target.layer_default() {
         _ if opt.classic.is_some() => opt.display_text(None),
-        _ if opt.def.key == "upscaler" => "Automatic".to_owned(),
-        Some("off") => "Off (Default)".to_owned(),
-        Some("on") => "On (Default)".to_owned(),
-        None => "Game Default".to_owned(),
+        _ if opt.def.key == "upscaler" => large_first(t("menu.choice.auto")),
+        Some(usual @ ("off" | "on")) => format!("{} ({})", large_first(t(if usual == "on" { "menu.choice.on" } else { "menu.choice.off" })), t("menu.value.default")),
+        None => t("look.default.title_name").to_owned(),
         _ => opt.display_text(None),
     }
 }
@@ -3155,7 +3161,7 @@ fn view(s: &State) -> View {
                 }
                 Item::PadMap => {
                     let value = match s.menu.look.mapping {
-                        Some(m) => crate::panels::f1::base::core::i18n::format("look.padmap.press", &[&MAP_STEPS[m.step.min(19)], &(m.step + 1)]),
+                        Some(m) => crate::panels::f1::base::core::i18n::format("look.padmap.press", &[&said_whole(MAP_STEPS[m.step.min(19)]), &(m.step + 1)]),
                         None if crate::panels::f1::base::modules::gameinput::generic_mapped().is_some() => t("look.padmap.mapped").to_owned(),
                         None => t("look.padmap.default").to_owned(),
                     };
@@ -3230,7 +3236,7 @@ fn view(s: &State) -> View {
                     pending: false,
                 },
                 Item::Neural(k) => {
-                    let r = neural::row(k);
+                    let r = neural::in_words(k);
                     Line::Row {
                         label: neural::label(k), value: r.values[r.at].clone(), values: r.values,
                         control: if matches!(k, "enabled" | "mask" | "ui") { Control::Switch(r.at == 1) } else { Control::Choice }, dim: false, pending: false,
@@ -3485,7 +3491,7 @@ fn view(s: &State) -> View {
             Vec::new(),
         ),
         Some(&Item::Neural(k)) => {
-            let r = neural::row(k);
+            let r = neural::in_words(k);
             let options = r.values.into_iter().enumerate().map(|(i,v)| (v, i == r.at)).collect();
             (neural::label(k), r.help, options, vec![crate::panels::f1::base::gpu::dlss::neural::status()])
         }
@@ -3621,15 +3627,15 @@ fn view(s: &State) -> View {
                 .collect();
             let mut notes = Vec::new();
             if opt.def.key == "upscaler" {
-                notes.push("Select DLSS and use the DLSS 5 tab for optional neural rendering.".to_owned());
+                notes.push(t("look.upscaler.neural").to_owned());
                 if let Some(ver) = crate::render::fsr::active_version() {
-                    notes.push(format!("\tActive FSR: {ver}"));
+                    notes.push(format!("\t{}", crate::panels::f1::base::core::i18n::format("look.upscaler.fsr", &[&ver])));
                 }
             }
             if matches!(opt.def.key, "frame_generation" | "frame_generator")
                 && let Some(ver) = crate::render::fsr::active_fg_version()
             {
-                notes.push(format!("\tActive FSR FG: {ver}"));
+                notes.push(format!("\t{}", crate::panels::f1::base::core::i18n::format("look.upscaler.fsr_fg", &[&ver])));
             }
             let scale = super::render_scale::is(opt.def);
             if scale {
@@ -3742,6 +3748,10 @@ fn view(s: &State) -> View {
         None if pending_any => Some(t("look.pending_restart").to_owned()),
         None => None,
     };
+    // (A press on a row that does nothing says why, and its help says the same below.)
+    let notes = not_said_twice(notes, foot_note.as_deref());
+    // (What the renderer and others say, they say in English, for the log as well.)
+    let (notes, foot_note, help_text) = (notes.iter().map(|note| said(note)).collect::<Vec<_>>(), foot_note.map(|note| said(&note)), said(&help_text));
     // The tags beside the values: the tab a search result is in, untested, waiting for a
     // restart, listening for a key, and a key two controls share (that did not by default).
     let bound: Vec<String> = (0..mouse::CONTROLS.len()).map(binding_shown).collect();
@@ -3790,16 +3800,16 @@ fn view(s: &State) -> View {
         }
         if s.menu.look.studio.initial.iter().find(|(i,_)|*i==item)
             .is_some_and(|val| !s.menu.look.studio.last.contains(val)) {
-            row.push(("Changed".into(),dmenu::Mark::Info));
+            row.push((t("look.tag.changed").to_owned(),dmenu::Mark::Info));
         }
         if let Item::Opt(o)=item {
             let impact=match s.opts[o].def.key {
-                "resolution"|"upscaler_mode"|"scaling_mode"|"reflection_quality"=>Some("High"),
-                "texture_detail"|"sharper_textures"|"motion_blur"|"frame_generation"=>Some("Medium"),
-                "exposure"|"color_temperature"|"gamma"|"upscaler_sharpening"=>Some("Low"),
+                "resolution"|"upscaler_mode"|"scaling_mode"|"reflection_quality"=>Some("look.tag.cost.high"),
+                "texture_detail"|"sharper_textures"|"motion_blur"|"frame_generation"=>Some("look.tag.cost.medium"),
+                "exposure"|"color_temperature"|"gamma"|"upscaler_sharpening"=>Some("look.tag.cost.low"),
                 _=>None,
             };
-            if let Some(cost)=impact {row.push((format!("{cost} cost"),dmenu::Mark::Quiet));}
+            if let Some(cost)=impact {row.push((t(cost).to_owned(),dmenu::Mark::Quiet));}
         }
         // (The last one is the first to have room.)
         if matches!(lines.get(line), Some(Line::Row { dim: false, .. })) {
@@ -3855,7 +3865,7 @@ fn view(s: &State) -> View {
         hover_tab: s.menu.look.hover_tab,
         top: s.menu.look.top.filter(|&(t, ..)| t == tab).map(|(_, top, free)| (top, free)),
         chinese,
-        title: "SETTINGS".to_owned(),
+        title: upper(t("look.bar.settings"), chinese),
         tab_icons: tabs.iter().map(|page| icons::of_tab(page.name)).collect(),
         icons,
         tabs: tabs.iter().map(|page| {
@@ -3940,14 +3950,15 @@ fn view(s: &State) -> View {
     }
     if let Some(target) = s.menu.look.shortcut {
         let (name, help) = match target {
-            dmenu::Hit::Optimize => ("Auto Optimize", "Choose a graphics goal or test which quality setting can hold 30 FPS."),
-            dmenu::Hit::More => ("More actions", "Open the settings advisor, profiles, history and other tools."),
+            dmenu::Hit::Optimize => (t("look.simple.optimize"), t("look.simple.optimize.about")),
+            dmenu::Hit::More => (t("look.more.label"), t("look.more.about")),
             dmenu::Hit::Bar(BarSpot::Zip) => (t("look.zip_logs.label"), t("look.zip_logs.about")),
-            dmenu::Hit::Bar(BarSpot::Close) => ("Close", "Return to the game."),
-            dmenu::Hit::Expert => ("Expert", "Show every setting, or only the main ones. Search always finds every setting."),
-            dmenu::Hit::Bar(BarSpot::SaveMore) => ("Save options", "Save and restart the game, or save and close it."),
-            dmenu::Hit::Bar(BarSpot::Menu(_)) => ("Profile", "Switch to another player profile, or add one. Each profile has its own saves and settings."),
-            _ => ("Save changes", "Save current settings. Some changes require a restart."),
+            dmenu::Hit::Bar(BarSpot::Close) => (t("look.close.label"), t("look.close.about")),
+            dmenu::Hit::Expert => (t("look.simple.expert"), t("look.simple.expert.about")),
+            dmenu::Hit::Bar(BarSpot::SaveMore) => (t("look.save_more.label"), t("look.save_more.about")),
+            dmenu::Hit::Bar(spot) if spot == save_data_spot() => (t("look.bar.save_data"), t("look.import_save.about")),
+            dmenu::Hit::Bar(BarSpot::Menu(_)) => (t("look.bar.profile"), t("look.switch_player.about")),
+            _ => (t("look.save_now.label"), t("look.save_now.about")),
         };
         view.help_title = name.into();
         view.help_text = help.into();
@@ -3957,6 +3968,19 @@ fn view(s: &State) -> View {
     }
     studio::decorate(s,&mut view);
     view
+}
+
+/// The notes without the one that stands over the help already.
+fn not_said_twice(mut notes: Vec<String>, said: Option<&str>) -> Vec<String> {
+    notes.retain(|note| Some(note.as_str()) != said);
+    notes
+}
+
+#[test]
+fn what_a_press_says_does_not_stand_below_again() {
+    let notes = || ["why", "more\tplain"].map(str::to_owned).to_vec();
+    assert_eq!(not_said_twice(notes(), Some("why")), ["more\tplain"]);
+    assert_eq!((not_said_twice(notes(), None), not_said_twice(notes(), Some("saved"))), (notes(), notes()));
 }
 
 /// The card's line under the big figure: the label, the frame generation rate when it is on
@@ -4228,11 +4252,15 @@ fn xiaohu_native_view(v: &View) -> dmenu::MenuView {
         .map(|(_, ((word, _), key))| format!("{key} {word}"))
         .collect::<Vec<_>>()
         .join("   ");
-    let hint=if v.pad && (v.presets.is_some() || !v.front.is_empty()) {format!("{} Tools   {} Select   {} Back",keys[0],keys[3],keys[4])} else {hint};
+    let hint=if v.pad && (v.presets.is_some() || !v.front.is_empty()) {format!("{} {}   {} {}   {} {}",keys[0],upper(t("look.tab.tools"),v.chinese),keys[3],v.words.buttons[3].0,keys[4],v.words.buttons[4].0)} else {hint};
     let notes = v.notes.clone();
     dmenu::MenuView {
         tools_key: if v.playstation { "Create" } else if v.pad { "View" } else { "T" },
-        tools_label: if v.pad { "Expert mode" } else { "Tools" },
+        tools_label: if v.pad { t("look.simple.expert") } else { t("look.tab.tools") },
+        autosave: upper(t("look.strip.autosave"), v.chinese),
+        hold: upper(&crate::panels::f1::base::core::i18n::format("look.strip.hold", &[&if v.pad { "L3" } else { "V" }]), v.chinese),
+        more: t("look.more.label").to_owned(),
+        close: upper(t("look.close.label"), v.chinese),
         shortcut:v.shortcut,phase:v.phase,preview:v.preview,
         scale: if v.scale<80 {100}else{v.scale},graph:v.graph.clone(),compact:v.compact,dock:v.dock,dock_right:v.dock_right,
         expert: v.expert,

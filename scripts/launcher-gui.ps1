@@ -98,6 +98,7 @@ $script:LauncherTitle = "$($script:XiaohuBrand) Launcher"
 # The small window of scripts\launcher-start.ps1, which stands there while all of this is read ($null where this file was started itself). It goes when
 # the launcher's window is drawn, and before anything else is shown. $false where the player has closed it: then the launcher is closed.
 $script:StartWindow = $XiaohuStartWindow
+$script:StartFront = $false
 function Close-StartWindow {
     $s = $script:StartWindow
     if (-not $s) { return $true }
@@ -108,16 +109,54 @@ function Close-StartWindow {
     Add-StartMark "the small window was drawn at $($s.Shown)"
     return (-not $s.Closed)
 }
+# Whether the launcher comes to the front: not where the player has gone to another program while it loaded. The window it was started from, its own black
+# one and the small one are no other program.
+function Test-StartFront($s) {
+    if ($s.Active) { return $true }
+    $api = $s.Api
+    if (-not $api) { return $false }
+    try {
+        $at = $api::GetForegroundWindow()
+        if ($at -eq [IntPtr]::Zero -or $at -eq $s.First) { return $true }
+        $of = 0; [void]$api::GetWindowThreadProcessId($at, [ref]$of)
+        if ($of -eq $PID) { return $true }
+        $black = $api::GetConsoleWindow()
+        if ($black -ne [IntPtr]::Zero -and $at -in $black, $api::GetAncestor($black, 3)) { return $true }
+        if ($of -gt 0) {   # (not by WT_SESSION: a start by double click is handed to Windows Terminal later, and has no such variable)
+            try {
+                $p = [Diagnostics.Process]::GetProcessById($of)
+                try {
+                    # (Windows' own: the folder, the Start menu or the search it was started from. The latter two close, and First with them.)
+                    if ($p.ProcessName -in 'explorer', 'StartMenuExperienceHost', 'SearchHost', 'SearchApp', 'SearchUI', 'ShellExperienceHost') { return $true }
+                    if ($p.ProcessName -ieq 'WindowsTerminal') {
+                        $sb = New-Object Text.StringBuilder 256
+                        [void]$api::GetWindowTextW($at, $sb, $sb.Capacity)
+                        if ($sb.ToString() -like '*Xiaohu Launcher*') { return $true }
+                    }
+                } finally { $p.Dispose() }
+            } catch { }
+        }
+        return $false
+    } catch { return $false }
+}
+# In front of all others, also where Windows gives it no focus: on top for a moment, and then a window like the others.
+function Show-StartFront {
+    if ($CloseAfter -gt 0 -or $window.WindowState -eq 'Minimized') { return }
+    try { $window.Topmost = $true; $window.Topmost = $false; [void]$window.Activate() } catch { }
+}
 # The launcher's window takes its place, its size and its state; and it does not push itself in front of a program the player has gone to meanwhile.
 function Set-StartWindowPlace {
     $s = $script:StartWindow
-    if (-not $s -or -not $s.Box) { return }
+    if (-not $s) { return }
+    # (No small window: the old launcher, or it is left out. In front all the same; where the player has gone elsewhere Windows decides, as before.)
+    if (-not $s.Box) { $script:StartFront = Test-StartFront $s; return }
     $b = $s.Box
     try {
         $window.WindowStartupLocation = 'Manual'
         $window.Left = $b.Left; $window.Top = $b.Top; $window.Width = $b.Width; $window.Height = $b.Height
         if ($b.State -ne 'Normal') { $window.WindowState = $b.State }
-        if (-not $s.Active -and $b.State -eq 'Normal') { $window.ShowActivated = $false }
+        $script:StartFront = Test-StartFront $s
+        if (-not $script:StartFront -and $b.State -eq 'Normal') { $window.ShowActivated = $false }
     } catch { }
 }
 # The player closed the small window before the launcher's came up: nothing is begun yet, so it ends here. (The new face was about to open, not stuck.)
@@ -150,7 +189,7 @@ $SettingsName = 'victory-settings.txt'
 # Only the self-test points it elsewhere (a TEMP copy).
 $script:SettingsDir = $repo
 $IniName = 'launcher.ini'
-$DefaultSettingsHeader = "# Saved by $($script:XiaohuBrand) F1 settings menu; applied over play settings at start (empty = unset)."
+$DefaultSettingsHeader = "# Saved by $($script:XiaohuBrand) F1 settings menu; applied over play settings at start (NAME= with no value counts too: the default, before Classic's settings.ini; in Classic, VICTORY_MENU_FRAMEGEN= is off. No line: unset)."
 
 # Public release repository constants (single source for automatic update checks; generic User-Agent only).
 $UpdateLatestApiUrl = 'https://api.github.com/repos/larpxiaohu/xiaohu-launcher/releases/latest'
@@ -2595,6 +2634,30 @@ function Get-FgNeedsUpscalerHint([string]$UpscalerId, [string]$FrameGenId) {
     return ''
 }
 
+# What stands beside 3x and more of frame generation, in every language: here and not in locales\, as victory.exe is built from those. First what it is like;
+# second who makes as many, where the chosen generator does not. It is only said: the choice stays the player's.
+$FgManySaid = @{
+    'en' = @('3x and more show more pictures, but they can come unevenly when your processor is busy. If it stutters, choose 2x.', 'DLSS on an RTX 40, FSR and XeSS make 2x at most; MVFG makes 3x and more on any card.')
+    'de' = @('Ab 3x siehst du mehr Bilder, sie k\u00f6nnen aber ungleichm\u00e4\u00dfig kommen, wenn dein Prozessor viel zu tun hat. Ruckelt es, nimm 2x.', 'DLSS auf einer RTX 40, FSR und XeSS machen h\u00f6chstens 2x; MVFG macht 3x und mehr auf jeder Karte.')
+    'es' = @('Con 3x o m\u00e1s ves m\u00e1s im\u00e1genes, pero pueden llegar de forma irregular cuando el procesador est\u00e1 muy ocupado. Si va a tirones, elige 2x.', 'DLSS en una RTX 40, FSR y XeSS llegan como mucho a 2x; MVFG hace 3x y m\u00e1s en cualquier tarjeta.')
+    'fr' = @('\u00c0 partir de 3x, tu vois plus d''images, mais elles peuvent arriver irr\u00e9guli\u00e8rement quand le processeur est tr\u00e8s occup\u00e9. Si \u00e7a saccade, choisis 2x.', 'DLSS sur une RTX 40, FSR et XeSS font 2x au maximum ; MVFG fait 3x et plus sur toutes les cartes.')
+    'it' = @('Da 3x in su vedi pi\u00f9 immagini, ma possono arrivare in modo irregolare quando il processore \u00e8 molto occupato. Se va a scatti, scegli 2x.', 'DLSS su una RTX 40, FSR e XeSS arrivano al massimo a 2x; MVFG fa 3x e oltre su qualsiasi scheda.')
+    'pl' = @('Od 3x wida\u0107 wi\u0119cej obraz\u00f3w, ale mog\u0105 pojawia\u0107 si\u0119 nier\u00f3wno, gdy procesor jest mocno zaj\u0119ty. Je\u015bli obraz si\u0119 przycina, wybierz 2x.', 'DLSS na RTX 40, FSR i XeSS daj\u0105 najwy\u017cej 2x; MVFG daje 3x i wi\u0119cej na ka\u017cdej karcie.')
+    'pt-BR' = @('Com 3x ou mais voc\u00ea v\u00ea mais imagens, mas elas podem chegar de forma irregular quando o processador est\u00e1 muito ocupado. Se engasgar, escolha 2x.', 'DLSS em uma RTX 40, FSR e XeSS fazem no m\u00e1ximo 2x; o MVFG faz 3x ou mais em qualquer placa.')
+    'ru' = @('\u0421 3x \u0438 \u0432\u044b\u0448\u0435 \u0432\u0438\u0434\u043d\u043e \u0431\u043e\u043b\u044c\u0448\u0435 \u043a\u0430\u0434\u0440\u043e\u0432, \u043d\u043e \u043e\u043d\u0438 \u043c\u043e\u0433\u0443\u0442 \u0438\u0434\u0442\u0438 \u043d\u0435\u0440\u043e\u0432\u043d\u043e, \u043a\u043e\u0433\u0434\u0430 \u043f\u0440\u043e\u0446\u0435\u0441\u0441\u043e\u0440 \u0441\u0438\u043b\u044c\u043d\u043e \u0437\u0430\u043d\u044f\u0442. \u0415\u0441\u043b\u0438 \u043a\u0430\u0440\u0442\u0438\u043d\u043a\u0430 \u0434\u0451\u0440\u0433\u0430\u0435\u0442\u0441\u044f, \u0432\u044b\u0431\u0435\u0440\u0438\u0442\u0435 2x.', 'DLSS \u043d\u0430 RTX 40, FSR \u0438 XeSS \u0434\u0430\u044e\u0442 \u043d\u0435 \u0431\u043e\u043b\u044c\u0448\u0435 2x; MVFG \u0434\u0430\u0451\u0442 3x \u0438 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0430 \u043b\u044e\u0431\u043e\u0439 \u0432\u0438\u0434\u0435\u043e\u043a\u0430\u0440\u0442\u0435.')
+    'tr' = @('3x ve \u00fczeri daha \u00e7ok g\u00f6r\u00fcnt\u00fc g\u00f6sterir, ancak i\u015flemci yo\u011funken g\u00f6r\u00fcnt\u00fcler d\u00fczensiz gelebilir. Tak\u0131lma olursa 2x se\u00e7in.', 'RTX 40 \u00fczerinde DLSS, FSR ve XeSS en fazla 2x yapar; MVFG her kartta 3x ve \u00fczerini yapar.')
+    'cs' = @('Od 3x uvid\u00edte v\u00edc sn\u00edmk\u016f, ale kdy\u017e je procesor hodn\u011b vyt\u00ed\u017een\u00fd, mohou p\u0159ich\u00e1zet nerovnom\u011brn\u011b. Pokud se obraz trh\u00e1, zvolte 2x.', 'DLSS na RTX 40, FSR a XeSS zvl\u00e1dnou nejv\u00fd\u0161 2x; MVFG zvl\u00e1dne 3x a v\u00edc na ka\u017ed\u00e9 kart\u011b.')
+    'zh-CN' = @('3x \u53ca\u4ee5\u4e0a\u4f1a\u663e\u793a\u66f4\u591a\u753b\u9762\uff0c\u4f46\u5904\u7406\u5668\u7e41\u5fd9\u65f6\u753b\u9762\u95f4\u9694\u53ef\u80fd\u4e0d\u5747\u5300\u3002\u5982\u679c\u611f\u5230\u5361\u987f\uff0c\u8bf7\u9009\u62e9 2x\u3002', 'RTX 40 \u4e0a\u7684 DLSS\u3001FSR \u548c XeSS \u6700\u591a\u4e3a 2x\uff1bMVFG \u5728\u4efb\u4f55\u663e\u5361\u4e0a\u90fd\u80fd\u8fbe\u5230 3x \u53ca\u4ee5\u4e0a\u3002')
+    'zh-TW' = @('3x \u4ee5\u4e0a\u6703\u986f\u793a\u66f4\u591a\u756b\u9762\uff0c\u4f46\u8655\u7406\u5668\u5fd9\u788c\u6642\u756b\u9762\u9593\u9694\u53ef\u80fd\u4e0d\u5e73\u5747\u3002\u5982\u679c\u611f\u5230\u5361\u9813\uff0c\u8acb\u9078\u64c7 2x\u3002', 'RTX 40 \u4e0a\u7684 DLSS\u3001FSR \u548c XeSS \u6700\u591a\u70ba 2x\uff1bMVFG \u5728\u4efb\u4f55\u986f\u793a\u5361\u4e0a\u90fd\u80fd\u9054\u5230 3x \u4ee5\u4e0a\u3002')
+}
+function Get-FgManySaid([string]$FrameGenId, [string]$By = '', [string]$GpuName = '', [string]$Tag = 'en', [bool]$Unlocked = $false) {
+    if ($FrameGenId -notmatch '^[3-6]x?$') { return '' }
+    $say = if ($FgManySaid.ContainsKey($Tag)) { $FgManySaid[$Tag] } else { $FgManySaid['en'] }
+    $does = $By -eq 'mvfg' -or ($By -eq 'xess' -and $FrameGenId -in '3', '3x', '4', '4x' -and $GpuName -match '\bIntel\b|\bArc\b') -or ($By -in '', 'default', 'auto', 'dlss' -and ($GpuName -match '\bRTX\s*50\d\d' -or ($Unlocked -and $GpuName -match '\bRTX\s*40\d\d')))
+    $gap = if ($Tag -like 'zh-*') { '' } else { ' ' }
+    return [regex]::Unescape("$($say[0])$(if (-not $does) { "$gap$($say[1])" })")
+}
+
 # XeSS is chosen and its file is in none of the folders the game looks in ('' where it is, or $Root is not known).
 function Get-XessFileHint([string]$UpscalerId, [string]$Root) {
     if ($UpscalerId -ine 'xess' -or -not $Root) { return '' }
@@ -2721,6 +2784,15 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
                 $s = $s | Select-Object -Property *
                 $s.default = if (-not $radeonEnded -and (Test-RadeonFastByItself $GpuName)) { 'on' } else { 'off' }
             }
+            # Every language whose words lie here is offered, also where the program beside it is older and does not name it: the launcher speaks it all the same.
+            if ($sid -eq 'language') {
+                $more = @(foreach ($tag in $SupportedLocales) {
+                        if (@($s.values | Where-Object { [string]$_.id -ieq $tag }).Count) { continue }
+                        $name = try { [Globalization.CultureInfo]::GetCultureInfo($tag).NativeName } catch { $tag }
+                        [pscustomobject]@{ id = $tag; value = $tag; label_key = $null; label_detail_key = $null; label_detail_fallback = $null; label_fallback = $name.Substring(0, 1).ToUpperInvariant() + $name.Substring(1); aliases = @($tag); writes = @([pscustomobject]@{ key = [string]$s.key; value = $tag }) }
+                    })
+                if ($more.Count) { $s = $s | Select-Object -Property *; $s.values = @($s.values) + $more }
+            }
             # Add the Native-only XeSS frame generator spec on a shallow copy so Classic schema stays untouched.
             if ($isNativeEngine -and $sid -eq 'frame_generator' -and -not (@($s.values | Where-Object { [string]$_.id -ieq 'xess' }).Count)) {
                 $s = $s | Select-Object -Property *
@@ -2811,6 +2883,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
                 Label         = (Resolve-LocaleText $msgs ([string]$s.label_key) ([string]$s.label_fallback))
                 About         = if ($isNativeEngine -and $sid -eq 'reflex') { Get-ReflexAbout ([string]$LocaleInfo.Tag) } else { (Resolve-LocaleText $msgs ([string]$s.about_key) ([string]$s.about_fallback)) }
                 Hint          = if ($radeonEnded) { Get-RadeonFastNote $radeonEnded } else { '' }
+                Many          = ''   # (beside 3x and more of frame generation: Get-FgManySaid)
                 Key           = [string]$s.key
                 Kind          = [string]$s.kind
                 DefaultId     = [string]$s.default
@@ -2870,6 +2943,14 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             $fgKept = (Resolve-FrameGenTimes $fgX $fgBy (Test-CardWithoutDlss $GpuName) $CardMB ((Get-NamedLine 'FG_NO_8GB_CAP' $keyMap $null) -eq '1') { 240 } $keepSavedX).Why -notin 'memory', 'fsr'
         }
         $itemsById['frame_generation'].Hint = if ($fgNeedsUpscalerHint) { $fgNeedsUpscalerHint } else { Get-FgSmallCardHint $fgCurId $CardMB 7000 $Card8BelowMB $fgKept }
+        # (Not where it starts as 2x anyway, on a small card or without an upscaler.)
+        if (-not $fgNeedsUpscalerHint -and ($fgKept -or $CardMB -le 0 -or $CardMB -ge $Card8BelowMB)) {
+            $fgMaker = if ($itemsById.ContainsKey('frame_generator')) { [string]$itemsById['frame_generator'].CurrentId } else { '' }
+            $fgOpen = $itemsById.ContainsKey('mfg_unlocker') -and [string]$itemsById['mfg_unlocker'].CurrentId -eq 'on'
+            $fgItem = $itemsById['frame_generation']
+            $fgItem.Many = Get-FgManySaid $fgCurId $fgMaker $GpuName ([string]$LocaleInfo.Tag) $fgOpen
+            if ($fgItem.Many) { $fgItem.Hint = "$($fgItem.Hint) $($fgItem.Many)".Trim() }
+        }
     }
     # What "default" of the frame-rate cap is on this screen, in place of "Title".
     if ($itemsById.ContainsKey('frame_rate') -and (Get-Command Get-DefaultFrameRate -ErrorAction SilentlyContinue)) {
@@ -2905,7 +2986,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
     foreach ($twin in $allItems) {
         $first = $itemsById[$twin.Id]
         if ([object]::ReferenceEquals($twin, $first)) { continue }
-        foreach ($part in 'Slider', 'Scale', 'Hint', 'About', 'Choices') { $twin.$part = $first.$part }
+        foreach ($part in 'Slider', 'Scale', 'Hint', 'Many', 'About', 'Choices') { $twin.$part = $first.$part }
     }
 
     return [pscustomobject]@{
@@ -3085,7 +3166,7 @@ function Get-SelfTestSchemaFixture {
     $raw = @'
 {
   "version": 1,
-  "header": "# Saved by @@BRAND@@ F1 settings menu; applied over play settings at start (empty = unset).",
+  "header": "# Saved by @@BRAND@@ F1 settings menu; applied over play settings at start (NAME= with no value counts too: the default, before Classic's settings.ini; in Classic, VICTORY_MENU_FRAMEGEN= is off. No line: unset).",
   "pages": [
     {"id": "xiaohu", "label_key": "menu.page.xiaohu", "label_fallback": "Xiaohu", "about_key": "menu.page_about.xiaohu", "about_fallback": "@@BRAND@@ - Upscaling, Frame Gen, Overlays, DualSense & Saves."},
     {"id": "controller", "label_key": "menu.page.controller", "label_fallback": "Controller", "about_key": "menu.page_about.controller", "about_fallback": "Sticks, vibration, PlayStation controllers and what each button does."},
@@ -6651,6 +6732,16 @@ function Test-WishParts([scriptblock]$check) {
             })
         $modeHand = Get-WishPlan 'picture' $top (New-WishState @() @{ mode = '5' })
         & $check ($wrong.Count -eq 0 -and $modeHand.Mode -eq '5' -and -not $modeHand.Set.Contains('mode') -and (Get-WishSaid $modeHand 'en')[1] -like '*What you have chosen yourself stays as it is.') "a choice made by hand stays ($($hand.Count) kinds, both questions)$(if ($wrong.Count) { ": not $($wrong -join '; ')" })"
+        # ... and are named: what F1 has saved (GitHub issue 43), a mode that is the look's own, and what an answer itself had set.
+        $stPc = & $pc 'NVIDIA GeForce RTX 4070' 12010 31820 'AMD Ryzen 7 5700X' 16
+        $stF1 = New-WishState (& $e @('VICTORY_MENU_DLSS=', 'VICTORY_MENU_FPS=', 'VICTORY_FRAME_INTERVAL_MS=')) @{ mode = '6'; mode_chosen = '1'; render_scale_chosen = '1' } @{ upscaler = 'dlss'; upscaler_mode = 'balanced' }
+        $stGot = @(foreach ($wish in 'fps', 'balanced', 'picture') { @(Get-WishStays $wish $stPc $stF1) -join ' ' }) -join '/'
+        $stGot += '|' + (@(Get-WishStays 'balanced' $stPc (New-WishState @() @{ mode = '3'; mode_chosen = '1' })) -join ' ') + '|' + (@(Get-WishStays 'picture' $stPc (New-WishState (& $e @('VICTORY_MENU_DLSS=performance')) @{ own = 'VICTORY_MENU_DLSS:performance' })) -join ' ') +
+            '|' + (@(Get-WishStays 'balanced' $stPc (New-WishState (& $e @('VICTORY_MENU_FRAMEGEN=0')) @{})) -join ' ')
+        $stTags = @(foreach ($tag in $SupportedLocales) { foreach ($k in 'stays', 'mode_both', 'mode_fg', 'mode_free') { $l = Get-TableText $WishMoreSaid $k @('#6#') $tag; if (-not $WishMoreSaid.ContainsKey($tag) -or $l -notlike '*#6#*' -or $l -match '\{' -or ($tag -ne 'en' -and $l -ceq (Get-TableText $WishMoreSaid $k @('#6#') 'en'))) { "$tag.$k" } } })
+        & $check ($stGot -ceq 'mode scale cap/mode/mode scale|||fg' -and -not $stTags.Count -and (Get-WishStaysLine @() 'en') -ceq '' -and (Get-WishStaysLine @('scale', 'fg') 'en') -like '*Upscaler Mode, Frame Generation*') "a look names what stays as the player chose it, and nothing else ($stGot; $($stTags -join ' '))"
+        $stOn = @(foreach ($m in @('3', '6', $false), @('3', '1', $false), @('2', '3', $false), @('6', '3', $false), @('3', '5', $true)) { $l = Get-ModeTurnsOnLine $m[1] (Get-ModeExpectedValues $m[0] 'native' 12282 $m[2]) (Get-ModeExpectedValues $m[1] 'native' 12282 $m[2]) 'en'; "$($l -match 'with frame generation') $($l -match 'without a frame limit')" }) -join '|'
+        & $check ($stOn -ceq 'True True|False False|True False|False False|False True') "a click on a mode says what it turns on ($stOn)"
         $held = & $pc 'NVIDIA GeForce RTX 4070' 12010 31820 'AMD Ryzen 7 5700X' 16; $held.CpuHeld = $true
         $heldGot = @(foreach ($wish in 'fps', 'balanced', 'picture') { & $flat (Get-WishPlan $wish $held $free).Set }) -join ' / '
         & $check ($heldGot -ceq 'cap=60 weak=1 / weak=1 / scale=quality rt=1') "where the processor held Classic back more fps come from less to do, not from a smaller picture ($heldGot)"
@@ -6901,6 +6992,21 @@ function Invoke-SelfTestHeadless {
         & $check ((Resolve-LocaleTag 'it') -eq 'it' -and (Resolve-LocaleTag 'it-IT') -eq 'it' -and (Resolve-LocaleTag 'cs') -eq 'cs' -and (Resolve-LocaleTag 'cs_CZ') -eq 'cs') 'Resolve-LocaleTag supports Italian (it) and Czech (cs)'
         $whenOff = @(foreach ($tag in $SupportedLocales) { $w = @(Get-F1WhenWords (Read-LocaleCatalog $repo $tag)); if ($w.Count -ne 2 -or -not $w[0] -or -not $w[1] -or ($tag -ne 'en' -and ($w[0] -ceq 'LIVE' -or $w[1] -ceq 'NEXT START'))) { $tag } })
         & $check (-not $whenOff.Count -and (@(Get-F1WhenWords $locEn) -join '|') -ceq 'LIVE|NEXT START') "the marks at once and next start are said in every language$(if ($whenOff.Count) { ": not in $($whenOff -join ', ')" })"
+        # 3x and more of frame generation: what it is like is said beside it, in every language, and who makes as many where the chosen one does not.
+        $fmTags = @($SupportedLocales | Where-Object { -not $FgManySaid.ContainsKey($_) -or (Get-FgManySaid '3x' 'fsr' '' $_) -notmatch '3x.+2x.+MVFG' -or ($_ -ne 'en' -and (Get-FgManySaid '3x' '' '' $_) -ceq (Get-FgManySaid '3x')) })
+        $fmOne = (Get-FgManySaid '3x' 'mvfg').Length
+        $fmSaid = foreach ($c in @('2x', 'fsr', ''), @('default', '', ''), @('off', '', ''), @('3x', 'mvfg', 'NVIDIA GeForce RTX 4070'), @('3x', 'default', 'NVIDIA GeForce RTX 4070'), @('4x', 'default', 'NVIDIA GeForce RTX 5080'), @('6x', 'fsr', 'NVIDIA GeForce RTX 5080'), @('3x', 'default', 'AMD Radeon RX 7800 XT')) { $n = (Get-FgManySaid $c[0] $c[1] $c[2]).Length; if (-not $n) { '-' } elseif ($n -eq $fmOne) { 'one' } elseif ($n -gt $fmOne) { 'both' } }
+        $fmRow = foreach ($x in '2', '3') { $i = (New-F1SettingsModel $schema @(ConvertTo-SettingEntry "VICTORY_MENU_FRAMEGEN=$x") $locEn @{} 'NVIDIA GeForce RTX 4070' -CardMB 12282 -Engine 'native').ItemsById['frame_generation']; "$($i.CurrentId) $([bool]$i.Many) $([bool]$i.Hint)" }
+        & $check (-not $fmTags.Count -and ($fmSaid -join ' ') -ceq '- - - one both one both both' -and ($fmRow -join '|') -ceq '2x False False|3x True True') "3x and more of frame generation: said beside it that they can come unevenly, in every language, and who makes as many ($($fmSaid -join ' '); $($fmRow -join '|'); $($fmTags -join ' '))"
+        # A program that is older than the languages here: all of them are offered, each once, and a choice is written as the others are.
+        $lgRow = $model0.ItemsById['language']; $lgIds = @($lgRow.Choices | ForEach-Object { $_.Id }); $lgSet = New-Object System.Collections.ArrayList
+        Apply-F1SettingToEntries $lgRow.Spec 'cs' $lgSet $model0.Header
+        $lgSaid = "$(@($SupportedLocales | Where-Object { $_ -notin $lgIds }).Count) $($lgIds.Count - @($lgIds | Select-Object -Unique).Count) $((Get-EntriesKeyMap $lgSet)['XIAOHU_LANGUAGE']) $(@($lgRow.Choices | Where-Object { $_.Id -eq 'cs' })[0].Label.Length)"
+        & $check ($lgSaid -ceq '0 0 cs 7') "every language whose words lie here can be chosen, also beside an older program ($lgSaid)"
+        # The launcher after a tune: it closes once that is done and the game has played on for a while, not while it starts anew.
+        $tnT = [datetime]'2027-01-01'; $tn = $null
+        $tnSaid = foreach ($c in @($false, $true, 0), @($true, $true, 10), @($true, $true, 50), @($true, $false, 60), @($true, $true, 70), @($true, $true, 131)) { $tn = Get-TunePlayedSince $tn $c[0] $c[1] $tnT.AddSeconds($c[2]); if ($tn) { [int]($tnT.AddSeconds($c[2]) - $tn).TotalSeconds } else { '-' } }
+        & $check (($tnSaid -join ' ') -ceq '- 0 40 - 0 61') "after a tune the time the game plays on is counted from its last new start ($($tnSaid -join ' '))"
         # Reflex: off by itself with Native, said in every language, an old "on" gone once and a new one kept.
         $rxTags = @($SupportedLocales | Where-Object { -not $ReflexAbout.ContainsKey($_) -or (Get-ReflexAbout $_) -notmatch 'fps' -or ($_ -ne 'en' -and (Get-ReflexAbout $_) -ceq (Get-ReflexAbout 'en')) })
         $rxModel = { param([string]$Engine, [string]$Tag) $m = New-F1SettingsModel $schema @() (Read-LocaleCatalog $repo $Tag) @{} -Engine $Engine; $r = $m.ItemsById['reflex']; "$($r.CurrentId)/$(@($r.Choices | Where-Object { $_.Id -eq 'default' })[0].Label)/$($r.About.StartsWith((Get-ReflexAbout $Tag).Substring(0, 12)))" }
@@ -7446,7 +7552,8 @@ function Invoke-SelfTestHeadless {
         Write-SettingsFile $sp $reEntries2
         $mDef = New-F1SettingsModel $schema (Read-SettingsFile $sp) $locEn @{}
         & $check ($mDef.ItemsById['upscaler'].CurrentId -eq 'default') 'upscaler=default clears stale VICTORY_MENU_DLSS=off cleanly'
-        & $check ((-not $mDef.FgNeedsUpscalerHint) -and (-not $mDef.ItemsById['frame_generation'].Hint)) 'restoring upscaler clears frame-generation-needs-upscaler hint'
+        # (Its 4x keeps the line on 3x and more.)
+        & $check ((-not $mDef.FgNeedsUpscalerHint) -and $mDef.ItemsById['frame_generation'].Many -and $mDef.ItemsById['frame_generation'].Hint -ceq $mDef.ItemsById['frame_generation'].Many) 'restoring upscaler clears frame-generation-needs-upscaler hint'
         # Ray tracing on a card under 10 GB: a hint only, no setting written.
         # Cards without mesh shaders are told so; cards that have them, and unknown names, are not.
         $noMesh = @('NVIDIA GeForce GTX 1060 6GB', 'NVIDIA GeForce GTX 1080 Ti', 'NVIDIA GeForce GTX 970', 'NVIDIA GeForce GT 1030', 'AMD Radeon RX 5700 XT', 'AMD Radeon RX 5500M', 'AMD Radeon RX 580', 'Radeon RX Vega 56', 'Intel(R) UHD Graphics 770')
@@ -7998,7 +8105,7 @@ function Invoke-SelfTestHeadless {
         if ($fnStartIdx -ge 0 -and $endIdx -gt $fnStartIdx) {
             $helperSrc = ($pfLines[$fnStartIdx..$endIdx]) -join "`r`n"
             $pfTestRes = & {
-                Invoke-Expression $helperSrc
+                . ([scriptblock]::Create($helperSrc))
                 $allOk = $true
                 foreach ($mv in $schemaUpscalerModes) {
                     if ((Resolve-MenuDlssMode $mv 'quality') -ne $mv) { $allOk = $false }
@@ -9861,7 +9968,8 @@ function Invoke-SelfTestHeadless {
             function Test-Avx2Known { $avx }
             Get-PrepareFailureText $code $lines $last $dir
         }
-        $exMissing = "$($StartEnglish.d3d12_missing.Substring(0, 30))*"; $exRefused = "$($StartEnglish.card_refused.Substring(0, 30))*"
+        # (In the language of this PC, as the text itself comes in it: GitHub issue 42.)
+        $exMissing, $exRefused = foreach ($k in 'd3d12_missing', 'card_refused') { $t = Get-StartText $k; "$([Management.Automation.WildcardPattern]::Escape($t.Substring(0, [Math]::Min(30, [int]($t.Length / 2)))))*" }
         $exBad = @(
             @('Windows too old', (& $exSaid 78 (@($exTooOld) + $exNoCard) $exDir), "$exMissing*no enhanced barriers*"),
             @('card', (& $exSaid 78 $exNoCard $exOk), "$exRefused*no enhanced barriers*"),
@@ -9905,7 +10013,7 @@ function Invoke-SelfTestHeadless {
         & $check ($gnShort.Stop -and $gnShort.Text -like '*game_scarlett_master.exe*0 bytes*' -and -not $gnCloud.Stop -and $gnCloud.Text -like '*game_scarlett_master.exe*' -and -not $gnOk.Stop -and $gnOk.Text -eq '') 'a cut-off copy of the game stops the start, one in cloud storage is only named'
 
         # The program as a link, as made to keep one copy of the game on another drive. (Needs developer mode or an
-        # administrator: left out where Windows makes none.) What it leads to counts, and one that leads nowhere is no short copy.
+        # administrator: left out where Windows makes none.) What it leads to counts, and one that leads nowhere is a missing game, no short copy.
         $lnDirs = @{}
         foreach ($c in @('whole', $ghOkExe), @('short', (Join-Path $fake 'game_scarlett_master.exe')), @('nowhere', (Join-Path $tmp 'gone.exe'))) {
             $lnDirs[$c[0]] = Join-Path $tmp "link $($c[0])"; [void][IO.Directory]::CreateDirectory($lnDirs[$c[0]])
@@ -9916,7 +10024,7 @@ function Invoke-SelfTestHeadless {
         [IO.Directory]::Delete((Join-Path $tmp 'link folder'))
         if ((Get-Item -LiteralPath (Join-Path $lnDirs.whole 'game_scarlett_master.exe') -Force -ErrorAction SilentlyContinue).Attributes -band [IO.FileAttributes]::ReparsePoint) {
             $lnGot = @(foreach ($n in 'whole', 'short', 'nowhere') { (Get-GameExeHealth $lnDirs[$n]).State; [string](Get-GameFileNote $lnDirs[$n]).Stop }) -join ','
-            & $check ($lnGot -eq 'ok,False,incomplete,True,ok,False' -and (Get-GameExeHealth $lnDirs.whole).Bytes -eq (1MB + 64)) "the game's program as a symbolic link starts as the file it leads to (got $lnGot)"
+            & $check ($lnGot -eq 'ok,False,incomplete,True,missing,False' -and (Get-GameExeHealth $lnDirs.whole).Bytes -eq (1MB + 64)) "the game's program as a symbolic link starts as the file it leads to (got $lnGot)"
         } else { Write-Host 'ok: (Windows makes no symbolic links for this user: that test is left out)' }
         & $check ($lnFolder.State -eq 'ok') 'a game folder that is a junction is the folder it leads to'
 
@@ -12345,6 +12453,7 @@ $Xaml = @'
                   <WrapPanel Margin="0,11,0,-6">
                     <Button x:Name="EngineFailClassicBtn" Style="{StaticResource AccentBtn}" Content="" Padding="16,8" Margin="0,0,8,6"/>
                     <Button x:Name="EngineFailAgainBtn" Content="" Padding="16,8" Margin="0,0,8,6"/>
+                    <Button x:Name="EngineFailRenameBtn" Content="" Padding="16,8" Margin="0,0,8,6" Visibility="Collapsed"/>
                     <Button x:Name="EngineFailPlayBtn" Content="" Padding="16,8" Margin="0,0,8,6" Visibility="Collapsed"/>
                     <Button x:Name="EngineFailLogBtn" Content="" Padding="16,8" Margin="0,0,8,6"/>
                     <Button x:Name="EngineFailCloseBtn" Style="{StaticResource GhostBtn}" Content="" Padding="12,8" Margin="0,0,0,6"/>
@@ -16919,6 +17028,7 @@ function Update-ModeWords($Screen) {
 }
 
 function Update-ModeVisuals {
+    if ($script:OneAnswer -and $null -ne $script:OneAnswer.Words) { $script:OneAnswer.Words = $true; return }   # (once, at the end of the press)
     Update-ModeWords (Get-ModeScreen)
     foreach ($m in $Modes) {
         $on = $m.Id -eq $script:Mode
@@ -17265,7 +17375,7 @@ function Test-ModeUndoIsFgOff([hashtable]$Ini) { return ("$($Ini['mode_undo_rows
 
 function Invoke-ModeClicked([string]$Id) {
     if ($ModeIds -notcontains $Id) { return }
-    $modeChanged = ("$($script:Mode)" -ne $Id)
+    $modeChanged = ("$($script:Mode)" -ne $Id); $modeWas = "$($script:Mode)"
     if ($script:StartVisualPlan -and $Id -ne $script:StartVisualPlan.Mode) { Save-StartVisMark '' }
     $script:ModeChangedInSession = $true
     $script:Ram16ChangedInSettings = $false
@@ -17294,6 +17404,14 @@ function Invoke-ModeClicked([string]$Id) {
     $ui.RecUse.IsEnabled = $script:Recommended -and $script:Mode -ne $script:Recommended
     Update-ModeVisuals
     if ($script:F1Model) { $script:SetStamp = ''; Update-SettingsUi }
+    # (What the click turned on with it: a mode's card is easily hit, and nothing else on the page says so.)
+    if ($modeChanged) {
+        try {
+            $mb = if ($script:Readings -and $script:Readings.CardMB) { [int64]$script:Readings.CardMB } else { [int64]0 }; $rx = [bool]($script:Readings -and $script:Readings.NativeRadeon)
+            $on = Get-ModeTurnsOnLine $Id (Get-ModeExpectedValues $modeWas $script:Engine $mb $rx) (Get-ModeExpectedValues $Id $script:Engine $mb $rx) (Get-AskLanguage)
+            if ($on) { Set-Status $on }
+        } catch { }
+    }
     try { Show-SixtyCard } catch { }
     Show-WeakCpu
     Start-ShaderStatusRefresh
@@ -17527,8 +17645,11 @@ function Show-DlssNotice {
     if (Get-WindowGameIni) { Update-GameIniRows }
     $sp = Get-SettingsPath
     $map = Read-VictorySettingsMap $sp
-    # (Native asks about them itself before its start, and looks in more places.)
-    $show = $script:Engine -ne 'native' -and (Test-RtxDlssMissing ([string]$r.GpuName) ([bool]$r.Dlss) $map $script:GameIniRows)
+    # (Native looks in more places, and what its F1 menu kept of the upscaler comes first there. It asks once more before its start.)
+    $native = $script:Engine -eq 'native'
+    $has = if ($native -and $script:NativeScriptReady) { Test-NativeDlssFiles $repo $map } else { [bool]$r.Dlss }
+    $other = $native -and $script:NativeOwnWords -and "$($script:NativeOwnWords['upscaler'])" -in 'off', 'fsr', 'xess'
+    $show = -not $other -and (Test-RtxDlssMissing ([string]$r.GpuName) $has $map $script:GameIniRows)
     $amdNote = if (-not $show -and $r.AmdFsr4 -and -not $r.Fsr) { Get-DlssFetchNote (Join-Path $repo 'amd-sdk') } else { @{ Kind = '' } }
     if (-not $show -and -not $amdNote.Kind) {
         $ui.DlssNoticeCard.Visibility = 'Collapsed'
@@ -17536,6 +17657,8 @@ function Show-DlssNotice {
     }
     $lang = Get-DesiredLocaleTag (Read-SettingsFile $sp)
     $say = if ($show) { Get-DlssNotice $map $repo $lang } else { @{ Get = $true; Text = (Get-DlssText 'fsr_failed' @((Get-DlssFetchWhyText $amdNote $lang -Amd)) $lang) } }
+    # (PLAY fetches them for Classic alone.)
+    if ($show -and $native -and $say.Text -ceq (Get-DlssText 'missing_play' @() $lang)) { $say.Text = Get-NativeText 'ask_dlss' @() $lang }
     $ui.DlssNoticeGetBtn.Tag = if ($show) { 'dlss' } else { 'fsr' }
     $ui.DlssNoticeText.Text = $say.Text
     $ui.DlssNoticeGetBtn.Visibility = if ($say.Get) { 'Visible' } else { 'Collapsed' }
@@ -18077,7 +18200,7 @@ function Show-TexturesAhead {
         $ui.TxStopBtn.Visibility = if ($running) { 'Visible' } else { 'Collapsed' }
         $ui.TxStopBtn.Content = Get-TxText 'btn_stop' @() $lang
         $ui.TxStopBtn.IsEnabled = $running
-        $usedDel = if ($st -and $st.Bytes -gt 0) { [int64]$st.Bytes } else { [int64]$local.Bytes }
+        $usedDel = Get-TexturesAheadShownBytes -StateBytes $(if ($st -and $st.Bytes -gt 0) { [int64]$st.Bytes } else { [int64]0 }) -LocalInfo $local
         $freeDel = if ($st -and $st.Free -ge 0) { [int64]$st.Free } else { [int64]$local.Free }
         $drvDel = if ($local.DriveRoot) { $local.DriveRoot } else { '?' }
         $ui.TxSpace.Text = if ($freeDel -ge 0) { Get-TxText 'space_line' @((Format-TxGB $usedDel), $drvDel, (Format-TxGB $freeDel)) $lang } else { Get-TxText 'space_unknown' @((Format-TxGB $usedDel)) $lang }
@@ -18292,20 +18415,21 @@ function Show-TexturesAhead {
     }
     $ui.TxChoiceHint.Text = $choiceLine
 
+    $shownBytes = if ($running) { $usedBytes } else { Get-TexturesAheadShownBytes -StateBytes $usedBytes -LocalInfo $local }
     if ($freeBytes -ge 0) {
         $freeAfterBytes = [Math]::Max([int64]0, $freeBytes + $roomBytes - $targetBytes)
         $roomLine = Get-TxText 'slider_room_line' @($targetGB, (Format-TxGB $freeAfterBytes), $drv) $lang
-        if (-not $running -and $usedBytes -gt 0 -and $st -and $st.Needs -gt 0) {
-            $ui.TxSpace.Text = "$(Get-TxText 'space_need' @((Format-TxGB $usedBytes), (Format-TxGB $st.Needs), $drv, (Format-TxGB $freeBytes)) $lang)`n$roomLine"
-        } elseif ($usedBytes -gt 0 -and -not $running) {
-            $ui.TxSpace.Text = "$(Get-TxText 'space_line' @((Format-TxGB $usedBytes), $drv, (Format-TxGB $freeBytes)) $lang)`n$roomLine"
-        } elseif ($usedBytes -gt 0) {
-            $ui.TxSpace.Text = Get-TxText 'space_line' @((Format-TxGB $usedBytes), $drv, (Format-TxGB $freeBytes)) $lang
+        if (-not $running -and $shownBytes -gt 0 -and $st -and $st.Needs -gt 0) {
+            $ui.TxSpace.Text = "$(Get-TxText 'space_need' @((Format-TxGB $shownBytes), (Format-TxGB $st.Needs), $drv, (Format-TxGB $freeBytes)) $lang)`n$roomLine"
+        } elseif ($shownBytes -gt 0 -and -not $running) {
+            $ui.TxSpace.Text = "$(Get-TxText 'space_line' @((Format-TxGB $shownBytes), $drv, (Format-TxGB $freeBytes)) $lang)`n$roomLine"
+        } elseif ($shownBytes -gt 0) {
+            $ui.TxSpace.Text = Get-TxText 'space_line' @((Format-TxGB $shownBytes), $drv, (Format-TxGB $freeBytes)) $lang
         } else {
             $ui.TxSpace.Text = $roomLine
         }
     } else {
-        $ui.TxSpace.Text = Get-TxText 'space_unknown' @((Format-TxGB $usedBytes)) $lang
+        $ui.TxSpace.Text = Get-TxText 'space_unknown' @((Format-TxGB $shownBytes)) $lang
     }
 
     $warnLines = New-Object System.Collections.Generic.List[string]
@@ -18469,7 +18593,7 @@ function Show-TexturesAhead {
     }
     $ui.TxStartBtn.IsEnabled = (-not $script:ReadOnlyMode -and $check.Ok -and $actionKind -ne 'done' -and $placeThere)
     $ui.TxDeleteBtn.Content = Get-TxText 'btn_delete' @() $lang
-    $ui.TxDeleteBtn.IsEnabled = (-not $script:ReadOnlyMode -and ($roomBytes -gt 0 -or $stateWord -in @('part', 'ready', 'old')) -and -not (Test-TxGameRunning))
+    $ui.TxDeleteBtn.IsEnabled = (-not $script:ReadOnlyMode -and ($roomBytes -gt 0 -or $local.HasData -or $stateWord -in @('part', 'ready', 'old')) -and -not (Test-TxGameRunning))
     try { Show-PlayTexturesAhead } catch { }
 }
 
@@ -18955,6 +19079,8 @@ function Show-Readings($r, $err) {
             Set-Row 'Game' 'bad' "Incomplete copy ($sz)" "game_scarlett_master.exe in $($r.GameDir) is $sz (expected ~117 MB): an incomplete copy or interrupted extraction. Copy the game folder again."
         } elseif ($r.GameExeState -eq 'cloud') {
             Set-Row 'Game' 'bad' 'Cloud file (not on this PC)' "game_scarlett_master.exe in $($r.GameDir) is a cloud placeholder (OneDrive or similar). Right-click the game folder > Always keep on this device, or copy it outside cloud storage."
+        } elseif ($r.GameExeState -eq 'missing') {
+            Set-Row 'Game' 'bad' 'Missing (dead link)' "game_scarlett_master.exe in $($r.GameDir) cannot be opened (missing target or broken link). Browse to choose the game folder again."
         } else {
             Set-Row 'Game' 'ok' $r.GameDir $r.GameFrom
         }
@@ -19653,7 +19779,23 @@ function Sync-F1ControlsFromEntries($Entries) {
     }
 }
 
+# One press asks today's functions the same things many times over, and has the words of the modes written up to four times. Within $Work where Native keeps
+# its files is looked for once (Get-NativePlace), and those words are written once, at the end of it. Inside of another it is that one's.
+$script:OneAnswer = $null
+$script:OneAnswerOff = $false   # (tests: what comes out without it has to be the same)
+function Use-OneAnswer([scriptblock]$Work) {
+    if ($script:OneAnswer -or $script:OneAnswerOff) { & $Work; return }
+    $script:OneAnswer = @{ Places = @{}; Asking = $false; Words = $false; Clock = [Diagnostics.Stopwatch]::StartNew() }
+    try { & $Work }
+    finally {
+        $words = $script:OneAnswer.Words
+        $script:OneAnswer.Words = $null
+        try { if ($words) { Update-ModeVisuals } } finally { $script:OneAnswer = $null }
+    }
+}
+
 function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
+    if (-not $script:OneAnswer -and -not $script:OneAnswerOff) { Use-OneAnswer { Invoke-F1SettingChange $Item $ChoiceId }; return }
     $path = Get-SettingsPath
     try {
         $entries = Read-SettingsForChange $path
@@ -20183,13 +20325,34 @@ function Get-AskPc {
     return $pc
 }
 
+# What of a look does not come, as the player chose it: named, so that nobody waits for a change that stays out. '' for nothing. With Native its own
+# F1 menu counts too, and goes before the settings file.
+function Get-AskStaysLine([string]$Wish, $St, [string]$Lang) {
+    if ($Wish -notin 'fps', 'balanced', 'picture' -or -not $script:Readings) { return '' }
+    try {
+        $now = @{ Map = [ordered]@{}; Ini = $St.Ini; Rows = @{}; Own = $St.Own; ModeByHand = $St.ModeByHand }
+        foreach ($k in $St.Map.Keys) { $now.Map[$k] = $St.Map[$k] }
+        foreach ($k in $St.Rows.Keys) { $now.Rows[$k] = $St.Rows[$k] }
+        if ($script:Engine -eq 'native' -and $script:NativeScriptReady) {
+            $kept = (Read-NativeKeptRows (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo)).Ini
+            if ("$($kept['upscaler'])") { $now.Rows['upscaler'] = "$($kept['upscaler'])" }
+            foreach ($row in 'scale', 'fg', 'rt', 'cap') {
+                $v = "$($kept[$WishRows[$row].Ini[0]])"; if (-not $v) { continue }
+                foreach ($n in $WishRows[$row].Names) { $now.Map.Remove($n) }
+                $now.Rows[$WishRows[$row].Ini[0]] = $v
+            }
+        }
+        return (Get-WishStaysLine @(Get-WishStays $Wish (Get-AskPc) $now) $Lang)
+    } catch { return '' }
+}
+
 # The lines for what was set last, from what launcher.ini keeps for Undo.
 function Get-AskDoneLines([hashtable]$Ini, $St, [string]$Lang) {
     $next = Get-WishText 'from_next' @() $Lang
     if ("$($Ini['undo_about'])" -eq 'wish' -and "$($Ini['wish'])" -eq 'pro') { return @((Get-WishText 'pro_said' @() $Lang), "$(Get-WishText 'pro_why' @() $Lang) $next") }
     if ("$($Ini['undo_about'])" -eq 'wish' -and "$($Ini['wish'])" -in 'fps', 'balanced', 'picture') {
         $said = Get-WishSaid (Get-WishPlan "$($Ini['wish'])" (Get-AskPc) $St) $Lang
-        return @($said[0], "$($said[1]) $next")
+        return @($said[0], "$($said[1]) $next", (Get-AskStaysLine "$($Ini['wish'])" $St $Lang))
     }
     $parts = foreach ($m in ("$($Ini['undo'])" -split '\|')) {
         if ($m -notmatch '^([A-Za-z0-9_]+):([^:]*):') { continue }
@@ -20256,6 +20419,7 @@ function Update-AfterAsk {
 
 function Invoke-Ask([string]$Id) {
     if ($script:ReadOnlyMode) { return }
+    if (-not $script:OneAnswer -and -not $script:OneAnswerOff) { Use-OneAnswer { Invoke-Ask $Id }; return }
     $lang = Get-AskLanguage
     $dir = $script:SettingsDir
     try {
@@ -21566,6 +21730,11 @@ function Start-Game {
             Set-Status 'Game files are cloud placeholders, not on this PC.'
             [void][System.Windows.MessageBox]::Show($window, $msg, 'Game files in cloud storage', 'OK', 'Warning')
             return
+        } elseif ($ge.State -eq 'missing') {
+            $msg = if ($script:NuOn -and (Get-Command Get-NuText -ErrorAction SilentlyContinue)) { Get-NuText 'before.nogame' } else { "game_scarlett_master.exe in $($script:Readings.GameDir) cannot be opened (missing target or broken link). Choose the game folder again." }
+            Set-Status $msg
+            [void][System.Windows.MessageBox]::Show($window, $msg, $script:LauncherTitle, 'OK', 'Warning')
+            return
         }
     }
     if (-not (Confirm-ClearLeftoverGameProcesses)) { return }
@@ -22310,10 +22479,36 @@ function Show-EngineFail([string]$Title, [string]$Why = '', [string]$Log = '', [
     if ($Title -eq 'stopped') { $ui.EngineFailText.Text = '' }
     $ui.EngineFailPlayBtn.Visibility = if ($CanPlayAnyway) { 'Visible' } else { 'Collapsed' }
     $ui.EngineFailLogBtn.Visibility = if ($Log) { 'Visible' } else { 'Collapsed' }
+    $ui.EngineFailRenameBtn.Visibility = 'Collapsed'; $script:FolderBlock = $null
     $ui.EngineFailCard.Visibility = 'Visible'
     $ui.EngineFailCard.UpdateLayout()
     $ui.EngineFailCard.BringIntoView()
     Set-Status $ui.EngineFailTitle.Text
+}
+
+# A file or a dead link stands where Native needs a folder (Get-NativeFolderBlock): what it is, what to do, and a button that renames it.
+function Show-NativeFolderBlock($Place, $Block) {
+    $lang = Get-AskLanguage
+    Show-EngineFail 'fail_prepare' (Get-NativeBlockWords $Block $lang)
+    if (-not $Block.MayRename -or $script:ReadOnlyMode) { return }
+    $name = try { Get-NativeBlockOldName $Block.Path } catch { return }
+    $script:FolderBlock = @{ Place = $Place; Block = $Block; Name = $name }
+    $ui.EngineFailRenameBtn.Content = Get-NativeBlockText 'btn' @($name) $lang
+    [Windows.Automation.AutomationProperties]::SetName($ui.EngineFailRenameBtn, [string]$ui.EngineFailRenameBtn.Content)
+    $ui.EngineFailRenameBtn.Visibility = 'Visible'
+}
+function Invoke-NativeFolderRename {
+    $w = $script:FolderBlock
+    if (-not $w -or $script:EngineBusy -or $script:ReadOnlyMode) { return }
+    $lang = Get-AskLanguage
+    $text = Get-NativeBlockAsk $w.Block $w.Name $lang
+    $script:EngineAsked = $text
+    $yes = if ($SelfTest) { $script:EngineAnswer } else { [System.Windows.MessageBox]::Show($window, $text, $script:LauncherTitle, 'YesNo', 'Question') -eq 'Yes' }
+    if (-not $yes) { return }
+    $r = Rename-NativeFolderBlock $w.Place $w.Block $w.Name $lang
+    if ($r.Ok) { $script:FolderBlock = $null; Hide-EngineFail; Set-Status (Get-NativeBlockText 'done' @($w.Name) $lang); return }
+    Show-EngineFail 'fail_prepare' $r.Why
+    Set-Status $r.Why
 }
 
 # Kept in launcher.ini from the start until the game has run for a while: after a PC that froze the next launcher knows of it.
@@ -22567,8 +22762,10 @@ function Start-NativeGame([switch]$SkipPrepare, [string]$First = '') {
     Complete-ModeFgOff
     $menu = Read-VictorySettingsMap (Get-SettingsPath)
     $game = Get-NativeGameDir
-    if (-not (Test-GameDir $game)) { Set-Status (Get-NativeText 'no_game' @() $lang); return }
+    if (-not (Test-GameDir $game)) { Set-Status $(if ($script:NuOn -and (Get-Command Get-NuText -ErrorAction SilentlyContinue)) { Get-NuText 'before.nogame' } else { Get-NativeText 'no_game' @() $lang }); return }
     $place = Get-NativePlace $menu $repo
+    $block = Get-NativeFolderBlock $place
+    if ($block) { Show-NativeFolderBlock $place $block; return }
     if ($place.Trouble) { Show-EngineFail 'fail_start' $place.Trouble; return }
     # (No is Classic, by its name: else PLAY would do nothing but ask, again and again.)
     if (-not (Confirm-NativeFirst $menu $place $game $exe)) { Set-Engine 'classic'; return }
@@ -22585,7 +22782,7 @@ function Start-NativeGame([switch]$SkipPrepare, [string]$First = '') {
     Save-StartVisPlayed
     Save-RenderScale
     $script:Nat = @{ Exe = $exe; Place = $place; Game = $game; Menu = $menu; Play = @{}; Again = $again; SkipPrepare = [bool]$SkipPrepare; Phase = 'look'; Proc = $null; Reads = $null; Lines = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]')
-        State = (New-NativeProgress); Stop = $false; Killed = $false; Said = ''; HeapSaid = ''; CardSaid = ''; HeapRun = $null; Gentle = 0; StopAt = $null; Awake = 0.0; Tick = $null; Started = $null; LineAt = $null; Ids = @{}; Seen = $false; Stable = $false; WindowSince = $null; IdleSince = $null; LogBytes = [int64]-1; LogAt = $null; Cpu = -1.0; CpuAt = $null; Close = ((Get-SavedCloseWhilePlaying $script:SettingsDir) -and $First -ne 'tune'); First = $First }
+        State = (New-NativeProgress); Stop = $false; Killed = $false; Said = ''; HeapSaid = ''; CardSaid = ''; HeapRun = $null; Gentle = 0; StopAt = $null; Awake = 0.0; Tick = $null; Started = $null; LineAt = $null; Ids = @{}; Seen = $false; Stable = $false; WindowSince = $null; IdleSince = $null; LogBytes = [int64]-1; LogAt = $null; Cpu = -1.0; CpuAt = $null; Close = ((Get-SavedCloseWhilePlaying $script:SettingsDir) -and $First -ne 'tune'); Closes = (Get-SavedCloseWhilePlaying $script:SettingsDir); First = $First }
     # (Asked for by the page before the game and not by the first steps: what the watch below needs to know of it.)
     if ($First -eq 'tune' -and -not $script:First) { $script:Nat.Tune = @{ Stamp = @("$([Environment]::GetEnvironmentVariable($NativeTuneVar))" -split ' ')[-1]; When = "$((Read-NativeTuneFile (Join-Path $place.Title 'tune-state.txt'))['when'])" } }
     $script:EngineBusy = $true
@@ -22600,7 +22797,9 @@ function Start-NativeGame([switch]$SkipPrepare, [string]$First = '') {
         if ($script:Nat.Stop) { Stop-NativeStart ''; return }
         if ($r.Stop) { Stop-NativeStart 'fail_start' $r.Stop; return }
         # (Intel's files for XeSS have a question of their own, with a fetch behind its yes: Start-NativePrepare asks it.)
-        if (-not (Confirm-NativePc @($r.Ask | Where-Object { $_.Id -ne 'xess_fg' }))) { Stop-NativeStart ''; return }
+        # (That NVIDIA's files are missing stood over PLAY already: it is not asked about again.)
+        $told = $ui.DlssNoticeCard -and "$($ui.DlssNoticeCard.Visibility)" -eq 'Visible' -and "$($ui.DlssNoticeGetBtn.Tag)" -eq 'dlss'
+        if (-not (Confirm-NativePc @($r.Ask | Where-Object { $_.Id -ne 'xess_fg' -and -not ($told -and $_.Id -eq 'dlss') }))) { Stop-NativeStart ''; return }
         $script:Nat.XessAsk = [bool]($r.WantsXessFg -and -not $r.XessFg)
         $script:CardMBSeen = [int64]$r.CardMB
         $script:Nat.Radeon = [bool]$r.Radeon
@@ -22922,6 +23121,13 @@ $NativeTimer.Add_Tick({
                 $tuneNow = Read-NativeTuneFile (Join-Path $n.Place.Title 'tune-state.txt')
                 if (Test-FirstRunGoesOn $tuneNow $tuneOf.Stamp $tuneOf.When $reason.Why $true ([Math]::Min($logQuiet, $cpuQuiet)) ($now - $n.IdleSince).TotalSeconds) { $step.Action = 'grace' }
             }
+            # (Else it stays as long as the tune goes on, whose new starts would look like an end. Done, and the game played on for as long as a good start
+            # takes, it closes as after any other start. Not in the three first steps: they go on here.)
+            if ($n.First -eq 'tune' -and $n.Tune -and -not $script:First -and $n.Closes) {
+                if (-not $n.Tune.Done -and $win -and (-not $n.Tune.Look -or ($now - $n.Tune.Look).TotalSeconds -ge 5)) { $n.Tune.Look = $now; $n.Tune.Done = [bool](Get-FirstRunTuneEnd (Read-NativeTuneFile (Join-Path $n.Place.Title 'tune-state.txt')) $n.Tune.Stamp $n.Tune.When) }
+                $n.Tune.Since = Get-TunePlayedSince $n.Tune.Since ([bool]$n.Tune.Done) $win $now
+                if ($step.Action -eq 'running' -and $n.Tune.Since -and ($now - $n.Tune.Since).TotalSeconds -ge $NativeStableSeconds) { $step.Action = 'close' }
+            }
             if ($step.Stable -and -not $n.Stable) { Set-NativeStartMark $false }
             $n.Seen = $step.Seen; $n.Stable = $step.Stable
             # (While it plays it is asked every two seconds: each look costs some 10 ms, and the game wants the processor.)
@@ -23236,6 +23442,7 @@ $ui.NatStopBtn.Add_Click({ Stop-NativePreparing })
 $ui.EngineFailClassicBtn.Add_Click({ Hide-EngineFail; if (-not $script:EngineLost) { if (-not $script:ShowClassic) { Set-ShowClassicIni 'on' }; Set-Engine 'classic' }; Start-Game })
 $ui.EngineFailAgainBtn.Add_Click({ Hide-EngineFail; Reset-EngineLost; Start-Game })
 $ui.EngineFailPlayBtn.Add_Click({ Hide-EngineFail; Reset-EngineLost; Start-NativeGame -SkipPrepare })
+$ui.EngineFailRenameBtn.Add_Click({ Invoke-NativeFolderRename })
 $ui.EngineFailCloseBtn.Add_Click({ Hide-EngineFail })
 $ui.EngineFailLogBtn.Add_Click({ if ($script:EngineFailLog) { Open-Path (Split-Path $script:EngineFailLog -Parent) } })
 $ui.DriverPlayAnywayBtn.Add_Click({ Start-Game })
@@ -24402,6 +24609,21 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
         $ui.EngineNative.IsChecked = $true
         # PLAY: folders, saves, setup, a start that fails.
         $script:EngineBusy = $false
+        # A file where Native needs its folder: said with its size before anything is made; a No leaves it, a Yes renames it, and then PLAY goes on.
+        $blPlace = Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $script:repo; $blHad = Get-PathKind $blPlace.Title
+        if ($blHad -eq 'dir') { [IO.Directory]::Move($blPlace.Title, "$($blPlace.Title).aside") }
+        [void][IO.Directory]::CreateDirectory($blPlace.Data); [IO.File]::WriteAllText($blPlace.Title, 'twelve bytes')
+        $script:EngineAsked = ''; $script:EngineAnswer = $false
+        Start-NativeGame
+        $blGot = "$($script:EngineBusy)/$($ui.EngineFailCard.Visibility)/$($ui.EngineFailRenameBtn.Visibility)/$($ui.EngineFailText.Text.Contains($blPlace.Title) -and $ui.EngineFailText.Text -match '\b12\b')/$($ui.EngineFailRenameBtn.Content -like '*7952987A-old*')"
+        Invoke-NativeFolderRename
+        $blGot += "/$([bool]$script:EngineAsked)/$(Get-PathKind $blPlace.Title)"
+        $script:EngineAnswer = $true
+        Invoke-NativeFolderRename
+        $blGot += "/$(Get-PathKind $blPlace.Title)/$([IO.File]::ReadAllText("$($blPlace.Title)-old"))/$($ui.EngineFailCard.Visibility)/$([bool](Get-NativeFolderBlock $blPlace))"
+        Show-EngineFail 'fail_start' 'x'; $blGot += "/$($ui.EngineFailRenameBtn.Visibility)"; Hide-EngineFail
+        [IO.File]::Delete("$($blPlace.Title)-old"); if ($blHad -eq 'dir') { [IO.Directory]::Move("$($blPlace.Title).aside", $blPlace.Title) }
+        & $check ($blGot -ceq 'False/Visible/Visible/True/True/True/file/none/twelve bytes/Collapsed/False/Collapsed') "a file where Native needs its folder is said with its size, and renamed on a yes only ($blGot)"
         # What this PC cannot run is said before anything is copied or made; what may go wrong is asked.
         $was2 = $script:EngineLook
         $script:EngineLook = { @{ Ok = $true; Stop = 'no such card'; Ask = @(); CardMB = [int64]0 } }
@@ -24622,7 +24844,7 @@ function Invoke-SelfTest {
     $ptArgs = foreach ($t in '--name=a b', 'a"b\', 'a\\"b', '\', '') { ConvertTo-ProgramArgument $t }
     & $check (($ptArgs -join '|') -ceq '"--name=a b"|"a\"b\\"|"a\\\\\"b"|"\\"|""') "a name reaches the program as it was typed ($($ptArgs -join '|'))"
     $need = @('EngineBox', 'EngineTitle', 'EngineClassic', 'EngineNative', 'EngineAbout', 'EngineSavesBtn', 'EngineFolderBtn', 'EngineFailCard', 'EngineFailTitle', 'EngineFailText', 'EngineFailClassicBtn', 'EngineFailAgainBtn', 'EngineFailLogBtn', 'EngineFailCloseBtn',
-        'EngineFailPlayBtn', 'ClassicRetiredCard', 'ClassicRetiredTitle', 'ClassicRetiredText', 'ClassicRetiredTryBtn', 'ClassicRetiredStayBtn', 'ShowClassicBox', 'ShowClassicTitle', 'ShowClassicAbout', 'ShowClassicChk', 'PrebuildNativePanel', 'NatTitle', 'NatAbout', 'NatStep', 'NatBar', 'NatHow', 'NatStopBtn', 'NeuralNote', 'BetterPicBar', 'BetterPicText', 'BetterPicUseBtn', 'BetterPicCloseBtn', 'ModeConflictBar', 'ModeConflictText', 'ModeConflictUseBtn', 'ModeConflictUndoBtn', 'RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
+        'EngineFailPlayBtn', 'EngineFailRenameBtn', 'ClassicRetiredCard', 'ClassicRetiredTitle', 'ClassicRetiredText', 'ClassicRetiredTryBtn', 'ClassicRetiredStayBtn', 'ShowClassicBox', 'ShowClassicTitle', 'ShowClassicAbout', 'ShowClassicChk', 'PrebuildNativePanel', 'NatTitle', 'NatAbout', 'NatStep', 'NatBar', 'NatHow', 'NatStopBtn', 'NeuralNote', 'BetterPicBar', 'BetterPicText', 'BetterPicUseBtn', 'BetterPicCloseBtn', 'ModeConflictBar', 'ModeConflictText', 'ModeConflictUseBtn', 'ModeConflictUndoBtn', 'RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
         'PrebuildPreparePanel', 'PrepEstTime', 'PrepDiskSpace', 'PrepRamCap', 'PrepSkipBtn', 'PrepStartBtn',
         'UpdateCheckBtn', 'UpdateBanner', 'UpdateBannerTitle', 'UpdateBannerSub', 'UpdateProgressBar', 'UpdateNowBtn', 'UpdateNotesBtn', 'UpdateLaterBtn',
         'StatusStripGrid', 'GlanceGpuBtn', 'GlanceGpuVal', 'GlanceShaderBtn', 'GlanceShaderVal', 'GlanceRamBtn', 'GlanceRamVal', 'GlanceFpsBtn', 'GlanceFpsVal',
@@ -24808,7 +25030,7 @@ function Invoke-SelfTest {
         $mFn = [regex]::Match($pfSrc, '(?s)function Test-Card12Profile.*?# Whether Frame Generation is active')
         & $check ($mFn.Success) 'play-foxhound.ps1 exports Test-Card12Profile and Set-Card12Settings helpers'
         if ($mFn.Success) {
-            Invoke-Expression ($mFn.Value -replace '# Whether Frame Generation is active$', '')
+            . ([scriptblock]::Create(($mFn.Value -replace '# Whether Frame Generation is active$', '')))
             & $check (Test-Card12Profile 12010 $false $false $false $false $false '') '12 GB Series X (12010 MB): 12 GB profile ON'
             & $check (-not (Test-Card12Profile 12010 $true $false $false $false $false '')) '12 GB Series S (12010 MB): 12 GB profile OFF'
             & $check (-not (Test-Card12Profile 16384 $false $false $false $false $false '')) '16 GB Series X (16384 MB): 12 GB profile OFF'
@@ -24855,8 +25077,8 @@ function Invoke-SelfTest {
             [IO.File]::WriteAllText($dlSp, "XIAOHU_LANGUAGE=en`nXIAOHU_DLSS_PATH=E:\my dlss`n", (New-Object Text.UTF8Encoding($false))); Show-DlssNotice
             & $check ($ui.DlssNoticeCard.Visibility -eq 'Visible' -and $ui.DlssNoticeText.Text -like '*E:\my dlss*XIAOHU_DLSS_PATH*' -and $ui.DlssNoticeGetBtn.Visibility -eq 'Collapsed') 'UI names the empty folder of the player, and offers no fetch that would go elsewhere'
             [IO.File]::WriteAllText($dlSp, "XIAOHU_LANGUAGE=en`nVICTORY_UPSCALER=fsr`nVICTORY_PC_FSR=1`n", (New-Object Text.UTF8Encoding($false))); Show-DlssNotice; $dlFsr = $ui.DlssNoticeCard.Visibility
-            [IO.File]::WriteAllText($dlSp, "XIAOHU_LANGUAGE=en`n", (New-Object Text.UTF8Encoding($false))); $script:Engine = 'native'; Show-DlssNotice; $dlNative = $ui.DlssNoticeCard.Visibility; $script:Engine = 'classic'; Show-DlssNotice
-            & $check ($dlFsr -eq 'Collapsed' -and $dlNative -eq 'Collapsed' -and $ui.DlssNoticeCard.Visibility -eq 'Visible') 'UI hides DLSS notice where FSR is chosen, and with Native'
+            [IO.File]::WriteAllText($dlSp, "XIAOHU_LANGUAGE=en`n", (New-Object Text.UTF8Encoding($false))); $dlReal = "function Test-NativeDlssFiles {$(${function:Test-NativeDlssFiles})}"; $dlHas = $script:NativeOwnWords; $script:NativeOwnWords = @{}; function Test-NativeDlssFiles { $script:dlThere }; $script:Engine = 'native'; $script:dlThere = $false; $script:dlNote = @{ Kind = ''; Code = '' }; Show-DlssNotice; $dlNative = "$($ui.DlssNoticeCard.Visibility) $($ui.DlssNoticeText.Text -ceq $NativeEnglish.ask_dlss) $($ui.DlssNoticeGetBtn.Visibility)"; $script:NativeOwnWords = @{ upscaler = 'fsr' }; Show-DlssNotice; $dlNative += " $($ui.DlssNoticeCard.Visibility)"; $script:NativeOwnWords = @{}; $script:dlThere = $true; Show-DlssNotice; $dlNative += " $($ui.DlssNoticeCard.Visibility)"; $script:NativeOwnWords = $dlHas; . ([scriptblock]::Create($dlReal)); $script:Engine = 'classic'; Show-DlssNotice
+            & $check ($dlFsr -eq 'Collapsed' -and $dlNative -ceq 'Visible True Visible Collapsed Collapsed' -and $ui.DlssNoticeCard.Visibility -eq 'Visible') "UI hides DLSS notice where FSR is chosen; with Native it is shown before the start too, unless its own folders have the file or its F1 menu has another upscaler ($dlNative)"
             $script:Readings = @{ GpuName = 'NVIDIA GeForce RTX 4070'; Dlss = $true }
             Show-DlssNotice
             & $check ($ui.DlssNoticeCard.Visibility -eq 'Collapsed') 'UI hides DLSS notice when NVIDIA files are present'
@@ -26213,9 +26435,16 @@ $window.Add_Loaded({ if ($window.WindowState -eq 'Minimized' -and -not (Close-St
 # (A third of a second later: Windows lets a new window grow into its place, white at first, and behind it stood the desktop.)
 $window.Add_ContentRendered({
         if (-not $script:StartWindow -or $script:StartAway) { return }
+        if ($script:StartFront -and (Test-StartFront $script:StartWindow)) { Show-StartFront }
         $script:StartAway = New-Object Windows.Threading.DispatcherTimer
         $script:StartAway.Interval = [TimeSpan]::FromMilliseconds(350)
-        $script:StartAway.Add_Tick({ $script:StartAway.Stop(); if ($script:StartWindow -and -not (Close-StartWindow)) { Exit-ClosedStart -Shown } })
+        $script:StartAway.Add_Tick({
+                $script:StartAway.Stop()
+                if (-not $script:StartWindow) { return }
+                # (It takes the focus over before the small one goes: with that one Windows would give it to whatever lies behind.)
+                if ($script:StartFront -and (Test-StartFront $script:StartWindow)) { Show-StartFront }
+                if (-not (Close-StartWindow)) { Exit-ClosedStart -Shown }
+            })
         $script:StartAway.Start()
     })
 $window.Add_ContentRendered({ Add-StartMark 'the window is drawn'; Update-Layout; [void]$ui.PlayBtn.Focus() })
@@ -26241,6 +26470,9 @@ try { [void]$window.ShowDialog() }
 catch { Show-Fatal "The launcher window stopped: $($_.Exception.Message)`r`nPLAY_FRAMEGEN.cmd still works." }
 finally {
     [void](Close-StartWindow)   # (closed in its first moment: the small one still stands behind it, and would for as long as the end takes)
+    # What is closed has to go: one that stays on unseen keeps the next start and an update waiting. All below takes 25 seconds at the most; after 40 it is
+    # ended from outside of PowerShell.
+    if ($XiaohuStartWindow -and $XiaohuStartWindow.End) { try { $script:EndClock = New-Object Threading.Timer($XiaohuStartWindow.End, $null, 40000, [Threading.Timeout]::Infinite) } catch { } }
     # The setup of the second engine ends with the window; what is made is kept. Its game goes on by itself. (Before another launcher
     # is let in: it would meet the setup that is still ending.)
     try {

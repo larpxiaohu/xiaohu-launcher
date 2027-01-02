@@ -3,7 +3,7 @@
 //! The engine draws with an object of its device's; what it described when it created the object was written down then
 //! ([`super::device::described`]). An object's address is used again when it is gone, so the description decides: another one at the same address
 //! is another pipeline.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::ahead::{Drawn, Wanted};
+use super::compiled::Name;
 use super::created;
 use super::defer::{self, Defer, Draw, Goes};
 use super::desc::Pipeline;
@@ -22,6 +23,14 @@ use super::slow::{self, On};
 
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
+/// With `drawn_warm`: incremental recency flush interval in turns (~30 s, matching `by_place.rs`), so long drives record every district.
+const WARM_LATELY: u32 = 30;
+
+/// Whether `drawn_warm` (`XIAOHU_NATIVE_PC_DRAWN_WARM=1`, off by default) is active right now.
+#[inline]
+fn drawn_warm() -> bool {
+    crate::engine::parts::DRAWN_WARM.on()
+}
 
 /// Also flush recent pipeline recency at 60 s and on clean exit (`XIAOHU_NATIVE_DRAWN_FLUSH=1`, off by default),
 /// so pipelines drawn near the player's last save/exit move to the front of `drawn.bin` on the next start.
@@ -45,6 +54,27 @@ fn lately_window(now: u32, last_noted: u32, flush_on: bool) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Active recency window for [`Programs::turn`]: returns `(since_turn, is_warm_flush)`.
+/// When `warm_on` and `world_drawn`, flushes incrementally every [`WARM_LATELY`] turns so drives under 240 turns record late districts too.
+fn lately_window_for(now: u32, last_noted: u32, flush_on: bool, warm_on: bool, world_drawn: bool) -> Option<(u32, bool)> {
+    if warm_on && world_drawn {
+        (now.saturating_sub(last_noted) >= WARM_LATELY).then(|| (last_noted.saturating_add(1).max(1), true))
+    } else {
+        lately_window(now, last_noted, flush_on).map(|since| (since, false))
+    }
+}
+
+/// Returns whether `names` introduces any pipeline not already at the head of the previous `USED` list, updating `prev` when so.
+/// Prevents standing still or pausing in menus from appending redundant 30 s `USED` records to `drawn.bin`.
+fn lately_changed(prev: &mut HashSet<Name>, names: &[Name]) -> bool {
+    if names.is_empty() || names.iter().all(|n| prev.contains(n)) {
+        return false;
+    }
+    prev.clear();
+    prev.extend(names.iter().copied());
+    true
 }
 
 #[cfg(test)]
@@ -229,6 +259,40 @@ fn ahead_order(before: &[Wanted], limit: usize, defer_on: bool) -> Vec<&Wanted> 
         .collect()
 }
 
+/// Selects up to `limit` pipelines to preload from `before`, returning `(ordered, kept_warm)`.
+///
+/// With `defer_on`, missing graphics can be skipped while `must_stand` cannot, so `must_stand` is promoted from all of `before`.
+/// Without `defer_on`, every missing graphics pipeline stalls the frame identically; when `calm_on`, `must_stand` is ordered
+/// first only within `&before[..limit]` so cold tail `must_stand` entries never displace warm graphics pipelines past `limit`.
+fn ahead_order_for(before: &[Wanted], limit: usize, defer_on: bool, calm_on: bool, warm_on: bool) -> (Vec<&Wanted>, usize) {
+    if defer_on {
+        return (ahead_order(before, limit, true), 0);
+    }
+    if !calm_on {
+        return (ahead_order(before, limit, false), 0);
+    }
+    let head = &before[..before.len().min(limit)];
+    let kept_warm = if warm_on {
+        let tail_must_stand = before[head.len()..].iter().filter(|(of, _)| defer::must_stand_pipeline(of)).count();
+        let head_graphics = head.iter().filter(|(of, _)| !defer::must_stand_pipeline(of)).count();
+        tail_must_stand.min(head_graphics)
+    } else {
+        0
+    };
+    let ordered = head
+        .iter()
+        .filter(|(of, _)| defer::must_stand_pipeline(of))
+        .chain(head.iter().filter(|(of, _)| !defer::must_stand_pipeline(of)))
+        .collect();
+    (ordered, kept_warm)
+}
+
+/// Per-side `Beside` radius under `calm_pipelines`: widens from `CALM_REACH` (8 -> 16 max) to `WARM_REACH` (24 -> 48 max)
+/// when `drawn_warm` is on and background workers are already serialised to 1 yielding thread (`beside_yields` or `defer`).
+fn beside_reach(warm_on: bool, workers_in_play: usize) -> usize {
+    if warm_on && workers_in_play == 1 { super::ahead::WARM_REACH } else { super::ahead::CALM_REACH }
+}
+
 fn usual_beside() -> &'static super::ahead::Beside {
     static ALL: LazyLock<super::ahead::Beside> = LazyLock::new(|| super::ahead::Beside::of(super::usual::all().to_vec()));
     &ALL
@@ -285,6 +349,8 @@ pub(crate) struct Programs {
     news: OnceLock<Sender<Pipeline>>,
     /// Last turn whose recency list was written to `drawn`.
     last_lately: AtomicU32,
+    /// Names written in the most recent `USED` recency flush (only touched by `pc-pipelines` and clean exit).
+    last_lately_set: Mutex<HashSet<Name>>,
     /// Those a draw waited for, whose neighbours nobody has looked up yet ([`Self::work_beside`]).
     lone: (Mutex<VecDeque<Wanted>>, Condvar),
     pub(crate) counts: Counts,
@@ -315,6 +381,13 @@ pub(crate) struct Counts {
     drawn_whole: AtomicU64,
     drawn_alike: AtomicU64,
     relatives: AtomicU64,
+    /// Warm graphics pipelines kept inside the preload cap by `drawn_warm` instead of displaced by cold tail `must_stand`.
+    warm_kept: AtomicU64,
+    /// Rolling recency flushes and pipeline names written to `drawn.bin` by `drawn_warm`.
+    warm_flushes: AtomicU64,
+    warm_noted: AtomicU64,
+    /// Neighbour prefetches queued with the widened yield-aware `Beside` reach (`WARM_REACH`).
+    warm_beside: AtomicU64,
 }
 
 impl Program {
@@ -379,7 +452,7 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, defer: None, drawn: None, news: OnceLock::new(), last_lately: AtomicU32::new(0), lone: Default::default(), counts: Counts::default(), failed: Mutex::default(), over: Mutex::default() }
+        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, defer: None, drawn: None, news: OnceLock::new(), last_lately: AtomicU32::new(0), last_lately_set: Mutex::default(), lone: Default::default(), counts: Counts::default(), failed: Mutex::default(), over: Mutex::default() }
     }
 
     /// With the raw forms of `pack`.
@@ -401,7 +474,11 @@ impl Programs {
     pub(crate) fn ahead(&self, before: &[Wanted]) {
         let limit = ahead_limit(self.pipelines.most(), complete_at_start(), full_at_start(), mirrors_ahead_on(), super::pipelines::much_memory, nearly_all);
         let limit = with_own(limit, self.pipelines.most(), own_at_start);
-        for (of, quad) in ahead_order(before, limit, self.defer.is_some()) {
+        let (ordered, kept_warm) = ahead_order_for(before, limit, self.defer.is_some(), super::pipelines::calm_pipelines(), drawn_warm());
+        if kept_warm > 0 {
+            self.counts.warm_kept.fetch_add(kept_warm as u64, Relaxed);
+        }
+        for (of, quad) in ordered {
             drop(self.pipelines.prepare(of, *quad));
         }
     }
@@ -422,7 +499,19 @@ impl Programs {
         // (One that is not on disk would be compiled beside the game. That is for the step before play.)
         all.retain(|(of, quad)| self.pipelines.missing(of, *quad).is_ok_and(|(what, _)| what == super::pipelines::Missing::Nothing));
         let there = all.len();
-        if self.defer.is_some() {
+        let defer_on = self.defer.is_some();
+        let calm_on = super::pipelines::calm_pipelines();
+        let warm_on = drawn_warm();
+        if !defer_on && calm_on {
+            if warm_on {
+                let head_len = all.len().min(room);
+                let tail_ms = all[head_len..].iter().filter(|(of, _)| defer::must_stand_pipeline(of)).count();
+                let head_gr = all[..head_len].iter().filter(|(of, _)| !defer::must_stand_pipeline(of)).count();
+                self.counts.warm_kept.fetch_add(tail_ms.min(head_gr) as u64, Relaxed);
+            }
+            all.truncate(room);
+        }
+        if defer_on || calm_on {
             let mut ordered = Vec::with_capacity(all.len());
             ordered.extend(all.iter().filter(|(of, _)| defer::must_stand_pipeline(of)).cloned());
             ordered.extend(all.iter().filter(|(of, _)| !defer::must_stand_pipeline(of)).cloned());
@@ -512,17 +601,37 @@ impl Programs {
         if let Some(line) = self.defer.as_ref().and_then(|d| d.minute(self.pipelines.left_out(), Instant::now())) {
             tracing::info!("PC renderer: {line}");
         }
-        if let Some(since) = lately_window(now, self.last_lately.load(Relaxed), flush_drawn_lately())
+        let warm = drawn_warm();
+        if let Some((since, is_warm)) = lately_window_for(now, self.last_lately.load(Relaxed), flush_drawn_lately(), warm, super::frames::world_drawn())
             && let Some(d) = &self.drawn
         {
-            d.lately(&self.pipelines.wanted_since(since));
+            let names = self.pipelines.wanted_since(since);
+            let write = if is_warm {
+                let mut prev = self.last_lately_set.lock().unwrap_or_else(|e| e.into_inner());
+                lately_changed(&mut prev, &names)
+            } else {
+                if !names.is_empty() {
+                    let mut prev = self.last_lately_set.lock().unwrap_or_else(|e| e.into_inner());
+                    prev.clear();
+                    prev.extend(names.iter().copied());
+                }
+                true
+            };
+            if write {
+                if is_warm {
+                    self.counts.warm_flushes.fetch_add(1, Relaxed);
+                    self.counts.warm_noted.fetch_add(names.len() as u64, Relaxed);
+                }
+                d.lately(&names);
+            }
             self.last_lately.store(now, Relaxed);
         }
     }
 
     /// Writes pipelines drawn since the last `lately` tick without blocking (for clean exit before `drawn_is_written`).
     pub(crate) fn note_lately_now(&self) {
-        if !flush_drawn_lately() {
+        let warm = drawn_warm();
+        if !flush_drawn_lately() && !warm {
             return;
         }
         let Some(d) = &self.drawn else { return };
@@ -535,7 +644,17 @@ impl Programs {
         if let Some(names) = self.pipelines.try_wanted_since(since)
             && !names.is_empty()
         {
-            d.lately(&names);
+            let write = match self.last_lately_set.try_lock() {
+                Ok(mut prev) => lately_changed(&mut prev, &names),
+                Err(_) => true,
+            };
+            if write {
+                if warm {
+                    self.counts.warm_flushes.fetch_add(1, Relaxed);
+                    self.counts.warm_noted.fetch_add(names.len() as u64, Relaxed);
+                }
+                d.lately(&names);
+            }
             self.last_lately.store(now, Relaxed);
         }
     }
@@ -646,7 +765,15 @@ impl Programs {
         }
         let with_mask = || {
             self.note(&p.of, true, &p.words);
-            self.first_asked(&p.of, true)
+            if super::pipelines::calm_pipelines()
+                && relative::on()
+                && relative::of(&p.of, true).is_some()
+                && p.whole.instead().unwrap_or(&p.whole).state().is_some()
+            {
+                self.pipelines.prepare_stand_in(&p.of, true)
+            } else {
+                self.first_asked(&p.of, true)
+            }
         };
         // (Where the driver did not take the form for this card, it is the usual one that was made instead.)
         let made = if quad { p.quad.get_or_init(with_mask) } else { &p.whole };
@@ -697,6 +824,17 @@ impl Programs {
             // (Whoever asks only once would else never hear why.)
             made.failed().inspect(|why| self.say(why));
             self.counts.late.fetch_add(1, Relaxed);
+            /// So many are named.
+            const TOLD: u64 = 32;
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if !self.wait.is_zero() && made.failed().is_none() && SAID.fetch_add(1, Relaxed) < TOLD {
+                tracing::warn!(
+                    "PC renderer: {} {}: its pipeline was not there after {} s, and what it was to draw or work out just now is missing (for good, if the engine does that only once)",
+                    p.names(),
+                    p.title,
+                    self.wait.as_secs()
+                );
+            }
         }
         there.then_some(made)
     }
@@ -768,8 +906,12 @@ impl Programs {
         let last = p.stood_in[usize::from(quad)].swap(now, Relaxed);
         if last == 0 || now.saturating_sub(last) > relative::APART {
             // (Asked for once, not with each draw. While it is wanted like this its state does not go.)
-            let _ = self.first_asked(&p.of, quad);
-            self.wants_neighbours(&p.of, quad);
+            if super::pipelines::calm_pipelines() {
+                let _ = self.pipelines.prepare_stand_in(&p.of, quad);
+            } else {
+                let _ = self.first_asked(&p.of, quad);
+                self.wants_neighbours(&p.of, quad);
+            }
             if self.counts.relatives.fetch_add(1, Relaxed) < TOLD {
                 let as_what = if how == StandsIn::Whole { "it should fade and is drawn whole" } else { "it looks the same" };
                 tracing::info!("PC renderer: {}: drawn with the other form until its own is there: {as_what}", p.names());
@@ -818,17 +960,41 @@ impl Programs {
                 continue;
             }
             let turn = self.pipelines.turn_now();
-            let queue = |of: &Pipeline, quad: bool| if complete { self.pipelines.prepare_beside(of, quad) } else { self.pipelines.prepare_kept(of, quad) };
+            let calm = super::pipelines::calm_pipelines();
+            let reach = beside_reach(drawn_warm(), self.pipelines.ahead_workers_in_play());
+            let wide = reach > super::ahead::CALM_REACH;
+            let queue = |of: &Pipeline, quad: bool| if complete || super::pipelines::beside_first() { self.pipelines.prepare_beside(of, quad) } else { self.pipelines.prepare_kept(of, quad) };
             let mut added = 0u64;
             let drawn_knows = complete && self.drawn.as_ref().is_some_and(|d| d.knows_neighbour(&of, quad));
             if let Some(drawn) = self.drawn.as_ref() {
-                added += drawn.beside(&of, quad, turn, super::pipelines::STAYS).filter(|(of, quad)| queue(of, *quad)).count() as u64;
+                added += if calm {
+                    let list = if wide {
+                        drawn.beside_near_within(&of, quad, turn, super::pipelines::STAYS, reach)
+                    } else {
+                        drawn.beside_near(&of, quad, turn, super::pipelines::STAYS)
+                    };
+                    list.into_iter().filter(|(of, quad)| queue(of, *quad)).count() as u64
+                } else {
+                    drawn.beside(&of, quad, turn, super::pipelines::STAYS).filter(|(of, quad)| queue(of, *quad)).count() as u64
+                };
             }
             if !drawn_knows && complete {
                 let name = super::ahead::name_of(&of, quad);
-                added += usual_beside().beside(name, turn, super::pipelines::STAYS).filter(|(of, quad)| queue(of, *quad)).count() as u64;
+                added += if calm {
+                    let list = if wide {
+                        usual_beside().beside_near_within(name, turn, super::pipelines::STAYS, reach)
+                    } else {
+                        usual_beside().beside_near(name, turn, super::pipelines::STAYS)
+                    };
+                    list.into_iter().filter(|(of, quad)| queue(of, *quad)).count() as u64
+                } else {
+                    usual_beside().beside(name, turn, super::pipelines::STAYS).filter(|(of, quad)| queue(of, *quad)).count() as u64
+                };
             }
             self.counts.beside.fetch_add(added, Relaxed);
+            if calm && wide && added > 0 {
+                self.counts.warm_beside.fetch_add(added, Relaxed);
+            }
         }
     }
 
@@ -893,15 +1059,26 @@ impl Programs {
             format!("; for {of} that were not there yet the other form drew: {whole} draws of what should fade, whole, and {alike} that look the same")
         } else {
             String::new()
+        } + &{
+            let [kept, flushes, noted, wide] = [&c.warm_kept, &c.warm_flushes, &c.warm_noted, &c.warm_beside].map(n);
+            if kept > 0 || flushes > 0 || wide > 0 || crate::engine::parts::DRAWN_WARM.is_in_place() {
+                format!("; drawn_warm: kept {kept} warm at start, flushed {noted} names in {flushes} turns, {wide} wide beside")
+            } else {
+                String::new()
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MIRROR_RESERVE, ahead_limit, ahead_order, at_start, at_start_of, of_a_mirror, of_ray_shadows, usual_limit, with_own};
+    use std::collections::HashSet;
+    use super::{
+        MIRROR_RESERVE, WARM_LATELY, ahead_limit, ahead_order, ahead_order_for, at_start, at_start_of, beside_reach, lately_changed, lately_window_for, of_a_mirror, of_ray_shadows,
+        usual_limit, with_own,
+    };
     use crate::render::ahead::{
-        Beside, name_of,
+        Beside, CALM_REACH, WARM_REACH, name_of,
         tests::{compute, of},
     };
     use crate::render::pipelines::{STAYS, kept_with};
@@ -1026,5 +1203,60 @@ mod tests {
         assert_eq!(ahead_order(&before, 4, false).into_iter().map(id).collect::<Vec<_>>(), [1, 2, 3, 10]);
         // With DEFER: compute (10, 11) and no-depth graphics (4) come first, then deferrable graphics (1) in recency order.
         assert_eq!(ahead_order(&before, 4, true).into_iter().map(id).collect::<Vec<_>>(), [10, 4, 11, 1]);
+    }
+
+    #[test]
+    fn drawn_warm_keeps_warm_graphics_inside_preload_cap() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC1;
+        use crate::render::created::plain;
+        use crate::render::desc::{Graphics, Pipeline};
+        let gfx = |id: u64, depth_enable: bool| {
+            let depth = D3D12_DEPTH_STENCIL_DESC1 { DepthEnable: depth_enable.into(), ..plain().depth };
+            (Pipeline { compute: None, mesh: Some(id), vertex: None, pixel: Some(id), graphics: Some(Graphics { depth, ..plain() }) }, false)
+        };
+        let cs = |id: u64| (Pipeline { compute: Some(id), mesh: None, vertex: None, pixel: None, graphics: None }, false);
+        let before = vec![gfx(1, true), gfx(2, true), gfx(3, true), cs(10), gfx(4, false), cs(11)];
+        let id = |(p, _): &crate::render::ahead::Wanted| p.compute.or(p.mesh).unwrap();
+        // calm without warm (defer off): still keeps warm graphics (2, 3) inside limit=4 without displacing them for cold tail (4, 11).
+        let (off, kept_off) = ahead_order_for(&before, 4, false, true, false);
+        assert_eq!((off.into_iter().map(id).collect::<Vec<_>>(), kept_off), (vec![10, 1, 2, 3], 0));
+        // ON (calm + warm, defer off): same bounded order and counts rescued warm graphics (2, 3).
+        let (on, kept_on) = ahead_order_for(&before, 4, false, true, true);
+        assert_eq!((on.into_iter().map(id).collect::<Vec<_>>(), kept_on), (vec![10, 1, 2, 3], 2));
+        // With DEFER on: keeps full-list must_stand promotion since deferrable graphics can be skipped.
+        let (defer, kept_defer) = ahead_order_for(&before, 4, true, true, true);
+        assert_eq!((defer.into_iter().map(id).collect::<Vec<_>>(), kept_defer), (vec![10, 4, 11, 1], 0));
+    }
+
+    #[test]
+    fn drawn_warm_flushes_recency_incrementally_and_widens_yielding_beside() {
+        // OFF matches stock 120-turn cadence.
+        assert_eq!(lately_window_for(90, 0, false, false, true), None);
+        assert_eq!(lately_window_for(120, 0, false, false, true), Some((0, false)));
+        // ON before world_drawn waits (falls back to stock); in play flushes incrementally every WARM_LATELY turns.
+        assert_eq!(lately_window_for(72, 0, false, true, false), None);
+        assert_eq!(lately_window_for(72, 0, false, true, true), Some((1, true)));
+        assert_eq!(lately_window_for(72 + WARM_LATELY - 1, 72, false, true, true), None);
+        assert_eq!(lately_window_for(72 + WARM_LATELY, 72, false, true, true), Some((73, true)));
+        // Live toggle OFF after warm flush resumes stock 120-turn cadence cleanly.
+        assert_eq!(lately_window_for(120, 102, false, false, true), Some((0, false)));
+        // Beside reach widens only when warm is on AND background workers are serialised to 1 yielding thread.
+        assert_eq!(beside_reach(false, 1), CALM_REACH);
+        assert_eq!(beside_reach(true, 6), CALM_REACH);
+        assert_eq!(beside_reach(true, 1), WARM_REACH);
+    }
+
+    #[test]
+    fn warm_lately_skips_unchanged_standing_set() {
+        let mut prev = HashSet::new();
+        assert!(!lately_changed(&mut prev, &[]));
+        assert!(lately_changed(&mut prev, &[1, 2, 3]));
+        // Standing still / paused draws the same or a subset: skip redundant USED write.
+        assert!(!lately_changed(&mut prev, &[3, 1]));
+        assert!(!lately_changed(&mut prev, &[2, 3, 1]));
+        // Moving to a new district introduces a new name: flush and replace set.
+        assert!(lately_changed(&mut prev, &[2, 4]));
+        // Returning to earlier district introduces name 1 not in [2, 4]: flush again.
+        assert!(lately_changed(&mut prev, &[1, 2]));
     }
 }

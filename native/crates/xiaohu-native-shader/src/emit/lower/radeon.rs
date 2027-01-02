@@ -90,6 +90,17 @@ impl Lower<'_> {
         flag
     }
 
+    /// A computed row of a constant buffer, held to the 4096 there are. AMD's compiler (32.0.32031.5009, RDNA 4) makes the row `(16 * n - 16) >> 4` into
+    /// `(n & 0xfffffff) + 0xfffffff` and shifts that left by 4 as 64 bits: the carry stays, the scalar read goes 4 GiB past the buffer, and the card
+    /// stops for good. The mask behind the sum takes the carry out. (On that card alone: [`radeon::holds_rows`].)
+    pub(super) fn row_within(&mut self, row: V) -> V {
+        if !radeon::holds_rows() || matches!(row, V::Const(_)) {
+            return row;
+        }
+        let last = self.s.m.i32(CONSTANTS / 16 - 1);
+        self.s.m.bin(self.cur, Bin::And, row, last)
+    }
+
     /// Whether a scalar read at `addr` of what `src` names is looked at first: one through a root view, at an offset the code computes.
     pub(super) fn is_held(&self, src: &Source, addr: V) -> bool {
         radeon::holds_scalar_reads()

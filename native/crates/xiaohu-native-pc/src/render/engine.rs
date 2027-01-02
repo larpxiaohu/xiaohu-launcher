@@ -273,6 +273,18 @@ type Resolve = extern "system" fn(usize, usize, usize, usize) -> usize;
 /// Query object's places, query, the context's lists of them: the place of the query.
 type OfQuery = extern "system" fn(usize, u32, usize) -> u32;
 
+/// The 32-byte key the engine looks a graphics pipeline up by (`+0xB5_A5D0`), 16-byte aligned.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PipelineKey(pub(crate) [u64; 4]);
+
+impl PipelineKey {
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr().cast()
+    }
+}
+
 /// The engine's functions and variables in use, by address (a test puts stand-ins here).
 #[derive(Clone, Copy)]
 pub(crate) struct Engine {
@@ -496,6 +508,35 @@ impl Engine {
         }
     }
 
+    /// Builds the 32-byte graphics pipeline lookup key from the context's state.
+    ///
+    /// # Safety
+    /// As [`Self::record`].
+    #[inline]
+    pub(crate) unsafe fn graphics_pipeline_key(ctx: usize) -> PipelineKey {
+        // SAFETY: the caller's; reads the same fields as the engine's own flush.
+        unsafe {
+            let layout = get::<u64>(ctx + at::PIPELINE_KEY + 8);
+            let decl = get::<u64>(ctx + at::PIPELINE_KEY);
+            let blend = u64::from(get::<u16>(ctx + at::BLEND_STATE));
+            let depth = u64::from(get::<u16>(ctx + at::DEPTH_STATE));
+            let raster = u64::from(get::<u8>(ctx + at::RASTER));
+            let bits = u64::from(get::<u8>(ctx + at::PIPELINE_BITS) & 0x7f);
+            let topology = u64::from(match get::<u8>(ctx + at::TOPOLOGY) {
+                1 => 1u8,
+                2 | 3 => 2,
+                RECTANGLES => 0x11,
+                t if t >= 0x20 => 0x20,
+                _ => 4,
+            });
+            let formats_lo = get::<u64>(ctx + at::FORMATS);
+            let formats_hi = u64::from(get::<u8>(ctx + at::FORMATS + 8));
+            let w2 = blend | (depth << 16) | (raster << 32) | (bits << 40) | (topology << 48) | ((formats_lo & 0xff) << 56);
+            let w3 = (formats_lo >> 8) | (formats_hi << 56);
+            PipelineKey([layout, decl, w2, w3])
+        }
+    }
+
     /// The pipeline's record the context's state names (`bits`: what was raised). 0: none.
     ///
     /// # Safety
@@ -510,30 +551,11 @@ impl Engine {
             if bits & PIPELINE == 0 && last != 0 {
                 return last;
             }
-            let mut key = [0u8; 32];
-            let mut put = |at: usize, bytes: &[u8]| key[at..at + bytes.len()].copy_from_slice(bytes);
-            put(0, &get::<u64>(ctx + at::PIPELINE_KEY + 8).to_le_bytes());
-            put(8, &get::<u64>(ctx + at::PIPELINE_KEY).to_le_bytes());
-            put(16, &get::<u16>(ctx + at::BLEND_STATE).to_le_bytes());
-            put(18, &get::<u16>(ctx + at::DEPTH_STATE).to_le_bytes());
-            put(20, &[get::<u8>(ctx + at::RASTER), get::<u8>(ctx + at::PIPELINE_BITS) & 0x7f]);
-            let topology = match get::<u8>(ctx + at::TOPOLOGY) {
-                1 => 1,
-                2 | 3 => 2,
-                RECTANGLES => 0x11,
-                t if t >= 0x20 => 0x20,
-                _ => 4,
-            };
-            put(22, &[topology]);
-            put(23, &get::<u64>(ctx + at::FORMATS).to_le_bytes());
-            put(31, &[get::<u8>(ctx + at::FORMATS + 8)]);
-            #[repr(align(16))]
-            struct Key([u8; 32]);
-            let key = Key(key);
+            let key = Self::graphics_pipeline_key(ctx);
             // 1: a pipeline nobody has asked for yet is made here and now. With 0, which is what the engine says for nearly all it draws, it only
             // goes on a list for a thread of the engine's, and until that has come to it nothing is drawn with it: a tree that begins to fade, or
             // that is shown in full for the first time, was gone for a frame or a few.
-            (self.pipeline)(key.0.as_ptr(), 1)
+            (self.pipeline)(key.as_ptr(), 1)
         }
     }
 
@@ -660,5 +682,48 @@ mod tests {
         assert_eq!((0..4).map(table_bits).fold(0, |a, b| a | b), 0xf0ff);
         // Root arguments alone: the tables, the root views and constants, and nothing else a draw is asked for.
         assert_eq!(DRAW_MASK & !MORE_THAN_ROOTS, SHARED);
+    }
+
+    #[test]
+    fn graphics_pipeline_key_matches_engine_byte_layout() {
+        let mut buf = vec![0u8; at::FORMATS + 16];
+        let ctx = buf.as_mut_ptr() as usize;
+        let write = |at: usize, bytes: &[u8]| {
+            // SAFETY: within `buf`.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (ctx + at) as *mut u8, bytes.len()) };
+        };
+        let layout: u64 = 0x1122_3344_5566_7788;
+        let decl: u64 = 0x99aa_bbcc_ddee_ff01;
+        let blend: u16 = 0x1234;
+        let depth: u16 = 0x5678;
+        let raster: u8 = 0x9a;
+        let formats: [u8; 9] = [0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98];
+        write(at::PIPELINE_KEY, &decl.to_le_bytes());
+        write(at::PIPELINE_KEY + 8, &layout.to_le_bytes());
+        write(at::BLEND_STATE, &blend.to_le_bytes());
+        write(at::DEPTH_STATE, &depth.to_le_bytes());
+        write(at::RASTER, &[raster]);
+        write(at::FORMATS, &formats);
+        for (raw_bits, expected_bits) in [(0x00u8, 0x00u8), (0x7f, 0x7f), (0x80, 0x00), (0xd5, 0x55)] {
+            write(at::PIPELINE_BITS, &[raw_bits]);
+            for (raw_topo, expected_topo) in [(0u8, 4u8), (1, 1), (2, 2), (3, 2), (4, 4), (RECTANGLES, 0x11), (0x1f, 4), (0x20, 0x20), (0x25, 0x20)] {
+                write(at::TOPOLOGY, &[raw_topo]);
+                // SAFETY: `ctx` points to our owned buffer covering all accessed offsets.
+                let key = unsafe { Engine::graphics_pipeline_key(ctx) };
+                assert_eq!(key.as_ptr() as usize % 16, 0);
+                // SAFETY: `PipelineKey` is 32 contiguous bytes.
+                let got = unsafe { std::slice::from_raw_parts(key.as_ptr(), 32) };
+                let mut want = [0u8; 32];
+                want[0..8].copy_from_slice(&layout.to_le_bytes());
+                want[8..16].copy_from_slice(&decl.to_le_bytes());
+                want[16..18].copy_from_slice(&blend.to_le_bytes());
+                want[18..20].copy_from_slice(&depth.to_le_bytes());
+                want[20] = raster;
+                want[21] = expected_bits;
+                want[22] = expected_topo;
+                want[23..32].copy_from_slice(&formats);
+                assert_eq!(got, &want, "bits={raw_bits:#x} topo={raw_topo:#x}");
+            }
+        }
     }
 }

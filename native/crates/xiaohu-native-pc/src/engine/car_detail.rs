@@ -13,6 +13,11 @@
 //! so multiplying by `drawn_lines / 1440` (two thirds there, down to [`LEAST_BY_DRAWN`], never above 1) drops each car to its simpler model at the
 //! same drawn-line height as on a console. The smaller console's setting (`XIAOHU_NATIVE_CONSOLE=series-s`) has 0.8 of those metres already, and only
 //! what is still missing is taken off it. Who chose a distance keeps it, and cutscenes keep the full one.
+//!
+//! **At speed** ([`CARS_AT_SPEED`]; `XIAOHU_NATIVE_CARS_AT_SPEED=0`: not). Only where an optimised set shortened the distance and the player chose none: above
+//! [`FAST`] metres a second the share goes down to [`AT_SPEED`], which is what these sets had everywhere until 4.3.1, and below [`SLOW`] it comes back, both by
+//! [`STEP`] a frame. Standing and walking, where one looks at a car, it keeps the longer distance; in cutscenes, Photo Mode and while aiming the speed counts as none.
+//!
 //! Where the share changes (behind a cutscene, or with another size of the picture) it goes there by [`STEP`] a frame: else all cars between the old
 //! distance and the new one would change in one frame, in plain view.
 use std::sync::atomic::{
@@ -23,7 +28,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use xiaohu_native_game::hooks::Hooks;
 
-use super::parts::{CARS_BY_DRAWN, FIGHT_CARS};
+use super::parts::{CARS_AT_SPEED, CARS_BY_DRAWN, FIGHT_CARS, SHADOW_SIMPLER};
 
 /// The least and the most of the engine's own distance.
 pub const LEAST: f32 = 0.1;
@@ -46,19 +51,36 @@ const LOOKS: u32 = 16;
 /// So much of the engine's distance the share by drawn lines moves in a frame at the most: a third takes 80 frames.
 const STEP: f32 = 1.0 / 240.0;
 
-/// Whether the player (or "Optimised") chose a share: then a fight takes nothing off it.
+/// The share at speed, and the camera's metres a second from which on it counts and under which it does not any more.
+const AT_SPEED: f32 = 0.4;
+const FAST: f32 = 12.0;
+const SLOW: f32 = 8.0;
+
+/// Whether the player chose a share: then nothing takes anything off it.
 static CHOSEN: AtomicBool = AtomicBool::new(false);
+/// Whether an optimised set shortened the distance (and the player chose none): then it is shorter still at speed.
+static BY_A_SET: AtomicBool = AtomicBool::new(false);
 /// The player's share, and the one that counts now.
 static ASKED: AtomicU32 = AtomicU32::new(1f32.to_bits());
 static SHARE: AtomicU32 = AtomicU32::new(1f32.to_bits());
+/// Whether the camera is currently in the high-speed band, and the smoothed share for [`CARS_AT_SPEED`].
+static AT_SPEED_FAST: AtomicBool = AtomicBool::new(false);
+static AT_SPEED_NOW: AtomicU32 = AtomicU32::new(1f32.to_bits());
 
-/// The distance as a share of the engine's own (none: its own).
-pub fn set(asked: Option<f32>) {
-    let share = asked.filter(|s| s.is_finite()).map_or(1.0, |s| s.clamp(LEAST, MOST));
-    CHOSEN.store(asked.is_some(), Release);
+/// The distance as a share of the engine's own (none: its own): the player's, and that of an optimised set where the player chose none.
+pub fn set(players: Option<f32>, sets: Option<f32>) {
+    let share = players.or(sets).filter(|s| s.is_finite()).map_or(1.0, |s| s.clamp(LEAST, MOST));
+    // (A set that lengthens it was asked for by name.)
+    let by_a_set = players.is_none() && share < 1.0;
+    CHOSEN.store(players.is_some() || share > 1.0, Release);
+    BY_A_SET.store(by_a_set, Release);
     ASKED.store(share.to_bits(), Release);
+    if !by_a_set {
+        AT_SPEED_FAST.store(false, Relaxed);
+        AT_SPEED_NOW.store(1f32.to_bits(), Relaxed);
+    }
     // (Else the next frame's end puts it there, with what a fight takes off.)
-    if !FIGHT_CARS.is_in_place() && !CARS_BY_DRAWN.is_in_place() {
+    if !FIGHT_CARS.is_in_place() && !CARS_BY_DRAWN.is_in_place() && !(by_a_set && CARS_AT_SPEED.is_asked_for()) {
         SHARE.store(share.to_bits(), Release);
     }
 }
@@ -124,6 +146,11 @@ fn eased(now: f32, wanted: f32, cutscene: bool) -> f32 {
     if cutscene { 1.0 } else { now + (wanted - now).clamp(-STEP, STEP) }
 }
 
+/// Whether it goes fast, `was` telling whether it did.
+fn fast(was: bool, metres_a_second: f32) -> bool {
+    metres_a_second > if was { SLOW } else { FAST }
+}
+
 /// Share that counts for this frame, combining player choice, cutscene, fight, and drawn-lines scaling.
 fn effective_share(asked: f32, chosen: bool, cutscene: bool, fight_on: bool, fight_share: f32, drawn_on: bool, drawn_share: f32) -> f32 {
     if chosen || cutscene {
@@ -151,7 +178,8 @@ pub(crate) fn frame(draws: u64) {
     // (Held off for its turn it goes on counting, and the player's share counts.)
     let fight_on = FIGHT_CARS.on();
     let drawn_on = CARS_BY_DRAWN.on();
-    if !FIGHT_CARS.is_in_place() && !CARS_BY_DRAWN.is_in_place() {
+    let at_speed = BY_A_SET.load(Relaxed) && CARS_AT_SPEED.is_asked_for();
+    if !FIGHT_CARS.is_in_place() && !CARS_BY_DRAWN.is_in_place() && !at_speed {
         return;
     }
     let cutscene = crate::script_watch::cutscene_plays();
@@ -195,12 +223,64 @@ pub(crate) fn frame(draws: u64) {
     }
     let drawn_share = eased(f32::from_bits(BY_DRAWN.load(Relaxed)), f32::from_bits(WANTED.load(Relaxed)), cutscene);
     BY_DRAWN.store(drawn_share.to_bits(), Relaxed);
-    let share = effective_share(asked, CHOSEN.load(Relaxed), cutscene, fight_on, fight_share, drawn_on, drawn_share);
+    let mut share = effective_share(asked, CHOSEN.load(Relaxed), cutscene, fight_on, fight_share, drawn_on, drawn_share);
+    if at_speed {
+        share = share.min(share_at_speed(asked, cutscene));
+    }
     SHARE.store(share.to_bits(), Release);
+}
+
+/// One frame of [`CARS_AT_SPEED`]: `(is_fast, next_now, applied_share)`.
+/// While held off (`!works`, e.g. Photo Mode or a `PC_PARTS` turn), `applied_share` returns `asked` immediately;
+/// if the camera is also stopped or guarded (`speed == 0.0`), the eased state resets to full so closing Photo Mode does not snap down.
+fn step_at_speed(now: f32, was_fast: bool, asked: f32, speed: f32, cutscene: bool, works: bool) -> (bool, f32, f32) {
+    let is = fast(was_fast, speed);
+    let reset = cutscene || (!works && speed == 0.0);
+    let next = eased(now.min(asked), if is { AT_SPEED.min(asked) } else { asked }, reset);
+    let applied = if works { next } else { asked };
+    (is, next, applied)
+}
+
+/// The share by the camera's speed a frame after the last. (One thread asks.)
+fn share_at_speed(asked: f32, cutscene: bool) -> f32 {
+    static TIMES: AtomicU32 = AtomicU32::new(0);
+    let works = CARS_AT_SPEED.works();
+    let speed = crate::render::samplers::camera_speed_mps();
+    let was = AT_SPEED_FAST.load(Relaxed);
+    let (is, now, applied) = step_at_speed(f32::from_bits(AT_SPEED_NOW.load(Relaxed)), was, asked, speed, cutscene, works);
+    AT_SPEED_FAST.store(is, Relaxed);
+    AT_SPEED_NOW.store(now.to_bits(), Relaxed);
+    if works && is && !was && (TIMES.fetch_add(1, Relaxed) + 1).is_power_of_two() {
+        tracing::info!(
+            "cars: at speed their full detail ends at {:.0} % of the engine's distance, else at {:.0} %; {} times so far (XIAOHU_NATIVE_CARS_AT_SPEED=0: not)",
+            AT_SPEED * 100.0,
+            asked * 100.0,
+            TIMES.load(Relaxed)
+        );
+    }
+    applied
 }
 
 super::crowds::times! {
     distance, DISTANCE, SHARE;
+}
+
+/// The same with [SHADOW_SIMPLER], which asks a function of ours besides. (Apart: nobody has run it, and the one above is on by itself.)
+#[unsafe(naked)]
+extern "C" fn distance_in_shadows() {
+    core::arch::naked_asm!(
+        "pushfq",
+        "sub rsp, 0x20",
+        "call qword ptr [rip + {engines}]",
+        "vmulss xmm0, xmm0, dword ptr [rip + {by}]",
+        "call {shadow}",
+        "add rsp, 0x20",
+        "popfq",
+        "ret",
+        engines = sym DISTANCE,
+        by = sym SHARE,
+        shadow = sym super::shadow_simpler::scale_car_distance,
+    )
 }
 
 /// # Safety
@@ -209,7 +289,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     const WHAT: &str = "how far cars keep their detail";
     let f = super::known(hooks.car_detail_distance.as_ref(), WHAT)?;
     // SAFETY: by contract.
-    unsafe { super::before(base, f, distance as *const () as usize, &DISTANCE, WHAT) }
+    unsafe { super::before(base, f, if SHADOW_SIMPLER.wanted() { distance_in_shadows as *const () as usize } else { distance as *const () as usize }, &DISTANCE, WHAT) }
 }
 
 #[cfg(test)]
@@ -226,16 +306,16 @@ mod tests {
         let now = || unsafe { std::mem::transmute::<extern "C" fn(), extern "C" fn() -> f32>(distance)() };
         let is = |want: f32| assert!((now() - want).abs() < 1e-6, "{} is not {want}", now());
         is(0.8);
-        set(Some(0.5));
+        set(Some(0.5), None);
         is(0.4);
-        set(Some(0.0));
+        set(Some(0.0), Some(0.75));
         is(0.8 * LEAST);
-        set(Some(9.0));
+        set(Some(9.0), None);
         is(0.8 * MOST);
-        set(Some(f32::NAN));
+        set(Some(f32::NAN), None);
         is(0.8);
-        set(Some(0.25));
-        set(None);
+        set(Some(0.25), None);
+        set(None, None);
         is(0.8);
     }
 
@@ -255,6 +335,28 @@ mod tests {
         assert!(f.share(1.0) < 1.0);
         run(&mut f, 5000, 1);
         assert_eq!(f.share(1.0), 1.0);
+    }
+
+    #[test]
+    fn at_speed_cars_keep_less_of_the_distance_and_get_it_back() {
+        assert_eq!([(false, 11.9), (false, 12.1), (true, 8.1), (true, 7.9), (true, 0.0)].map(|(was, v)| fast(was, v)), [false, true, true, false, false]);
+        let goes = |mut now: f32, to: f32| {
+            let mut frames = 0;
+            while now != to {
+                let next = eased(now, to, false);
+                assert!((next - now).abs() <= STEP + 1e-6);
+                (now, frames) = (next, frames + 1);
+                assert!(frames < 100, "it gets there");
+            }
+            frames
+        };
+        // (Some 84 frames either way, more than a second: no row of cars changes in one frame.)
+        assert!((83..=85).contains(&goes(0.75, AT_SPEED)) && (83..=85).contains(&goes(AT_SPEED, 0.75)));
+        // Photo Mode while driving (`!works`, guarded speed 0): restores `asked` on frame 1 and resets eased state to 1.0.
+        assert_eq!(step_at_speed(AT_SPEED, true, 0.75, 0.0, false, false), (false, 1.0, 0.75));
+        // `PC_PARTS` OFF turn while driving (`!works`, speed still 20 m/s): restores `asked` on frame 1 while keeping `now` at `AT_SPEED` for the next ON turn.
+        assert_eq!(step_at_speed(AT_SPEED, true, 0.75, 20.0, false, false), (true, AT_SPEED, 0.75));
+        assert_eq!(step_at_speed(AT_SPEED, true, 0.75, 20.0, false, true), (true, AT_SPEED, AT_SPEED));
     }
 
     #[test]

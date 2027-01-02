@@ -146,7 +146,7 @@ pub(crate) fn frame(chosen: Chosen) {
 }
 
 /// How many frames what was put aside is good for.
-const OLDEST: u64 = 8;
+const OLDEST: u64 = 16;
 
 fn whole(ends: [u32; 3], frame: u64, now: u64) -> bool {
     ends == [1; 3] && now.wrapping_sub(frame) <= OLDEST
@@ -156,6 +156,11 @@ fn whole(ends: [u32; 3], frame: u64, now: u64) -> bool {
 pub(crate) fn ready() -> bool {
     let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     whole(kept.ends, kept.frame, NUMBER.load(Acquire)) && !STOPPED.load(Relaxed)
+}
+
+/// Whether a failure in a frame at rest stopped the fog from resting for the remainder of this run.
+pub(crate) fn stopped() -> bool {
+    STOPPED.load(Relaxed)
 }
 
 pub(super) fn chosen() -> Chosen {
@@ -204,6 +209,30 @@ struct Bound {
     buffers: [u64; 4],
 }
 
+/// Why a fog pass could not run: a render-size change invalidates what was kept without stopping the whole run.
+enum Failed {
+    Resized(String),
+    Other(String),
+}
+
+impl Failed {
+    fn into_string(self) -> String {
+        match self {
+            Failed::Resized(why) | Failed::Other(why) => why,
+        }
+    }
+}
+
+/// Invalidates `ends` when a carry sees a different texture size than what was kept, returning `true` on mismatch.
+fn invalidate_on_resize(ends: &mut [u32; 3], kept: [u32; 3], now: [u32; 3]) -> bool {
+    if kept != now {
+        *ends = [0; 3];
+        true
+    } else {
+        false
+    }
+}
+
 impl Recorder {
     /// Behind one of the three, in a frame before one at rest: what it wrote is put aside.
     ///
@@ -213,7 +242,7 @@ impl Recorder {
         // SAFETY: the caller's.
         if let Err(why) = unsafe { self.fog_goes(pipe, of, false) } {
             static SAID: Once = Once::new();
-            SAID.call_once(|| tracing::warn!("the fog does not rest for now: {why}"));
+            SAID.call_once(|| tracing::warn!("the fog does not rest for now: {}", why.into_string()));
         }
     }
 
@@ -224,8 +253,12 @@ impl Recorder {
     /// As [`Recorder::dispatch`], behind [`Recorder::arguments`]; nothing more comes into its list.
     pub(super) unsafe fn carries_fog(&mut self, pipe: Pipe, of: Of) {
         // SAFETY: the caller's.
-        if let Err(why) = unsafe { self.fog_goes(pipe, of, true) } {
-            stops(&why);
+        match unsafe { self.fog_goes(pipe, of, true) } {
+            Ok(()) => {}
+            Err(Failed::Resized(why)) => {
+                tracing::info!("the fog did not carry over on a size change (will keep anew): {why}");
+            }
+            Err(Failed::Other(why)) => stops(&why),
         }
     }
 
@@ -274,12 +307,12 @@ impl Recorder {
 
     /// # Safety
     /// As [`Self::keeps_fog`] or [`Self::carries_fog`].
-    unsafe fn fog_goes(&mut self, pipe: Pipe, of: Of, carries: bool) -> Result<(), String> {
+    unsafe fn fog_goes(&mut self, pipe: Pipe, of: Of, carries: bool) -> Result<(), Failed> {
         // SAFETY: the caller's.
-        let bound = unsafe { self.fog_bound(pipe, of) }?;
+        let bound = unsafe { self.fog_bound(pipe, of) }.map_err(Failed::Other)?;
         let device = self.shared().device.clone();
         let all: Vec<_> = bound.reads.iter().chain(bound.writes.iter().map(|(t, _)| t)).cloned().collect();
-        let mut done = Err("there is no list".to_owned());
+        let mut done = Err(Failed::Other("there is no list".to_owned()));
         // SAFETY: the caller's.
         unsafe {
             self.aside(&all, |list| {
@@ -293,7 +326,7 @@ impl Recorder {
 }
 
 /// One run of ours; all textures are at home, before and after.
-fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: Of, carries: bool, bound: &Bound) -> Result<(), String> {
+fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: Of, carries: bool, bound: &Bound) -> Result<(), Failed> {
     super::clock::part(if carries { "the fog, carried over" } else { "the fog, put aside" });
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     let kept = &mut *kept;
@@ -301,8 +334,8 @@ fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: Of, carr
     let (picture, now) = (of == Of::Picture, NUMBER.load(Acquire));
     let room = usize::from(!picture);
     if carries {
-        if kept.sizes[room] != bound.size {
-            return Err(format!("it is {:?} large and was {:?}", bound.size, kept.sizes[room]));
+        if invalidate_on_resize(&mut kept.ends, kept.sizes[room], bound.size) {
+            return Err(Failed::Resized(format!("it is {:?} large and was {:?}", bound.size, kept.sizes[room])));
         }
     } else {
         if kept.frame != now {
@@ -314,17 +347,17 @@ fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: Of, carr
         }
         if kept.rooms[room].is_none() {
             if !reads_what_it_writes(device) {
-                return Err("this card's programs cannot read what they write in its formats".into());
+                return Err(Failed::Other("this card's programs cannot read what they write in its formats".into()));
             }
-            kept.rooms[room] = Some(Room { bytes, buffer: super::sheet::buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT)? });
+            kept.rooms[room] = Some(Room { bytes, buffer: super::sheet::buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT).map_err(Failed::Other)? });
         }
         kept.sizes[room] = bound.size;
     }
     let pass = &mut kept.passes[of as usize][usize::from(carries)];
     if pass.is_none() {
-        *pass = Some(Pass::with_buffers(device, PROGRAMS[of as usize][usize::from(carries)], WORDS, 2, 6, [4, 2])?);
+        *pass = Some(Pass::with_buffers(device, PROGRAMS[of as usize][usize::from(carries)], WORDS, 2, 6, [4, 2]).map_err(Failed::Other)?);
     }
-    let Some(pass) = pass else { return Err("no program".into()) };
+    let Some(pass) = pass else { return Err(Failed::Other("no program".into())) };
     // SAFETY: a live buffer of ours.
     let at = |room: usize| kept.rooms[room].as_ref().map_or(0, |room| unsafe { room.buffer.GetGPUVirtualAddress() });
     let ([width, height, deep], volume) = (bound.size, kept.sizes[1]);
@@ -360,7 +393,7 @@ mod tests {
 
     #[test]
     fn nothing_rests_before_a_frame_had_each_of_the_three_once_and_not_long_after() {
-        assert!(whole([1; 3], 100, 101) && whole([1; 3], 100, 108) && !whole([1; 3], 100, 109));
+        assert!(whole([1; 3], 100, 101) && whole([1; 3], 100, 100 + OLDEST) && !whole([1; 3], 100, 100 + OLDEST + 1));
         assert!([[1, 1, 0], [1, 2, 1], [0; 3]].into_iter().all(|ends| !whole(ends, 100, 101)));
         assert!(!ready());
     }
@@ -379,5 +412,15 @@ mod tests {
         for program in PROGRAMS.iter().flatten() {
             assert!(program.starts_with(b"DXBC") && u32::from_le_bytes(program[24..28].try_into().unwrap()) as usize == program.len());
         }
+    }
+
+    #[test]
+    fn size_mismatch_invalidates_kept_without_stopping() {
+        let mut ends = [1; 3];
+        assert!(!invalidate_on_resize(&mut ends, [642, 360, 1], [642, 360, 1]));
+        assert_eq!(ends, [1; 3]);
+        assert!(invalidate_on_resize(&mut ends, [642, 360, 1], [744, 416, 1]));
+        assert_eq!(ends, [0; 3]);
+        assert!(!whole(ends, 100, 101));
     }
 }

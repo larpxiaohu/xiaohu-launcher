@@ -9,9 +9,11 @@
 //! `XIAOHU_NATIVE_FEW_CORES_SET=1` ([`set`]): what changes nothing that is seen or heard and spares the processor work, together, to be measured as one
 //! and to come on by itself as one. Off until runs with twelve and with eight processors have shown it.
 //!
-//! What has been measured on twelve processors or fewer comes on by itself where this process may use twelve processors or fewer (slow ones counted) and does
-//! not run under Wine ([`twelve_or_fewer`], [`on_twelve_or_fewer`]): `=0` turns each off there, `=1` turns it on anywhere
+//! What has been measured on twelve processors or fewer comes on by itself where the counted processors ([`counted`]) are twelve or fewer and this process
+//! does not run under Wine ([`twelve_or_fewer`], [`on_twelve_or_fewer`]): `=0` turns each off there, `=1` turns it on anywhere
 //! (but for `XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL`, whose `=1` counts with twelve processors or fewer alone, under Wine too).
+//! With `XIAOHU_NATIVE_FEW_BY_FAST=1` (off by itself) [`counted`] uses [`processors::fast`] where the processor has two kinds of core (`fast < usable`),
+//! and stays [`processors::usable`] where all cores are of one kind.
 use std::ffi::{c_char, c_void};
 use std::sync::OnceLock;
 
@@ -38,29 +40,58 @@ pub fn on_wine() -> bool {
     })
 }
 
-/// Whether `usable` processors (all of them, slow ones counted) are twelve or fewer, and not on Wine.
-pub const fn is_twelve_or_fewer(usable: usize, wine: bool) -> bool {
-    usable <= TWELVE && !wine
+/// Whether `processors` (as [`counted`] gives them) are twelve or fewer, and not on Wine.
+pub const fn is_twelve_or_fewer(processors: usize, wine: bool) -> bool {
+    processors <= TWELVE && !wine
 }
 
-/// Whether this process may use twelve processors or fewer (slow ones counted) and does not run under Wine.
+/// Whether `XIAOHU_NATIVE_FEW_BY_FAST=1` is set (off by itself): on a processor with two kinds of core (`fast < usable`) the "few" rules go by
+/// [`processors::fast`] instead of [`processors::usable`]. On a processor with one kind of core (`fast == usable`) nothing changes.
+pub fn by_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::switch::on(BY_FAST);
+        if on {
+            let (usable, fast, cores) = (processors::usable(), processors::fast(), processors::fast_cores());
+            if fast < usable {
+                tracing::info!("processors: {usable} usable, {fast} fast on {cores} cores: few-core rules go by {fast} fast ({BY_FAST}=1)");
+            } else {
+                tracing::info!("processors: {usable} usable (all of one kind): {BY_FAST}=1 changes nothing");
+            }
+        }
+        on
+    })
+}
+
+/// How many processors the "few" rules count: `fast` when `by_fast` is on and the processor has two kinds of core (`fast < usable`), else `usable`.
+pub const fn counted_with(usable: usize, fast: usize, by_fast: bool) -> usize {
+    if by_fast && fast < usable { fast } else { usable }
+}
+
+/// How many processors the "few" rules count for this process: the one place that decides between [`processors::usable`] and [`processors::fast`].
+pub fn counted() -> usize {
+    counted_with(processors::usable(), processors::fast(), by_fast())
+}
+
+/// Whether the counted processors ([`counted`]) are twelve or fewer and this process does not run under Wine.
 pub fn twelve_or_fewer() -> bool {
-    is_twelve_or_fewer(processors::usable(), on_wine())
+    is_twelve_or_fewer(counted(), on_wine())
 }
 
-/// Whether a switch that comes on by itself on twelve usable processors or fewer (not on Wine) is on: an explicit word of its own goes first
+/// Whether a switch that comes on by itself on twelve counted processors or fewer (not on Wine) is on: an explicit word of its own goes first
 /// (`=0` turns it off there; `=1` turns it on anywhere).
 pub fn on_twelve_or_fewer(switch: &str) -> bool {
-    on_twelve_with(said(switch), processors::usable(), on_wine())
+    on_twelve_with(said(switch), counted(), on_wine())
 }
 
-const fn on_twelve_with(own: Option<bool>, usable: usize, wine: bool) -> bool {
+pub const fn on_twelve_with(own: Option<bool>, processors: usize, wine: bool) -> bool {
     match own {
         Some(on) => on,
-        None => is_twelve_or_fewer(usable, wine),
+        None => is_twelve_or_fewer(processors, wine),
     }
 }
 
+const BY_FAST: &str = "XIAOHU_NATIVE_FEW_BY_FAST";
 const ALL: &str = "XIAOHU_NATIVE_FEW_CORES";
 const SET: &str = "XIAOHU_NATIVE_FEW_CORES_SET";
 const SIX: &str = "XIAOHU_NATIVE_SIX_AS_FOUR";
@@ -249,5 +280,30 @@ mod tests {
         assert!(!on_twelve_with(Some(false), 12, false) && !on_twelve_with(Some(false), 4, false));
         assert!(on_twelve_with(Some(true), 16, false) && on_twelve_with(Some(true), 20, false) && on_twelve_with(Some(true), 12, true));
         assert!(on_twelve_with(None, 12, false) && !on_twelve_with(None, 20, false) && !on_twelve_with(None, 12, true));
+    }
+
+    #[test]
+    fn few_by_fast_goes_by_fast_cores_on_hybrids_and_changes_nothing_on_alike() {
+        if std::env::var_os(BY_FAST).is_none() {
+            assert!(!by_fast());
+        }
+        // (usable, fast): 6P+8E no-HT (14), 8P+16E (24), 8P+12E (20), 6P-HT+4E (16), Ryzen 16 alike, 8 alike.
+        let pcs = [(14, 6), (24, 8), (20, 8), (16, 12), (16, 16), (8, 8)];
+        assert_eq!(pcs.map(|(u, f)| counted_with(u, f, false)), [14, 24, 20, 16, 16, 8]);
+        assert_eq!(pcs.map(|(u, f)| counted_with(u, f, true)), [6, 8, 8, 12, 16, 8]);
+        assert_eq!(pcs.map(|(u, f)| is_twelve_or_fewer(counted_with(u, f, false), false)), [false, false, false, false, false, true]);
+        assert_eq!(pcs.map(|(u, f)| is_twelve_or_fewer(counted_with(u, f, true), false)), [true, true, true, true, false, true]);
+        assert_eq!(pcs.map(|(u, f)| is_twelve_or_fewer(counted_with(u, f, true), true)), [false; 6]);
+        // Processors with one kind of core (fast == usable) never change.
+        for n in 1..=64 {
+            assert_eq!(counted_with(n, n, true), counted_with(n, n, false), "{n}");
+            for wine in [false, true] {
+                assert_eq!(
+                    is_twelve_or_fewer(counted_with(n, n, true), wine),
+                    is_twelve_or_fewer(counted_with(n, n, false), wine),
+                    "{n} wine={wine}"
+                );
+            }
+        }
     }
 }

@@ -233,7 +233,15 @@ impl Sound {
         let frames = match decoded {
             Some(frames) => {
                 samples.copy_within(drop.min(frames) * channels..frames * channels, 0);
-                frames.saturating_sub(drop)
+                let out = frames.saturating_sub(drop);
+                if self.quiet_count {
+                    match crate::counts::quietness(&samples[..out * channels]) {
+                        crate::counts::Quietness::Silent => add(&self.counts.silent_packets, 1),
+                        crate::counts::Quietness::Faint => add(&self.counts.faint_packets, 1),
+                        crate::counts::Quietness::Audible => {}
+                    }
+                }
+                out
             }
             None => {
                 add(&self.counts.bad_packets, 1);
@@ -720,6 +728,30 @@ mod tests {
         let of = |count: &std::sync::atomic::AtomicU64| count.load(Relaxed);
         let counts = &sound.counts;
         assert_eq!((of(&counts.put_off), of(&counts.again), of(&counts.spared), of(&counts.packets)), (2, 2, 1, 2));
+    }
+
+    #[test]
+    fn quiet_count_is_off_by_default_and_counts_silent_packets_without_skipping() {
+        if std::env::var_os(crate::counts::QUIET_COUNT_SWITCH).is_none() {
+            assert!(!Sound::new(None).quiet_count);
+        }
+        let (mut sound, table) = (Sound::new(None), table());
+        sound.quiet_count = true;
+        let stream = begin(&sound, &table);
+        results(&sound, &table);
+        // A 1-byte TOC packet (0xFC) decodes to 960 stereo frames of exact silence.
+        let silent = [0u8, 0, 0xFC];
+        let loud = packets(1, 2, 3);
+        for packet in [&silent[..], &loud[0][..]] {
+            give(&sound, &table, stream, packet, 0, 2);
+            work(&sound);
+            results(&sound, &table);
+            assert_eq!(samples(stream).unwrap().len(), FRAMES * 2);
+        }
+        assert_eq!(sound.counts.silent_packets.load(Relaxed), 1);
+        assert_eq!(sound.counts.packets.load(Relaxed), 2);
+        let line = sound.counts.line_with(true);
+        assert!(line.contains("quiet packets: 1 silent (50.0%)"), "{line}");
     }
 
     #[test]

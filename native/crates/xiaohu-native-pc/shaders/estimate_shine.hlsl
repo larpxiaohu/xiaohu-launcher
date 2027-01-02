@@ -53,6 +53,26 @@ void look_at_picture(uint one) {
     }
 }
 
+#ifdef GRAINS
+// (estimate_grains.hlsl, which says why.) How sure it is that a texel `has` its light by chance, while most of what is beside it has none. Two ways to tell:
+// next to nobody beside it is half as bright; or what it and those beside it have on average is the share of it that a wide light such as the sky would give.
+// (All eight are of the texel's own half of a chequered picture: with `XIAOHU_NATIVE_GI_HALF_GATHER_RAYLESS` the other half holds nothing of this frame.)
+static const int2 BESIDE[8] = { int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1), int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2) };
+float alone(int2 at, int2 size, float has, float probes) {
+    float alike = 0.0, sum = has;
+    for (uint i = 0; i < 8; i++) {
+        // (Some of them may be held already in this very pass. They were as alone as this one, so they count as dark rightly.)
+        float beside = min(bright(reflected[clamp(at + BESIDE[i], int2(0, 0), size - 1)]), 1000.0);
+        alike += beside >= 0.5 * has ? 1.0 : 0.0;
+        sum += min(beside, has);
+    }
+    // (At the corner of a lamp's reflection three of the eight are as bright, along its edge five: those stay, and so none of it is eaten away from the edge.)
+    float single = 1.0 - smoothstep(0.125, 0.375, alike / 8.0);
+    float sown = smoothstep(0.15, 0.3, probes / max(sum / 9.0, 0.5 * has));
+    return max(single, sown);
+}
+#endif
+
 // `reflected`: what is reflected of the probes' light. Under the open sky it stays as it is. `picture`: as above.
 void hold(uint2 at, float2 picture) {
     uint w, h;
@@ -62,8 +82,13 @@ void hold(uint2 at, float2 picture) {
     float3 was = reflected[at];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
+#ifdef GRAINS
+    // (estimate_grains.hlsl: in a room the sky by night counts too, which is darker than that and still many times as bright as an unlit house.)
+    if (has <= lerp(0.02, 1e-5, smoothstep(0.3, 0.6, picture.y))) return;
+#else
     // Nothing was put there, as on most of the picture, or it is darker than the sky by day: that does not glow.
     if (has <= 0.02) return;
+#endif
     float2 size = float2(width, height);
     float z = seen(int2(at), size).z;
     // Of the four points around: the brightest light the probes have, and the light around at the surface that is nearest to this one's depth.
@@ -102,6 +127,9 @@ void hold(uint2 at, float2 picture) {
 #ifdef INSIDE_AT
     // No sky at all in there, not a part of it either: from 1.5 times the light around on, and by less light of the probes, for a wall may have the sky from few sides.
     held = max(held, inside * smoothstep(0.05, 0.15, probes / has) * smoothstep(1.5, 3.0, many));
+#endif
+#ifdef GRAINS
+    if (room > 0.0 && many > 2.0) held = max(held, room * alone(int2(at), int2(w, h), has, probes) * smoothstep(2.0, 6.0, many));
 #endif
     if (held > 0.0) reflected[at] = lerp(was, around, held);
 }

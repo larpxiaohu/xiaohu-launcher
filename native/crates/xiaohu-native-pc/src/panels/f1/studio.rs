@@ -629,6 +629,11 @@ fn back_to_tune(s: &mut State) {
     open(s, PageId::Tune);
     on_tune_row(s, 1);
 }
+/// (For a test.) The cursor goes to row `n` of the page.
+#[cfg(test)]
+pub(in crate::panels::f1) fn on_row(s: &mut State, n: usize) {
+    edit(s).cursor = n;
+}
 /// The cursor of that page goes to its row `n` behind the goals: the tick, the last result, the way back.
 pub(in crate::panels::f1) fn on_tune_row(s: &mut State, n: usize) {
     edit(s).cursor = crate::panels::f1::tune::goals(ui(s).tune_hz).len() + n;
@@ -955,7 +960,7 @@ fn describe(s: &State, (i, n): (Item, usize)) -> String {
     let value = match i {
         Item::Opt(o) => s.opts[o].display_text(menu::pick(n)),
         Item::Start(x) => t(extra::STARTS[x].values[n].1).to_owned(),
-        Item::Neural(k) => neural::row(k).values[n].clone(),
+        Item::Neural(k) => neural::in_words(k).values[n].clone(),
         Item::Console => console_name(n == 1).into(),
         _ => String::new(),
     };
@@ -1429,10 +1434,26 @@ pub(super) fn decorate(s: &State, v: &mut View) {
         );
     }
     let Some(page) = u.page else { return };
+    decorate_page(s, v, page);
+    // (These pages are written in English here.)
+    v.help_title = said(&v.help_title);
+    v.help_text = said(&v.help_text);
+    v.tabs.iter_mut().for_each(|name| *name = said(name));
+    v.options.iter_mut().for_each(|(name, _)| *name = said(name));
+    for line in &mut v.lines {
+        match line {
+            Line::Heading(name) => *name = said(name),
+            Line::Row { label, value, .. } => (*label, *value) = (said(label), said(value)),
+        }
+    }
+}
+
+fn decorate_page(s: &State, v: &mut View, page: PageId) {
+    let u = ui(s);
     v.expert = false;
     // The tools are a page of their own, not the simple view: its title says so (Expert
     // stays as it was underneath; anth_iv, 12-17).
-    v.title = "XIAOHU NATIVE TOOLS".to_owned();
+    v.title = upper(t("look.tab.tools"), v.chinese);
     v.graph.clear();
     let data = entries(s, page);
     let at = u.cursor.min(data.len() - 1);

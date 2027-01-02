@@ -30,9 +30,11 @@
 //!
 //! In a cutscene all of them stand down and the title's own pace holds: lamps are switched there with
 //! the camera's cuts.
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::Instant;
 
+use crate::engine::parts::GI_CHECK_REST;
 use super::plan::Source;
 
 /// The title's per-frame schedule budget (cells per kind of work).
@@ -54,6 +56,12 @@ const LATE_MOST: u64 = 4;
 const EARLY_US: u64 = 1_500;
 /// Sentinel rate that never reduces `BUDGET` (used when only `SURFACE_CELLS` is set).
 const EVERY_FRAME: u32 = 1_000_000;
+/// Default `ShadeVerify` check rate for [`GI_CHECK_REST`] (10 Hz per cache, 50 ms anti-phase stagger).
+const CHECK_REST_HZ: u32 = 10;
+/// Wall-clock settle window after startup or a pause/load gap for [`GI_CHECK_REST`] (2 s).
+const CHECK_REST_SETTLE_US: u64 = 2_000_000;
+/// Hold window after a `probe_rest` cache wake (`Step::Calm`/`Lamp`/`Held`) so recording threads for that frame run full checks.
+const WAKE_HOLD_US: u64 = 67_000;
 
 /// Compute program hashes (verified in `xiaohu-native-pack` and the engine's shader table).
 const CHECK_HITS: u64 = 0x5a51_983c_7d66_607b; // CS_IrradianceCache_ShadeVerify
@@ -262,10 +270,163 @@ impl Pace {
     }
 }
 
+/// Telemetry for [`GI_CHECK_REST`] since the last periodic report: `[ran_hits, skipped_hits, ran_surfaces, skipped_surfaces, guarded]`.
+static CHECK_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn check_rest_hz_from(raw: Option<&str>) -> u32 {
+    raw.and_then(parse_check_hz).unwrap_or(CHECK_REST_HZ)
+}
+
+fn check_rest_hz() -> u32 {
+    static HZ: OnceLock<u32> = OnceLock::new();
+    *HZ.get_or_init(|| {
+        let hz = check_rest_hz_from(std::env::var("XIAOHU_NATIVE_GI_CHECK_HZ").ok().as_deref());
+        tracing::info!(
+            hz,
+            "PC renderer: GI ShadeVerify change checks paced to {hz} Hz in anti-phase (XIAOHU_NATIVE_PC_GI_CHECK_REST=1)"
+        );
+        hz
+    })
+}
+
+fn woken_recently(now_us: u64, woke_us: u64) -> bool {
+    woke_us != 0 && now_us.saturating_sub(woke_us) <= WAKE_HOLD_US
+}
+
+#[derive(Debug)]
+struct RestRate {
+    last_frame: Option<u64>,
+    last_us: u64,
+    settle_until: u64,
+    due_us: u64,
+    last_ran: bool,
+}
+
+impl RestRate {
+    const fn new() -> Self {
+        Self { last_frame: None, last_us: 0, settle_until: 0, due_us: 0, last_ran: true }
+    }
+
+    /// Whether `ShadeVerify` runs at `(frame, now_us)` on a global `period_us` grid offset by `phase_us`.
+    /// Uses wall-clock settle (`CHECK_REST_SETTLE_US`) so cadence is independent of `probe_rest` frame skips,
+    /// resets on startup and on any wall-clock gap `>= LONG_US` (loads/pauses/menus), and keeps the grid warm
+    /// while `allow_skip` is `false` so live `XIAOHU_NATIVE_PC_PARTS` turns and wakes never break anti-phase.
+    fn runs_now(&mut self, frame: u64, now_us: u64, period_us: u64, phase_us: u64, allow_skip: bool) -> bool {
+        let period = period_us.max(1);
+        let grid_due = |now: u64| {
+            let phase = phase_us % period;
+            let from = now.saturating_add(period / 2);
+            phase.saturating_add(from.saturating_sub(phase).div_ceil(period).saturating_mul(period))
+        };
+        match self.last_frame {
+            Some(last) if last == frame => return self.last_ran,
+            Some(last) if frame < last && last - frame <= LATE_MOST => return self.last_ran,
+            Some(last) if frame > last => {
+                let gap_us = now_us.saturating_sub(self.last_us);
+                self.last_frame = Some(frame);
+                self.last_us = now_us;
+                if gap_us >= LONG_US {
+                    self.settle_until = now_us.saturating_add(CHECK_REST_SETTLE_US);
+                    self.due_us = grid_due(now_us);
+                    self.last_ran = true;
+                    return true;
+                }
+            }
+            _ => {
+                self.last_frame = Some(frame);
+                self.last_us = now_us;
+                self.settle_until = now_us.saturating_add(CHECK_REST_SETTLE_US);
+                self.due_us = grid_due(now_us);
+                self.last_ran = true;
+                return true;
+            }
+        }
+        if now_us < self.settle_until {
+            self.due_us = grid_due(now_us);
+            self.last_ran = true;
+            return true;
+        }
+        if now_us + EARLY_US < self.due_us {
+            self.last_ran = !allow_skip;
+            return !allow_skip;
+        }
+        let over = now_us.saturating_sub(self.due_us) / period;
+        self.due_us = self.due_us.saturating_add((over + 1).saturating_mul(period));
+        self.last_ran = true;
+        true
+    }
+}
+
+fn skip_check_rest(cache: usize, hash: u64, frame: u64) -> bool {
+    if !super::light::rays() {
+        return false;
+    }
+    let hz = check_rest_hz();
+    let active = GI_CHECK_REST.on();
+    let now_us = crate::engine::beats::now_us();
+    let guarded = crate::script_watch::cutscene_plays()
+        || crate::engine::is_looked_at_closely()
+        || woken_recently(now_us, crate::engine::beats::caches_woke_us());
+    let allow_skip = active && !guarded;
+    static RATES: [Mutex<RestRate>; 2] = [const { Mutex::new(RestRate::new()) }; 2];
+    let period_us = 1_000_000 / u64::from(hz);
+    let phase_us = if cache == 1 { period_us / 2 } else { 0 };
+    let skip = !RATES[cache]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .runs_now(frame, now_us, period_us, phase_us, allow_skip);
+    if active {
+        let base = cache * 2;
+        CHECK_COUNTS[base + usize::from(skip)].fetch_add(1, Relaxed);
+        if guarded {
+            CHECK_COUNTS[4].fetch_add(1, Relaxed);
+        }
+    }
+    if skip {
+        static SAID: [Once; 2] = [const { Once::new() }; 2];
+        SAID[cache].call_once(|| {
+            tracing::info!(
+                program = format_args!("{hash:016x}"),
+                hz,
+                "PC renderer: gi_check_rest skipped GI ShadeVerify on non-due frame (first time)"
+            );
+        });
+    }
+    skip
+}
+
+fn format_line([ran_h, skip_h, ran_s, skip_s, guarded]: [u64; 5], hz: u32) -> Option<String> {
+    let total_h = ran_h + skip_h;
+    let total_s = ran_s + skip_s;
+    if total_h == 0 && total_s == 0 {
+        return None;
+    }
+    let pct = |skip: u64, total: u64| if total == 0 { 0 } else { (skip * 100 + total / 2) / total };
+    let guard = if guarded > 0 { format!(" (guarded {guarded})") } else { String::new() };
+    Some(format!(
+        "PC renderer: gi_check_rest ({hz} Hz): hits skipped {skip_h}/{total_h} ({}%), surfaces skipped {skip_s}/{total_s} ({}%){guard}",
+        pct(skip_h, total_h),
+        pct(skip_s, total_s),
+    ))
+}
+
+/// Periodic report line for [`GI_CHECK_REST`] (called from `render/hooks.rs::others_lines`).
+pub(super) fn line() -> Option<String> {
+    let counts = CHECK_COUNTS.each_ref().map(|n| n.swap(0, Relaxed));
+    if counts[0] + counts[1] + counts[2] + counts[3] == 0 {
+        return None;
+    }
+    format_line(counts, check_rest_hz())
+}
+
 /// Whether an indirect compute dispatch for `hash` is a GI `ShadeVerify` check that is not due
-/// yet and should be left out. Always `false` when `XIAOHU_NATIVE_GI_CHECK_HZ` is unset or RT is off.
+/// yet and should be left out. Always `false` when neither [`GI_CHECK_REST`] nor
+/// `XIAOHU_NATIVE_GI_CHECK_HZ` is active, or when RT is off.
 pub(super) fn skip_check(hash: u64, frame: u64) -> bool {
     let Some(cache) = check_cache(hash) else { return false };
+    if GI_CHECK_REST.is_asked_for() {
+        return skip_check_rest(cache, hash, frame);
+    }
     let Some(hz) = check_hz() else { return false };
     if !super::light::rays() || stands_down() {
         return false;
@@ -520,6 +681,74 @@ mod tests {
                 &[12, 256, 17, 256],
             ),
             None,
+        );
+    }
+
+    #[test]
+    fn gi_check_rest_paces_at_ten_hz_in_anti_phase_across_probe_cadences() {
+        let period = 1_000_000 / u64::from(CHECK_REST_HZ);
+        // Both 30 Hz active-cache cadence (probe_rest ON at 60 fps) and 60 Hz (probe_rest OFF).
+        for (step_frames, step_us) in [(2u64, 33_333u64), (1, 16_667), (1, 13_889)] {
+            let (mut hits, mut surf) = (RestRate::new(), RestRate::new());
+            let (mut ran_h, mut ran_s, mut both) = (0u64, 0u64, 0u64);
+            let settle_steps = CHECK_REST_SETTLE_US / step_us + 2;
+            let measure_steps = 10_000_000 / step_us;
+            for i in 0..settle_steps + measure_steps {
+                let frame = i * step_frames;
+                let now = i * step_us;
+                let h = hits.runs_now(frame, now, period, 0, true);
+                let s = surf.runs_now(frame, now + 200, period, period / 2, true);
+                if i >= settle_steps {
+                    ran_h += u64::from(h);
+                    ran_s += u64::from(s);
+                    both += u64::from(h && s);
+                }
+            }
+            // 10 s measurement window at 10 Hz -> ~100 runs each, never in the same frame.
+            assert!((95..=105).contains(&ran_h), "step_us={step_us}: ran_h={ran_h}");
+            assert!((95..=105).contains(&ran_s), "step_us={step_us}: ran_s={ran_s}");
+            assert_eq!(both, 0, "step_us={step_us}: hits and surfaces collided {both} times");
+        }
+    }
+
+    #[test]
+    fn gi_check_rest_settles_after_pause_and_stays_warm_across_live_turns_and_wakes() {
+        let period = 1_000_000 / u64::from(CHECK_REST_HZ);
+        let mut rate = RestRate::new();
+        // Warm up during OFF turn (allow_skip = false): never skips during settle or OFF turn.
+        for i in 0..120u64 {
+            assert!(rate.runs_now(i * 2, i * 33_333, period, 0, false), "off turn frame {i}");
+        }
+        // Live ON turn begins immediately after: skips non-due frames without re-settling.
+        let skipped_on = (120..150u64)
+            .filter(|&i| !rate.runs_now(i * 2, i * 33_333, period, 0, true))
+            .count();
+        assert!((18..=22).contains(&skipped_on), "skipped_on={skipped_on}");
+        // Wall-clock pause/load gap (>= LONG_US) resets the 2 s settle window.
+        let after_pause = 150 * 33_333 + LONG_US + 50_000;
+        for j in 0..60u64 {
+            assert!(
+                rate.runs_now(300 + j * 2, after_pause + j * 33_333, period, 0, true),
+                "post-pause settle step {j}"
+            );
+        }
+    }
+
+    #[test]
+    fn gi_check_rest_wake_window_hz_override_and_log_line() {
+        assert!(!woken_recently(1_000_000, 0));
+        assert!(woken_recently(1_000_000, 1_000_000));
+        assert!(woken_recently(1_067_000, 1_000_000));
+        assert!(!woken_recently(1_067_001, 1_000_000));
+        // Cross-thread race where wake timestamp is slightly ahead still guards safely.
+        assert!(woken_recently(1_000_000, 1_000_050));
+        assert_eq!(check_rest_hz_from(None), CHECK_REST_HZ);
+        assert_eq!(check_rest_hz_from(Some("15")), 15);
+        assert_eq!(check_rest_hz_from(Some("bad")), CHECK_REST_HZ);
+        assert_eq!(format_line([0, 0, 0, 0, 0], 10), None);
+        assert_eq!(
+            format_line([70, 140, 70, 140, 12], 10).as_deref(),
+            Some("PC renderer: gi_check_rest (10 Hz): hits skipped 140/210 (67%), surfaces skipped 140/210 (67%) (guarded 12)"),
         );
     }
 }

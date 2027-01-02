@@ -324,3 +324,64 @@ fn an_entity_said_to_read_its_model_has_its_models_list_read_by_the_look() {
     }
     assert!(said > 20);
 }
+
+#[test]
+fn simpler_rt_lod_steps_composites_simple_and_unguarded_general_beyond_distance() {
+    let far_world = World { simpler_from_sq: 64.0, ..World::test() };
+    let mut counts = SimplerCounts::default();
+    let mut held = Held::default();
+
+    // Composite (kind 1, asked = 0): near (3 m) stays 0; far (10 m, camera at x=10, centre at x=0) steps to level 2.
+    let mut comp = scene(1, 0);
+    comp.put_u8(E + ent::FLAGS_B16, 8);
+    let near_t = Fake { centre: [7.0, 0.0, 0.0, 0.0], ..Fake::default() };
+    let far_t = Fake::default();
+    assert!(matches!(entry_held_with(&comp, &near_t, &far_world, S, L, &mut held, Some(&mut counts)), Arm::Given(Given { arm: Unported::Composite, asked: 0, .. })));
+    assert_eq!(counts.near_kept, 1);
+    assert!(matches!(entry_held_with(&comp, &far_t, &far_world, S, L, &mut held, Some(&mut counts)), Arm::Given(Given { arm: Unported::Composite, asked: 2, .. })));
+    assert_eq!(counts.composites, 1);
+
+    // Populate valid LOD 1 piece list for SimpleModel and General tests.
+    let populate_lod1 = |m: &mut Sparse, simple_flag: bool| {
+        m.put_u64(0x5_0100, 0x5_0120).put_u16(0x5_0108, 1).put_u64(0x5_0120, 0x5_0140);
+        if simple_flag {
+            m.put_u8(0x5_0140 + 0x31, 1);
+        }
+    };
+
+    // SimpleModel (level 0) beyond threshold steps to level 1 only when level 1 has simple pieces and no kept/attached records.
+    let mut sm = scene(5, 0);
+    let mut sm_t = simple(&mut sm);
+    sm_t.centre = [0.0, 0.0, 0.0, 0.0];
+    sm.put_f32(S + 0x318, 20.0).put_u32(L + rec::KEPT, u32::MAX);
+    // Empty LOD 1 piece list stays guarded at level 0.
+    assert!(matches!(entry_held_with(&sm, &sm_t, &far_world, S, L, &mut held, Some(&mut counts)), Arm::Given(Given { arm: Unported::SimpleModel, asked: 0, .. })));
+    populate_lod1(&mut sm, true);
+    assert!(matches!(entry_held_with(&sm, &sm_t, &far_world, S, L, &mut held, Some(&mut counts)), Arm::Given(Given { arm: Unported::SimpleModel, asked: 1, .. })));
+    assert_eq!(counts.simple, 1);
+
+    // General entity without attached/kept records steps 0 -> 1 beyond 8 m.
+    let mut gen_ok = scene(5, 0);
+    gen_ok.put_u32(L + rec::KEPT, u32::MAX);
+    populate_lod1(&mut gen_ok, false);
+    assert!(matches!(entry_held_with(&gen_ok, &far_t, &far_world, S, L, &mut held, Some(&mut counts)), Arm::General(Entry { level: 1, .. })));
+    assert_eq!(counts.general, 1);
+
+    // Guarded general entities (kept records present, attached != 0, empty/missing next level) stay at level 0.
+    let gen_kept = scene(5, 0);
+    let mut gen_empty = scene(5, 0);
+    gen_empty.put_u32(L + rec::KEPT, u32::MAX);
+    assert!(matches!(entry_held_with(&gen_empty, &far_t, &far_world, S, L, &mut held, Some(&mut counts)), Arm::General(Entry { level: 0, .. })));
+    assert!(matches!(entry_held_with(&gen_kept, &far_t, &far_world, S, L, &mut held, Some(&mut counts)), Arm::General(Entry { level: 0, .. })));
+    let mut gen_attached = scene(5, 0);
+    gen_attached.put_u32(L + rec::KEPT, u32::MAX).put_u64(E + ent::ATTACHED, 0x9000);
+    assert!(matches!(entry_held_with(&gen_attached, &far_t, &far_world, S, L, &mut held, Some(&mut counts)), Arm::General(Entry { level: 0, .. })));
+    let mut gen_no_next = scene(5, 0);
+    gen_no_next.put_u32(L + rec::KEPT, u32::MAX).put_u64(MODEL + 0x58, 0);
+    assert!(matches!(entry_held_with(&gen_no_next, &far_t, &far_world, S, L, &mut held, Some(&mut counts)), Arm::General(Entry { level: 0, .. })));
+    assert_eq!(counts.guarded_kept, 5);
+
+    // Off by default (World::test() has simpler_from_sq = INFINITY): nothing steps.
+    assert!(matches!(entry(&comp, &far_t, &World::test(), S, L), Arm::Given(Given { arm: Unported::Composite, asked: 0, .. })));
+    assert!(matches!(entry(&gen_ok, &far_t, &World::test(), S, L), Arm::General(Entry { level: 0, .. })));
+}

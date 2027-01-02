@@ -102,16 +102,12 @@ impl Recorder {
     /// # Safety
     /// As [`Recorder::dispatch`], behind [`Recorder::arguments`] for the pipeline `made`.
     pub(super) unsafe fn suns_tiles_by_hand(&mut self, list: &ID3D12GraphicsCommandList7, made: &Made, ours: &'static StandIn) {
-        match ours.of(&self.shared().device, made) {
-            Some(state) => {
-                // SAFETY: a list of ours with this signature set; the state lives as long as the renderer, for the stand-in holds it.
-                unsafe { list.SetPipelineState(&state) };
-                self.forget_pipeline();
-                OURS.fetch_add(1, Relaxed);
-            }
-            None => {
-                THEIRS.fetch_add(1, Relaxed);
-            }
+        // SAFETY: `list` is open behind `Recorder::arguments` with `made`'s root signature set.
+        if unsafe { ours.set(&self.shared().device, made, list) } {
+            self.forget_pipeline();
+            OURS.fetch_add(1, Relaxed);
+        } else {
+            THEIRS.fetch_add(1, Relaxed);
         }
     }
 }

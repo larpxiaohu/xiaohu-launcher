@@ -57,6 +57,7 @@ cbuffer Constants : register(b0)
 #define F_TRIED 16384u // another motion is taken only if A shows its thing too
 #define F_DARK 32768u  // shading that stays in place is told from the ground in a dark picture too
 #define F_LIGHT 131072u // a shadow and a glow beside a thing that stands on the screen (a car) stay whole while the road goes under them
+#define F_NO_LVL0_CLEAR 0x400000u // pass 0 leaves level 0 alone; readers check keys != 0
 
 Texture2D<float4> frameA : register(t0);
 Texture2D<float4> frameB : register(t1);
@@ -197,7 +198,8 @@ uint2 level_of(uint l) { return max((rsz + (1u << l) - 1u) >> l, 1u); }
         keys[tail + 1u] = 0u;
     }
 #endif
-    lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
+    if ((flags & F_NO_LVL0_CLEAR) == 0u)
+        lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
 }
 #elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
 void splat(float2 pos, uint key, float4 v)
@@ -356,6 +358,8 @@ void carry(int2 o)
         const int2 q = o * 2 + int2(j & 1, j >> 1);
         if (q.x >= int(finer.x) || q.y >= int(finer.y))
             continue;
+        if (level == 0u && (flags & F_NO_LVL0_CLEAR) != 0u && keys[uint(q.y) * rsz.x + uint(q.x)] == 0u)
+            continue;
         const float4 v = lvl[level][q];
         if (v.w > 0.5 && v.z < bd)
         {
@@ -372,11 +376,14 @@ void carry(int2 o)
     const int2 o = int2(id.xy);
     if (o.x >= int(finer.x) || o.y >= int(finer.y))
         return;
-    if (lvl[level][o].w > 0.5)
+    const bool clear_skipped = level == 0u && (flags & F_NO_LVL0_CLEAR) != 0u;
+    if (clear_skipped ? keys[uint(o.y) * rsz.x + uint(o.x)] != 0u : lvl[level][o].w > 0.5)
         return;
     const float4 p = lvl[level + 1][min(o / 2, int2(coarser) - 1)];
     if (p.w > 0.5)
         lvl[level][o] = float4(p.xyz, 1.0);
+    else if (clear_skipped)
+        lvl[level][o] = float4(0.0, 0.0, 0.0, 0.0);
 }
 #elif PASS == 8 // ---------------- pyramid down, three levels in one dispatch ----------------
 // A thread to each cell of level + 3: it reads the 8x8 texels of `level` under it and writes the 16, 4 and 1 cells above
@@ -395,6 +402,7 @@ void take(float4 v, inout float4 best, inout float bd)
     const uint2 s0 = level_of(level), s1 = level_of(level + 1u), s2 = level_of(level + 2u), s3 = level_of(level + 3u);
     if (any(id.xy >= s3))
         return;
+    const bool check_keys = level == 0u && (flags & F_NO_LVL0_CLEAR) != 0u;
     float4 best3 = float4(0.0, 0.0, 0.0, 0.0);
     float bd3 = 1e30;
     for (uint a = 0u; a < 4u; ++a)
@@ -414,7 +422,7 @@ void take(float4 v, inout float4 best, inout float bd)
             for (uint j = 0u; j < 4u; ++j)
             {
                 const uint2 c0 = c1 * 2u + uint2(j & 1u, j >> 1);
-                if (all(c0 < s0))
+                if (all(c0 < s0) && (!check_keys || keys[c0.y * rsz.x + c0.x] != 0u))
                     take(lvl[level][c0], best1, bd1);
             }
             lvl[level + 1u][c1] = best1;
@@ -430,7 +438,13 @@ void take(float4 v, inout float4 best, inout float bd)
 // pass 9 the finest level above that has any, which is the same. w is 0 where no level has.
 float4 motion_at(int2 q)
 {
+#if PASS == 9
+    float4 v = (flags & F_NO_LVL0_CLEAR) != 0u && keys[uint(q.y) * rsz.x + uint(q.x)] == 0u
+        ? float4(0.0, 0.0, 0.0, 0.0)
+        : lvl[0][q];
+#else
     float4 v = lvl[0][q];
+#endif
 #if PASS == 9
     [branch] if (v.w < 0.5)
     {

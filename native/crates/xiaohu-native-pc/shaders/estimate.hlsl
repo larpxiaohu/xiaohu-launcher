@@ -236,13 +236,8 @@ void light_at(float3 p, uint at0) {
     put(at0 + 1, float4(green / whole - light.g * toward, light.g));
     put(at0 + 2, float4(blue / whole - light.b * toward, light.b));
 }
-void gather_at(uint2 at) {
-    // The CPU can record a keep ahead of a gather that executes first.
-    if (cells[CELLS].a == 0.0) return;
-    float2 size = float2(width, height);
-    uint point_at = at.y * PX + at.x;
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
-    light_at(p, point_at * 3);
+// What else the tile of a point that shows `p` holds: listed for `gather_more`, and how far all of it is.
+void others_at(uint2 at, float3 p, float2 size, uint point_at) {
     // A point shows one surface, its tile may hold more: the bar of a door or a trunk and
     // what is behind. Seen by the point in one frame and missed in the next, a bar took the
     // light of the room behind it, beside the lamps, and flashed as the camera moved. The
@@ -296,6 +291,15 @@ void gather_at(uint2 at) {
     put(OTHER_Z + point_at, float4(p.z, others));
     // The UAV barrier after this dispatch makes the points and flag visible together.
     if (point_at == 0) put(POINTS_READY, float4(1, 0, 0, 0));
+}
+void gather_at(uint2 at) {
+    // The CPU can record a keep ahead of a gather that executes first.
+    if (cells[CELLS].a == 0.0) return;
+    float2 size = float2(width, height);
+    uint point_at = at.y * PX + at.x;
+    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    light_at(p, point_at * 3);
+    others_at(at, p, size, point_at);
 }
 [RootSignature(RS)]
 [numthreads(32, 1, 1)]

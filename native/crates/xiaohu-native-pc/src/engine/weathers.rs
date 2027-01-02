@@ -43,7 +43,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         return Ok(());
     }
     if super::weather::asked() {
-        tracing::warn!("the engine: XIAOHU_NATIVE_WEATHER_FIX has the weather follow its cycle; it does not go through all types (`weather`)");
+        tracing::warn!("the engine: XIAOHU_NATIVE_WEATHER_FIX =1 has the weather follow its cycle; it does not go through all types (`weather`)");
         return Ok(());
     }
     // SAFETY: by contract; the bytes are compared.

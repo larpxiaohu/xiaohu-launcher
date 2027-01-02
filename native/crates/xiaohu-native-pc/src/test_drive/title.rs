@@ -472,6 +472,7 @@ impl Heavens for Title {
     }
 
     fn set_weather(&self, name: u32) {
+        crate::engine::weather::set_by_us();
         self.call(SET_WEATHER, &[u64::from(name), 1, 1, 0, float(0.0), 0, 0], 0);
     }
 }

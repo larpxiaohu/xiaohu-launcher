@@ -105,6 +105,10 @@ impl Left {
 
     /// Until there are none.
     pub(super) fn wait(&self) {
+        if self.reads.load(SeqCst) == 0 {
+            return;
+        }
+        let _urgent = crate::engine::order::urgent_stream_wait();
         loop {
             let left = self.reads.load(SeqCst);
             if left == 0 {
@@ -347,6 +351,21 @@ fn unpacked_at_with(helps: bool, lane: usize, waited: Duration, no_starve: bool)
     if helps && lane != URGENT && waited < limit { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }
 }
 
+/// With [`crate::engine::parts::STREAM_YIELD`] active during recording, reads yield to the inter-frame gap
+/// while the queue is below [`YIELD_MAX_WAITING`] and the oldest read is younger than [`YIELD_MAX_AGE`].
+const YIELD_MAX_WAITING: usize = 96;
+const YIELD_MAX_AGE: Duration = Duration::from_millis(20);
+
+fn should_yield_read(yielding: bool, waiting: usize, longest: Duration) -> bool {
+    yielding && waiting < YIELD_MAX_WAITING && longest < YIELD_MAX_AGE
+}
+
+/// When a read runs during active recording with [`crate::engine::parts::STREAM_YIELD`] (e.g. backlog or age escape),
+/// its CPU-bound decompression runs below normal unless the read is already late; locks are always taken at [`READS_AT`].
+fn unpacked_at_yielding(base: THREAD_PRIORITY, yielding: bool, waited: Duration, limit: Duration) -> THREAD_PRIORITY {
+    if yielding && waited < limit { THREAD_PRIORITY_BELOW_NORMAL } else { base }
+}
+
 #[cfg(test)]
 fn unpacked_at(helps: bool, lane: usize, waited: Duration) -> THREAD_PRIORITY {
     unpacked_at_with(helps, lane, waited, false)
@@ -570,6 +589,9 @@ impl Reads {
             lanes.add(lane, reads.into_iter());
             lanes.waiting()
         };
+        if waiting >= YIELD_MAX_WAITING && crate::engine::order::stream_yield_active() {
+            crate::engine::order::wake_stream_yield();
+        }
         if self.burst && n < self.enough {
             for _ in 0..n {
                 self.more.notify_one();
@@ -602,7 +624,16 @@ impl Reads {
         loop {
             let (lane, next, behind) = {
                 let mut lanes = self.lanes();
+                let mut yielded = false;
                 let (lane, next) = loop {
+                    let has_work = if helps { lanes.waiting() >= self.help_from } else { lanes.waiting() > 0 };
+                    if has_work && !yielded && should_yield_read(crate::engine::order::stream_yield_active(), lanes.waiting(), lanes.longest()) {
+                        drop(lanes);
+                        crate::engine::order::wait_for_gap_counted(crate::engine::order::YieldKind::Reads);
+                        yielded = true;
+                        lanes = self.lanes();
+                        continue;
+                    }
                     let next = if helps { lanes.next_for_help(self.help_from) } else { lanes.take() };
                     if let Some(next) = next {
                         break next;
@@ -610,14 +641,24 @@ impl Reads {
                     let wakes = if helps { &self.help } else { &self.more };
                     lanes = wakes.wait(lanes).unwrap_or_else(|e| e.into_inner());
                 };
-                let behind = if lanes.waiting() > self.enough { lanes.behind_up_to(lane, &next.read, self.packed_together) } else { Vec::new() };
+                let packed_most = if crate::engine::order::stream_yield_active() {
+                    self.packed_together.min(Lanes::TOGETHER_BURST)
+                } else {
+                    self.packed_together
+                };
+                let behind = if lanes.waiting() > self.enough { lanes.behind_up_to(lane, &next.read, packed_most) } else { Vec::new() };
                 (lane, next, behind)
             };
             let waited = next.since.elapsed();
             self.counts.waited.fetch_max(waited.as_micros() as u64, Relaxed);
             self.counts.late.fetch_add(if waited < LATE { 0 } else { 1 + behind.len() as u64 }, Relaxed);
             self.counts.helped.fetch_add(if helps { 1 + behind.len() as u64 } else { 0 }, Relaxed);
-            let at = unpacked_at_with(helps, lane, waited, no_starve());
+            let ns = no_starve();
+            let yielding = crate::engine::order::stream_yield_active() && lane != URGENT;
+            let at = unpacked_at_yielding(unpacked_at_with(helps, lane, waited, ns), yielding, waited, LATE_FEW);
+            if yielding && at == THREAD_PRIORITY_BELOW_NORMAL {
+                crate::engine::order::note_unpack_low();
+            }
             room.unpacks_at = Some(if xiaohu_native_core::few::eight_as_four() { beside_the_workers(helps, waited, at) } else { at });
             if behind.is_empty() {
                 self.finish(next, None, &mut room);

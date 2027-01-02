@@ -76,6 +76,13 @@ pub(super) fn rx_9000() -> bool {
     RX_9000.get().copied().unwrap_or(false)
 }
 
+/// It is an RX 9060 XT (1002:7590, as in the records of such players; an RX 9060 may have the same number). An RX 9070 XT is 1002:7550.
+pub(super) fn is_rx_9060() -> bool {
+    NUMBERS.get().is_some_and(|&numbers| numbers == RX_9060)
+}
+
+const RX_9060: [u32; 2] = [0x1002, 0x7590];
+
 static RADEON: OnceLock<Option<Radeon>> = OnceLock::new();
 /// The maker's number and the card's own.
 static NUMBERS: OnceLock<[u32; 2]> = OnceLock::new();
@@ -224,6 +231,8 @@ fn both([used, room]: [u64; 2], [more, other]: [u64; 2], most: u64) -> [u64; 2] 
 /// So much of what Windows gives us is left free, or the card's memory is short.
 pub(super) const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+/// Bytes free below Windows' (or the player's) card-memory budget at the last frame's [`look`]; `u64::MAX` when unknown.
+static BUDGET_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
@@ -251,6 +260,7 @@ pub(super) fn look() {
     // (With `fg_room` on, what frame generation has yet to take counts as gone: `guard::short_line`.)
     let short_line = effective.map_or(SHORT, |[_, room]| super::guard::short_line(super::limit::short_margin(room, fg), room));
     let free = effective.map(|[used, room]| room.saturating_sub(used));
+    BUDGET_FREE.store(free.unwrap_or(u64::MAX), Relaxed);
     IS_SHORT.store(free.is_some_and(|free| super::guard::is_short(free, short_line, short())), Relaxed);
     let outside = super::strayed::bytes();
     if super::pressure::steady() {
@@ -261,7 +271,7 @@ pub(super) fn look() {
         super::pressure::observe(effective, get().map_or(0, |c| c.memory), outside);
     }
     super::astray::observe(std::time::Instant::now(), effective, outside);
-    if super::rays::still_ones_traced() {
+    if super::rays::still_ones_traced() || crate::engine::parts::RAY_STILL_TRACE.is_asked_for() {
         let kept = super::handles::files().map_or(0, |files| files.kept_for_later());
         ROOM.store(free.map_or(0, |free| free.saturating_add(kept)), Relaxed);
     }
@@ -278,6 +288,12 @@ pub(super) fn room() -> u64 {
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
 pub(super) fn short() -> bool {
     IS_SHORT.load(Relaxed)
+}
+
+/// Bytes free below Windows' (or the player's) card-memory budget as the last frame ended; `None` before the first frame or if unknown.
+pub(super) fn budget_free() -> Option<u64> {
+    let bytes = BUDGET_FREE.load(Relaxed);
+    (bytes != u64::MAX).then_some(bytes)
 }
 
 /// What is kept for so long with nothing in it is not wanted any more.
@@ -713,7 +729,7 @@ pub(super) fn make() -> Result<(), String> {
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}", said.DedicatedVideoMemory >> 20);
         super::arch::card_is(&device);
         // (Before the two that ask them: the next line, and the one for NVIDIA's cards.)
-        super::faster_rays::drawn_with(said.VendorId, super::light::wanted() && can.rays >= D3D12_RAYTRACING_TIER_1_1.0);
+        super::faster_rays::drawn_with(said.VendorId, &name, super::light::wanted() && can.rays >= D3D12_RAYTRACING_TIER_1_1.0);
         super::leaner_objects::drawn_with(said.VendorId);
         renewed::drawn_with(said.VendorId, &name, driver, crate::panels::on_wine());
         let _ = NUMBERS.set([said.VendorId, said.DeviceId]);
@@ -723,6 +739,7 @@ pub(super) fn make() -> Result<(), String> {
         super::leaner_objects::say();
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
+            super::pipelines::say_what_an_rx_9000_draws();
         }
         // SAFETY: a plain query with the structure it is for.
         let shares = said.VendorId != driver_profile::NVIDIA && unsafe { asked::<D3D12_FEATURE_DATA_ARCHITECTURE1>(&device, D3D12_FEATURE_ARCHITECTURE1) }.UMA.as_bool();
@@ -816,6 +833,7 @@ mod tests {
         assert_eq!(Radeon::of(0x10de, 0x73df), None);
         assert_eq!([[0x1002, 0x163f], [0x1002, 0x1435], [0x1002, 0x744c], [0x10de, 0x163f]].map(deck), [true, true, false, false]);
         assert_eq!([(0x1002, 0x7550), (0x1002, 0x7590), (0x1002, 0x15bf), (0x1002, 0x744c), (0x10de, 0x7550)].map(|(v, d)| is_rx_9000(v, d)), [true, true, false, false, false]);
+        assert!(is_rx_9000(RX_9060[0], RX_9060[1]));
     }
 
     #[test]

@@ -6,7 +6,8 @@
 //!
 //! Care and the `F1 > Mods` notice apply ONLY when mods are on AND the hooking module lies in
 //! `mods\`, in `VISE\`, was loaded by `crate::mods`, or lies beside our program while not being
-//! one of ours or our signed SDKs. Any other overlay outside those places gets at most one log
+//! one of ours or our signed SDKs. A `dxgi.dll` beside our program (ReShade goes in so) counts
+//! as such with mods off too ([`watches`]). Any other overlay outside those places gets at most one log
 //! line and never alters frame generation, sharpening, or `F1 > Mods`.
 //!
 //! Controlled by `XIAOHU_NATIVE_PRESENT_HOOK_CARE`:
@@ -149,7 +150,34 @@ static SNAPSHOT_DONE: AtomicU64 = AtomicU64::new(0);
 static WAKE_STATE: Mutex<(u64, Option<Instant>)> = Mutex::new((0, None));
 static WAKE_CV: Condvar = Condvar::new();
 
-/// Whether a mod-origin Present/CreateSwapChain hook is active while mods are on.
+/// Whether hooks are looked for and minded at all: while mods are on, or where the process has a `dxgi.dll` from beside our program in the place of Windows'
+/// own. Windows takes that one for `xiaohu_native.dll` whatever "Load mods" says (ReShade and its add-ons go in so), and it has the window's buffers in hand
+/// from the first picture on.
+fn watches() -> bool {
+    crate::mods::any_active() || has_anothers_dxgi()
+}
+
+/// That second one: asked once, for our own library brings `dxgi.dll` with it before anything of ours runs.
+fn has_anothers_dxgi() -> bool {
+    static IS: OnceLock<bool> = OnceLock::new();
+    *IS.get_or_init(|| {
+        // SAFETY: plain query for an already-loaded module.
+        let dxgi = unsafe { GetModuleHandleW(w!("dxgi.dll")) };
+        let program = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
+        let is = !dxgi.is_null() && module_path(dxgi).zip(program).is_some_and(|(path, program)| lies_in(&path, &program));
+        if is {
+            tracing::info!("PC renderer: dxgi.dll is not Windows' own but lies beside the program: it is minded like a mod that draws into the window ({SWITCH}=0: not)");
+        }
+        is
+    })
+}
+
+/// Whether `file` lies in `folder` itself.
+fn lies_in(file: &Path, folder: &Path) -> bool {
+    !folder.as_os_str().is_empty() && parent_is(&norm_path(file), folder)
+}
+
+/// Whether a mod-origin Present/CreateSwapChain hook is active while they are minded ([`watches`]).
 pub(crate) fn detected() -> bool {
     MOD_DETECTED.load(Relaxed)
 }
@@ -185,10 +213,10 @@ pub(super) fn hold_back_sharpen() -> bool {
 /// that is looked for every [`SNAPSHOT_EVERY`] frames, and the queue may be taken before.)
 pub(super) fn queue_last() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    speaks_last(crate::mods::any_active(), || {
+    speaks_last(watches(), || {
         *ASKED.get_or_init(|| {
             let on = parse_care(std::env::var(QUEUE_LAST).ok().as_deref()) != Care::Off;
-            tracing::info!("PC renderer: mods are on: the window's queue {} the last before each present ({QUEUE_LAST})", if on { "is" } else { "need not be" });
+            tracing::info!("PC renderer: mods are on, or another's dxgi.dll is: the window's queue {} the last before each present ({QUEUE_LAST})", if on { "is" } else { "need not be" });
             on
         })
     })
@@ -243,7 +271,7 @@ pub(crate) fn on_mod_changed() {
 /// Fast-path gate on the presenting thread: one relaxed atomic load when mods are off (~0.5 ns).
 #[inline]
 pub(super) fn should_snapshot(frame: u64) -> bool {
-    if !crate::mods::any_active() {
+    if !watches() {
         return false;
     }
     let asked = SNAPSHOT_ASKED.load(Acquire);
@@ -328,9 +356,9 @@ pub(super) fn apply_pending_care(through: bool, intel: bool) {
     }
 }
 
-/// Startup check right after `mods::start()` (before frame 1): does nothing at all when mods are off.
+/// Startup check right after `mods::start()` (before frame 1): does nothing at all when mods are off and `dxgi.dll` is Windows' own.
 pub(crate) fn look_after_mods() {
-    if !crate::mods::any_active() {
+    if !watches() {
         return;
     }
     // Reuse `strangers`' existing background thread so delayed hooks are caught off-frame.
@@ -349,8 +377,8 @@ pub(crate) fn look_after_mods() {
 
 /// Off-frame inspection called on `strangers`' background thread (never on a render/present frame).
 pub(super) fn poll_off_frame() {
-    let mods_on = crate::mods::any_active();
-    // (Without mods nobody goes by it: then neither the libraries of others nor their code are looked at.)
+    let mods_on = watches();
+    // (Without mods and with Windows' own `dxgi.dll` nobody goes by it: then neither the libraries of others nor their code are looked at.)
     if !mods_on {
         return;
     }
@@ -395,7 +423,7 @@ pub(super) fn poll_off_frame() {
 pub(super) fn wait_next(normal: Duration) {
     let state = WAKE_STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let ticket = state.0;
-    let wait = if crate::mods::any_active() && !detected() && state.1.is_some_and(|until| Instant::now() < until) {
+    let wait = if watches() && !detected() && state.1.is_some_and(|until| Instant::now() < until) {
         EARLY_POLL.min(normal)
     } else {
         normal
@@ -805,6 +833,21 @@ mod tests {
         // By itself, and off for each word that is a no.
         assert!(parse_care(None) != Care::Off && parse_care(Some("1")) != Care::Off);
         assert!(["0", "off", "no", "false"].iter().all(|no| parse_care(Some(no)) == Care::Off));
+    }
+
+    #[test]
+    fn a_dxgi_beside_the_program_is_anothers() {
+        let program = Path::new(r"D:\Game\native");
+        assert!(lies_in(Path::new(r"D:\Game\native\dxgi.dll"), program) && lies_in(Path::new(r"d:\game\NATIVE\DXGI.dll"), program));
+        for elsewhere in [r"C:\Windows\System32\dxgi.dll", r"D:\Game\dxgi.dll", r"D:\Game\native\mods\dxgi.dll"] {
+            assert!(!lies_in(Path::new(elsewhere), program), "{elsewhere}");
+        }
+        assert!(!lies_in(Path::new(r"D:\Game\native\dxgi.dll"), Path::new("")));
+        // It is a mod's by its place, and then the generators that wrap the window's buffers keep away.
+        let origin = classify_origin(Path::new(r"D:\Game\native\dxgi.dll"), &sample_places(), |_| false);
+        assert!(origin == Origin::Mod && decide(origin, true, Care::Safe).avoid_proxy_fg);
+        // (Tests run with Windows' own.)
+        assert!(!has_anothers_dxgi());
     }
 
     /// Scenario 1: Game-client overlay loaded while mods are off -> at most one log line; no care, no F1 > Mods sentence.

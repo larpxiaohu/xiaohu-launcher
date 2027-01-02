@@ -1,15 +1,16 @@
 //! Rows of the menu that nothing in this program answers yet. They are there, in their places and dim, and say so when chosen: none pretends to work.
+//! The texts here are keys of the language files; [`not_ready`] gives them in the language shown.
 /// What such a row says.
-pub(crate) const LATER: &str = "Not in this version yet.";
+pub(crate) const LATER: &str = "look.not_ready.later";
 
 /// What a row says of a value this program does not have for it.
-pub(crate) const NO_VALUE: &str = "This version does not have that value yet.";
+pub(crate) const NO_VALUE: &str = "look.not_ready.no_value";
 
 use super::super::look::Item;
 use super::super::{State, extra, lighting};
 
 /// What the rows of Xiaohu Native's own controls say while TrueKeys has the keyboard and the mouse.
-const TRUEKEYS: &str = "This is for Xiaohu Native's own controls. TrueKeys has the keyboard and mouse now: its keys and options are in truekeys.ini.";
+const TRUEKEYS: &str = "look.not_ready.truekeys";
 
 /// Such a row. (Not the buttons' pictures: TrueKeys draws a controller's as that row says.)
 fn of_xiaohu_natives_controls(item: Item) -> bool {
@@ -41,9 +42,9 @@ const WORKS: &[&str] =
 
 /// Rows whose question this program does not have: what it always does.
 const ALWAYS: &[(&str, &str)] = &[
-    ("movie_gate", "Always on: no pictures are generated for a film."),
-    ("chroma_scrub", "Not needed: the specks are in light of the game's own that the light estimate drops here."),
-    ("rain_range", "Always on: the fix is part of this version."),
+    ("movie_gate", "look.not_ready.movie_gate"),
+    ("chroma_scrub", "look.not_ready.chroma_scrub"),
+    ("rain_range", "look.not_ready.rain_range"),
 ];
 
 /// The value such a row has here, whatever the menu's file keeps for the classic game: it is shown in place of that one.
@@ -57,8 +58,8 @@ pub(in crate::panels::f1) fn has_here(row: &str) -> Option<&'static str> {
 /// Why an option of the settings cannot be changed.
 fn of_option(key: &str) -> &'static str {
     match key {
-        "hud_placement" => "The picture is not wider than 16:9, so the interface is at its edges already.",
-        "hud_scale" => "At 3840x2160 with XIAOHU_NATIVE_UI_PLANE_4K=0 the game draws the interface into the picture itself, so it cannot be scaled.",
+        "hud_placement" => "look.not_ready.hud_placement",
+        "hud_scale" => "look.not_ready.hud_scale",
         _ => LATER,
     }
 }
@@ -78,6 +79,11 @@ fn why(row: &str) -> &'static str {
 /// Why a row does nothing in this program yet; none for one that works. The menu shows such a row dim, with this in place of its help, and changes
 /// nothing.
 pub(in crate::panels::f1) fn not_ready(s: &State, item: Item) -> Option<&'static str> {
+    // (What is a text already stays as it is.)
+    why_not(s, item).map(|why| xiaohu_native_core::i18n::said_whole(extra::name(why)))
+}
+
+fn why_not(s: &State, item: Item) -> Option<&'static str> {
     if of_sticks_that_are_off(item) {
         return Some(LATER);
     }

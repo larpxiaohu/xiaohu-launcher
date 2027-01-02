@@ -146,6 +146,9 @@ impl Ready {
         if super::renewed::sun_is_fast() {
             forms.extend_from_slice(b", the fast sun");
         }
+        if super::renewed::wants_reads() {
+            forms.extend_from_slice(b", the culling reads together");
+        }
         match single {
             SingleTarget::None => {}
             SingleTarget::Drawn => forms.extend_from_slice(b", single target drawn"),

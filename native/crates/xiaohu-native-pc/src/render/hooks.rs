@@ -565,16 +565,40 @@ static PART_AGAIN: AtomicBool = AtomicBool::new(false);
 /// Changes of kind at which something stood between, as many as there is room for.
 pub(super) struct Changes([AtomicU64; 8]);
 
-static CHANGES: Changes = Changes::new();
+/// Changes of kind where the end of a batch is known to stand in this build (`s1-rays`, `o2-rays`, `v1-rlive`: every run meets both on the first
+/// world frame). Ending there from the start avoids holding a first-frame batch signal across target/DLSS creation.
+const KNOWN_CHANGES: [Kinds; 2] = [[0x58, 0x62], [0x31, 0x32]];
+
+static CHANGES: Changes = Changes::with_known(KNOWN_CHANGES);
 
 impl Changes {
     pub(super) const fn new() -> Changes {
         Changes([const { AtomicU64::new(0) }; 8])
     }
 
+    pub(super) const fn with_known<const N: usize>(known: [Kinds; N]) -> Changes {
+        assert!(N <= 8);
+        let mut raw = [0u64; 8];
+        let mut i = 0;
+        while i < N {
+            raw[i] = Self::code(known[i]);
+            i += 1;
+        }
+        Changes([
+            AtomicU64::new(raw[0]),
+            AtomicU64::new(raw[1]),
+            AtomicU64::new(raw[2]),
+            AtomicU64::new(raw[3]),
+            AtomicU64::new(raw[4]),
+            AtomicU64::new(raw[5]),
+            AtomicU64::new(raw[6]),
+            AtomicU64::new(raw[7]),
+        ])
+    }
+
     /// (Nought is a free place. No change comes from a kind nobody has said, which is all ones.)
-    fn code([from, to]: Kinds) -> u64 {
-        (u64::from(from) << 32 | u64::from(to)).wrapping_add(1)
+    const fn code([from, to]: Kinds) -> u64 {
+        ((from as u64) << 32 | to as u64).wrapping_add(1)
     }
 
     pub(super) fn has(&self, change: Kinds) -> bool {
@@ -1001,6 +1025,7 @@ extern "system" fn arena(base: usize, pages: u32, bytes: u32) -> u64 {
         match unsafe { engine::move_frames(s.base, base, |address, len, named, read| s.r.space.arena(address, len, named, read)) } {
             Ok((new, len)) => {
                 tracing::info!("PC renderer: the frames' data ({pages} pages of {bytes} bytes at {base:#x}, {} MiB with the heaps behind) lies in memory of ours", len >> 20);
+                crate::system::memory::frames_old_block(base, len as usize);
                 to = new;
             }
             Err(why) => {
@@ -1270,6 +1295,7 @@ extern "system" fn frame_ends() -> u64 {
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));
         crate::engine::body_detail::frame(s.r.counts.dispatches.load(Relaxed));
+        crate::engine::refl_rays::sync();
         super::record::frame();
         super::lead::ended();
         gap::booked("the frame's numbers");
@@ -1412,6 +1438,12 @@ impl State {
         if let Some(line) = super::nvidia::tests_line() {
             tracing::info!("PC renderer: {line}");
         }
+        if let Some(line) = super::nvidia::reads_line() {
+            tracing::info!("PC renderer: {line}");
+        }
+        if let Some(line) = super::renewed::short_leaves_line() {
+            tracing::info!("PC renderer: {line}");
+        }
         stood("the driver");
         if let Some(line) = super::work::line() {
             tracing::info!("PC renderer: {line}");
@@ -1538,40 +1570,78 @@ fn stood_for(of: &str, took: Duration) {
 }
 
 fn others_lines() {
-    let one: [(&str, fn() -> Option<String>); 42] = [
+    let one: &[(&str, fn() -> Option<String>)] = &[
         ("the screen", || STATE.get().map(|s| format!("PC renderer: {}", s.screen.line()))),
         ("the files' textures", || STATE.get().map(|s| format!("PC renderer: {}", s.r.views.files.line()))),
         ("memory and files", crate::system::line),
         ("the waits at the reads", crate::system::waits_at_reads),
         ("sound", crate::system::others),
         ("recording", crate::engine::order::line),
+        ("stream yield", crate::engine::order::stream_yield_line),
+        ("frame heap", crate::engine::frame_heap::line),
         ("rays ahead", crate::engine::ray_ahead::line),
         ("what rays can hit", crate::engine::ray_gather::line),
         ("the water", crate::engine::water_rest::line),
+        ("calm water", crate::engine::water_rest::calm_line),
+        ("hidden water", crate::engine::water_hidden::line),
         ("the shallow water", crate::engine::wave_rest::line),
         ("the puddles", crate::engine::puddle_rest::line),
+        ("body detail at speed", crate::engine::body_detail::speed_line),
         ("the light caches", crate::engine::probe_rest::line),
+        ("the light caches' change checks", super::gi_pace::line),
+        ("the light of the place", crate::engine::probe_rest::place_line),
         ("the light around", crate::engine::gather_rest::line),
+        ("gather_drive", crate::engine::gather_rest::drive_line),
+        ("gather_pace", crate::engine::gather_rest::pace_line),
         ("the reflections", crate::engine::mirror_rest::line),
+        ("mirror_drive", crate::engine::mirror_rest::drive_line),
+        ("mirror_turn", crate::engine::mirror_rest::turn_line),
+        ("dry reflections at speed", crate::engine::mirror_rest::dry_speed_line),
+        ("sky with rest", crate::engine::gather_rest::sky_with_rest_line),
+        ("reflection rays", crate::engine::refl_rays::line),
         ("reflection depth", super::reflection_depth::line),
         ("the light on glass and smoke", super::smoke_light::line),
         ("the fog", crate::engine::fog_rest::line),
         ("the sky", crate::engine::sky_rest::line),
+        ("the weather", crate::engine::weather_told::line),
         ("the lamps' maps", crate::engine::lamp_budget::line),
+        ("hidden lamps' maps", crate::engine::lamps_hidden::line),
+        ("daytime lamps at speed", crate::engine::lamps_hidden::day_speed_line),
+        ("lazy meshlet culling", crate::engine::meshlet_cull_lazy::line),
+        ("face and cloth networks", crate::engine::face_reach::line),
+        ("faces at speed", crate::engine::face_reach::speed_line),
         ("the beats", crate::engine::beats::line),
         ("the sun's far maps", crate::engine::cascade_rest::line),
         ("what was hidden", super::history_rest::line),
+        ("the far lights' shadows without rays", super::far_lit::line),
+        ("the reflections without rays", super::rayless_refl::line),
+        ("the probes' shine without rays", super::probes_shine::line),
+        ("sky shade without rays", super::recorder::estimate::sky_shade_line),
+        ("the alpha light volume without rays", super::alpha_gi_rest::line),
         ("the blur behind the radar", super::backdrop::line),
         ("the ground's plants", super::grass_depth::line),
         ("the pieces of effects", crate::engine::empty_effects::line),
         ("the enlarged depth", super::light::line),
         ("the colour tables", super::tables_rest::line),
+        ("the exposure and local contrast", super::exposure_rest::line),
         ("what is hidden", crate::engine::hidden_wide::line),
         ("the sun's shadows", crate::engine::sun_form::line),
         ("the sun's tiles", super::sun_chequered::line),
+        ("the sun's prop culling", super::sun_prop_cull::line),
         ("the lamps' squares", super::recorder::lamp_squares::line),
         ("far trees' shadows", super::shadow_rests::line),
         ("the world's objects", crate::engine::object_room::line),
+        ("textures at speed", crate::engine::at_speed::line),
+        ("anisotropy at speed", super::samplers::speed_line),
+        ("mirror decals at speed", super::mirror_decals::line),
+        ("post effects at speed", super::post_at_speed::line),
+        ("at speed", crate::engine::motion_rest::line),
+        ("standing still with rays", crate::engine::motion_rest::still_line),
+        ("world things at speed", crate::settings::world_at_speed::line),
+        ("models by pixels", crate::engine::models_by_pixels::line),
+        ("simpler shadows", crate::engine::shadow_simpler::line),
+        ("trees at speed", crate::engine::trees_at_speed::line),
+        ("simpler rays", crate::engine::ray_gather::simpler_line),
         ("Reflex", super::reflex::line),
         ("Reflex's frames", super::reflex_frames::line),
         ("Anti-Lag 2", super::antilag::line),

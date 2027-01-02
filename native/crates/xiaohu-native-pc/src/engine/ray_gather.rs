@@ -22,16 +22,16 @@
 //!
 //! From **EngineHook** 3.3 by SavageCore and the EngineHook contributors (`crates/enginehook-adapter/src/rt_gather`), GPL-3.0-or-later; changed for Xiaohu
 //! Native on 31 December 2026: our own checks before anything is put in place, going on without a helper where theirs ends the program, other measuring.
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Instant;
 
 use xiaohu_native_ray_gather::compare::ARMS;
-use xiaohu_native_ray_gather::entry::Unported;
+use xiaohu_native_ray_gather::entry::{SimplerCounts, Unported};
 use xiaohu_native_ray_gather::lanes;
 use xiaohu_native_ray_gather::mem::{Memory, Process};
 use xiaohu_native_ray_gather::walk::records;
 
-use super::parts::RAY_GATHER;
+use super::parts::{RAY_GATHER, RAY_SIMPLER};
 
 mod asked;
 mod check;
@@ -43,6 +43,10 @@ mod tests;
 mod walk;
 
 const SWITCH: &str = "XIAOHU_NATIVE_PC_RAY_GATHER";
+const SIMPLER_FROM_SWITCH: &str = "XIAOHU_NATIVE_PC_RAY_SIMPLER_FROM";
+const SIMPLER_FROM_DEFAULT: f32 = 8.0;
+const SIMPLER_FROM_MIN: f32 = 0.0;
+const SIMPLER_FROM_MAX: f32 = 100.0;
 
 /// A call in the engine's code: where it is, and what it calls. (`E8` and the way there.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,12 +180,78 @@ static WALKED: [Sums; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
 /// The same of the whole job: how many, and nanoseconds.
 static JOBS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
 
+/// Distance threshold squared (metres^2) from which [`RAY_SIMPLER`] steps RT models to a simpler level.
+static SIMPLER_FROM_SQ: AtomicU32 = AtomicU32::new((SIMPLER_FROM_DEFAULT * SIMPLER_FROM_DEFAULT).to_bits());
+/// Updated once per frame in [`frame`] so RT walks never take locks to check cutscene state.
+static SIMPLER_CUTSCENE: AtomicBool = AtomicBool::new(false);
+/// Since the last log line: `[walks_on, walks_off, composites, simple, general, near_kept, guarded_kept]`.
+static SIMPLER: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
 fn add<const N: usize>(sums: &[AtomicU64; N], now: [u64; N]) {
     sums.iter().zip(now).for_each(|(sum, n)| _ = sum.fetch_add(n, Relaxed));
 }
 
 fn taken<const N: usize>(sums: &[AtomicU64; N]) -> [u64; N] {
     sums.each_ref().map(|sum| sum.swap(0, Relaxed))
+}
+
+fn parse_simpler_from(raw: Option<&str>) -> f32 {
+    let Some(raw) = raw else { return SIMPLER_FROM_DEFAULT };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return SIMPLER_FROM_DEFAULT;
+    }
+    match trimmed.parse::<f32>() {
+        Ok(v) if v.is_finite() => v.clamp(SIMPLER_FROM_MIN, SIMPLER_FROM_MAX),
+        _ => SIMPLER_FROM_DEFAULT,
+    }
+}
+
+/// Called once a frame from `render::frames::ends` so RT walks read cutscene state lock-free.
+pub(crate) fn frame() {
+    if RAY_SIMPLER.is_in_place() {
+        SIMPLER_CUTSCENE.store(
+            crate::script_watch::cutscene_plays() || super::is_looked_at_closely() || super::is_aiming(),
+            Relaxed,
+        );
+    }
+}
+
+/// Sampled once at the start of each scene walk so the walk thread and helper thread share one setting.
+pub(super) fn simpler_from_sq() -> (bool, f32) {
+    if RAY_SIMPLER.is_in_place() && RAY_SIMPLER.works() && !SIMPLER_CUTSCENE.load(Relaxed) {
+        (true, f32::from_bits(SIMPLER_FROM_SQ.load(Relaxed)))
+    } else {
+        (false, f32::INFINITY)
+    }
+}
+
+pub(super) fn note_simpler(on: bool, counts: SimplerCounts) {
+    add(
+        &SIMPLER,
+        [u64::from(on), u64::from(!on), counts.composites.into(), counts.simple.into(), counts.general.into(), counts.near_kept.into(), counts.guarded_kept.into()],
+    );
+}
+
+fn simpler_said([walks_on, walks_off, composites, simple, general, near_kept, guarded_kept]: [u64; 7], from_m: f32, active: bool) -> Option<String> {
+    if walks_on + walks_off == 0 {
+        return None;
+    }
+    let stepped = composites + simple + general;
+    let mode = if active { "ray_simpler: active" } else { "held off just now" };
+    Some(format!(
+        "simpler rays (from {from_m:.1} m): {walks_on} walks active ({walks_off} held off); {stepped} stepped [composites={composites} simple={simple} general={general}], \
+         {near_kept} kept near, {guarded_kept} kept guarded ({mode})"
+    ))
+}
+
+/// Periodic summary line for `render::hooks::others_lines` when [`RAY_SIMPLER`] is in place.
+pub(crate) fn simpler_line() -> Option<String> {
+    if !RAY_SIMPLER.is_in_place() {
+        return None;
+    }
+    let from_m = f32::from_bits(SIMPLER_FROM_SQ.load(Relaxed)).sqrt();
+    simpler_said(taken(&SIMPLER), from_m, RAY_SIMPLER.works())
 }
 
 /// How many instances the scene has, and records of materials all have together.
@@ -256,16 +326,26 @@ pub(crate) fn line() -> Option<String> {
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) {
     // (Without rays the scene rests: `ray_scene`.)
+    let wants_simpler = RAY_SIMPLER.wanted();
     if !crate::render::finds_with_rays() || !RAY_GATHER.wanted() {
+        if wants_simpler {
+            RAY_SIMPLER.is_not("ray tracing or ray_gather is off");
+        }
         return;
     }
     if !lanes::fits() {
         RAY_GATHER.is_not("the processor has no AVX2 and FMA");
+        if wants_simpler {
+            RAY_SIMPLER.is_not("ray_gather is not in place");
+        }
         return;
     }
     // SAFETY: by contract.
     if let Err(at) = unsafe { is_it(base) } {
         RAY_GATHER.is_not(&format!("the program is another at +{at:#x}; the engine gathers what rays can hit itself"));
+        if wants_simpler {
+            RAY_SIMPLER.is_not("ray_gather is not in place");
+        }
         return;
     }
     BASE.store(base, Release);
@@ -280,13 +360,27 @@ pub(super) unsafe fn install(base: usize) {
     };
     // (Where one call could not be written, those that were still do what the engine's do: each goes on to the engine's function.)
     match placed {
-        Err(e) => RAY_GATHER.is_not(&e.to_string()),
-        Ok(()) if mode == Mode::Check => RAY_GATHER.is_there("what rays can hit is gathered by the engine, and each call it makes is held against our own look"),
-        Ok(()) => RAY_GATHER.is_there(&format!(
-            "what rays can hit is gathered by a walk of our own ({}, {})",
-            lanes::form().0,
-            if helper::is_taken() { "with a helper" } else { "without a helper" }
-        )),
+        Err(e) => {
+            RAY_GATHER.is_not(&e.to_string());
+            if wants_simpler {
+                RAY_SIMPLER.is_not("ray_gather is not in place");
+            }
+        }
+        Ok(()) if mode == Mode::Check => {
+            RAY_GATHER.is_there("what rays can hit is gathered by the engine, and each call it makes is held against our own look");
+            if wants_simpler {
+                RAY_SIMPLER.is_not("ray_gather is in check mode");
+            }
+        }
+        Ok(()) => {
+            RAY_GATHER.is_there(&format!("what rays can hit is gathered by a walk of our own ({}, {})", lanes::form().0, if helper::is_taken() { "with a helper" } else { "without a helper" }));
+            if wants_simpler {
+                let from_m = parse_simpler_from(std::env::var(SIMPLER_FROM_SWITCH).ok().as_deref());
+                SIMPLER_FROM_SQ.store((from_m * from_m).to_bits(), Release);
+                let _ = crate::script_watch::cutscene_plays();
+                RAY_SIMPLER.is_there(&format!("ray-tracing structures use simpler models from {from_m:.1} m on while keeping full detail in the picture"));
+            }
+        }
     }
 }
 

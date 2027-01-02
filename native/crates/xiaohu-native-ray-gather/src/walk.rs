@@ -6,7 +6,7 @@
 //! block, and nothing in it points back into the look.
 
 use crate::ahead;
-use crate::entry::{entry_held, Arm, Entry, Given, Held, Unported};
+use crate::entry::{entry_held_with, Arm, Entry, Given, Held, SimplerCounts, Unported};
 use crate::kind9::{spots, Spot};
 use crate::merged::{self, Body};
 use crate::mem::Memory;
@@ -93,6 +93,8 @@ pub struct Looks {
     /// The rows of the merged bodies' strands, in the strands' order, one
     /// for each that gets an instance. Empty unless `afar`.
     pub ready: Vec<Ready>,
+    /// Counts of entities stepped to a simpler RT LOD in this block (`World::simpler_from_sq`).
+    pub simpler: SimplerCounts,
 }
 
 /// One entity the walk asks the title's "near" function for.
@@ -124,6 +126,7 @@ impl Looks {
         self.asks.clear();
         self.held.clear();
         self.ready.clear();
+        self.simpler = SimplerCounts::default();
     }
 
     pub fn pieces_of(&self, seen: &Seen) -> &[Piece] {
@@ -177,7 +180,7 @@ pub fn end<M: Memory>(m: &M, s: u64, n: u32) -> u32 {
 #[allow(clippy::too_many_arguments)]
 pub fn look<M: Memory, T: Title>(m: &M, title: &T, w: &World, h: &Head, s: u64, record: u64, looks: &mut Looks) -> Look {
     let mut held = Held::default();
-    let arm = entry_held(m, title, w, s, record, &mut held);
+    let arm = entry_held_with(m, title, w, s, record, &mut held, Some(&mut looks.simpler));
     held.late = title.unanswered(true);
     looks.held.push(held);
     let at = looks.held.len() - 1;
@@ -316,7 +319,7 @@ pub fn look_block_while<M: Memory, T: Title>(m: &M, title: &T, w: &World, h: &He
                 break;
             }
             let mut held = Held::default();
-            let arm = entry_held(m, title, w, s, record, &mut held);
+            let arm = entry_held_with(m, title, w, s, record, &mut held, Some(&mut looks.simpler));
             held.late = title.unanswered(true);
             looks.held.push(held);
             if let Arm::General(e) = &arm {

@@ -885,6 +885,38 @@ pub(super) mod gpu {
         assert_eq!(lowered(true, true, false).rooted_rows, vec![false; 5]);
     }
 
+    /// A computed row of a root constant buffer is held to the 4096 there are on an RX 9000, whose compiler goes 4 GiB past the buffer else; a fixed one
+    /// needs nothing. Every other card's program is what it was.
+    #[test]
+    fn a_computed_row_stays_within_the_buffer_on_an_rx_9000_alone() {
+        use super::super::{Radeon, radeon};
+        let native = reads_a_tables_constants();
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let held = |card: Option<Radeon>, groups: u32, rx_9000: bool| {
+            lower::TEST_USER_ZERO.set(Some(false));
+            let parts = lower::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
+            let lowered = radeon::with(card, groups, rx_9000, || lower::with_rooted(true, || lower::lower(&parts))).expect("lower");
+            lower::TEST_USER_ZERO.set(None);
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut lowered.dxil.clone()).expect("DXIL validation failed");
+            }
+            lowered.held_rows
+        };
+        // The four dwords at s0 and the one at 20.
+        assert_eq!(held(Some(Radeon::Later), radeon::ALL, true), [true, true, true, true, false]);
+        for (card, groups, rx_9000) in [
+            (None, radeon::ALL, true),
+            (Some(Radeon::Rdna2), radeon::ALL, false),
+            (Some(Radeon::Later), radeon::ALL, false),
+            (Some(Radeon::Later), radeon::ALL & !radeon::CURES, true),
+        ] {
+            assert_eq!(held(card, groups, rx_9000), [false; 5], "{card:?} {groups:#x} {rx_9000}");
+        }
+    }
+
     /// A constant view read from a fixed place of a table: through a root constant buffer where
     /// asked (`HostShader::rooted`), else through the table's list; both validate.
     #[test]

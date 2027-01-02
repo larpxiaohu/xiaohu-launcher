@@ -210,4 +210,31 @@ pub fn main(dxc: &Path, root: &Path, out: &Path) {
     list += "    ]\n}\n";
     std::fs::write(out.join("radeon.bin"), &all).expect("our programs for a Radeon");
     std::fs::write(out.join("radeon.rs"), list).expect("the list of our programs for a Radeon");
+    quick(dxc, out);
+}
+
+/// The programs of `shaders/radeon`, which take their views from the registers the translation has them in: `radeon_quick.rs`, where each has its code and
+/// the list of those registers (the `.tabled` beside it).
+fn quick(dxc: &Path, out: &Path) {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/radeon");
+    println!("cargo:rerun-if-changed={}", folder.display());
+    let mut names: Vec<String> = std::fs::read_dir(&folder).expect("shaders/radeon").flatten().filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".compute.hlsl")?.to_owned())).collect();
+    names.sort();
+    let mut list = String::from("static QUICK: &[Quick] = &[\n");
+    for hash in &names {
+        let from = folder.join(format!("{hash}.compute.hlsl"));
+        let registers = folder.join(format!("{hash}.compute.tabled"));
+        let to = out.join(format!("{hash}.quick.dxil"));
+        let run = Command::new(dxc)
+            .args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug"])
+            .arg(&from)
+            .arg("-Fo")
+            .arg(&to)
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e}; name the compiler in DXC", dxc.display()));
+        assert!(run.status.success(), "{hash} (quick): {}", String::from_utf8_lossy(&run.stderr));
+        list += &format!("    Quick {{ hash: 0x{hash}, registers: include_str!({registers:?}), code: include_bytes!({to:?}) }},\n");
+    }
+    list += "];\n";
+    std::fs::write(out.join("radeon_quick.rs"), list).expect("the list of the quick programs");
 }

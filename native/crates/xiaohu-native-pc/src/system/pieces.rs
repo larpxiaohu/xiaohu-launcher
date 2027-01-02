@@ -225,6 +225,14 @@ fn parts_wanted(on: bool, may_go: bool, bytes: usize) -> bool {
     on && may_go && bytes >= PARTS_FROM
 }
 
+/// Whether a new heap of so many bytes leaves the working set until somebody uses it. `out`: `XIAOHU_NATIVE_PC_PIECES_OUT`; `may_go`: as above. The heaps of the
+/// engine's pools do it with that alone: opening them touched every page (563 and 596 MiB, in the first second), the card is shown nothing in them, and
+/// most of those pages nobody uses. The general heap only where it is in parts: in one piece the card holds all of it in the PC's memory from the first
+/// buffer on, and what had left would be read back at once.
+fn leaves(out: bool, parts: bool, may_go: bool, bytes: usize) -> bool {
+    out && may_go && (parts || bytes < PARTS_FROM)
+}
+
 /// What stands for some bytes of a heap in parts on the card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Block {
@@ -403,22 +411,22 @@ static WENT_OUT: Mutex<Vec<(usize, usize, u64)>> = Mutex::new(Vec::new());
 
 /// New memory for one of the engine's own heaps: whole pages of 64 KiB whose addresses begin on `align`, in parts for the card where that is asked for
 /// and may be ([`parts_wanted`]), else one piece. `out`: new memory is to leave the working set until somebody uses it (`memory.rs`,
-/// `XIAOHU_NATIVE_PC_PIECES_OUT`). With the parts that holds for these heaps too, in parts or not: showing them to the card touched every page, and the
-/// pools the engine has in them are as large as they can ever get.
+/// `XIAOHU_NATIVE_PC_PIECES_OUT`; [`leaves`] says which). Showing them to the card touched every page, and the pools the engine has in them are as large
+/// as they can ever get.
 pub(super) fn heap(bytes: usize, align: usize, out: bool) -> Option<usize> {
     let bytes = bytes.next_multiple_of(PAGE);
     let at = made(bytes, align, parts_wanted(parts_on(), may_go(), bytes))?;
     // (Before the engine hears of it: nobody has written there, and what goes is empty pages. See `memory.rs`, `Heap::goes_out`.)
-    if out && parts_on() && may_go() {
+    if leaves(out, parts_on(), may_go(), bytes) {
         let began = Instant::now();
         let went = super::trim::take(at, bytes);
         slow::spent(On::Memory, began.elapsed());
         WENT_OUT.lock().unwrap_or_else(PoisonError::into_inner).push((at, bytes, went));
     }
-    if parts_on() {
-        if bytes >= PARTS_FROM && !may_go() {
-            tracing::info!("memory: heap parts: not on this card (a Radeon, or pieces stay in its reach, or Wine): the engine's heap of {} MiB is one piece (XIAOHU_NATIVE_PC_HEAP_PARTS)", bytes >> 20);
-        }
+    if parts_on() && bytes >= PARTS_FROM && !may_go() {
+        tracing::info!("memory: heap parts: not on this card (a Radeon, or pieces stay in its reach, or Wine): the engine's heap of {} MiB is one piece (XIAOHU_NATIVE_PC_HEAP_PARTS)", bytes >> 20);
+    }
+    if parts_on() || leaves(out, false, may_go(), bytes) {
         tells();
     }
     Some(at)
@@ -530,6 +538,16 @@ mod tests {
         // Not without the switch, not on a card where nothing may be put away (a Radeon, Wine), and none of the pools' heaps.
         assert!(!parts_wanted(false, true, GENERAL) && !parts_wanted(true, false, GENERAL) && !parts_wanted(true, true, 596 << 20));
         assert!(!go(0, true, false) && !go(0, false, true) && !go(4 << 30, false, false), "what `may_go` is");
+    }
+
+    #[test]
+    fn a_new_heap_leaves_the_working_set_where_the_card_does_not_hold_it() {
+        const GENERAL: usize = 1172 << 20;
+        // The pools' with PIECES_OUT alone; the general one only in parts.
+        assert!([194 << 20, 563 << 20, 596 << 20].iter().all(|&pool| leaves(true, false, true, pool) && leaves(true, true, true, pool)));
+        assert!(!leaves(true, false, true, GENERAL) && leaves(true, true, true, GENERAL));
+        // None without the switch, and none where nothing may be put away.
+        assert!([GENERAL, 596 << 20].iter().all(|&heap| !leaves(false, true, true, heap) && !leaves(true, true, false, heap)));
     }
 
     #[test]

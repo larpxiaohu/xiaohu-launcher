@@ -168,7 +168,13 @@ pub(super) fn words(row: &str, what: &str) -> &'static str {
         ("light_halves", "about") if super::base::begin::by_itself(row) => "light_halves_here",
         ("rayless_light", "about") if super::base::begin::by_itself(row) => "rayless_light_here",
         ("optimised", "about") if super::base::begin::by_itself(row) => "optimised_here",
-        ("extra_fps", "about") if super::base::begin::by_itself(row) => "extra_fps_here",
+        // (Its first step has only what is there for NVIDIA's cards.)
+        ("extra_fps", "about") => match (super::base::begin::nvidia_draws(), super::base::begin::by_itself(row)) {
+            (true, false) => row,
+            (true, true) => "extra_fps_here",
+            (false, false) => "extra_fps_other",
+            (false, true) => "extra_fps_other_here",
+        },
         // (The last run with it did not end well.)
         ("far_detail", "about") if crate::engine::threads_async::is_left_out(row) => "far_detail_left_out",
         ("ds_swipe_up_hold" | "ds_swipe_down_hold" | "ds_swipe_left_hold" | "ds_swipe_right_hold", "about") => "ds_swipe_hold",
@@ -256,6 +262,7 @@ const PICTURE_PRESETS: &[(&str, &str)] = &[
     ("veryhigh", "look.start.picture_preset.veryhigh"),
     ("max", "look.start.picture_preset.max"),
     ("pro", "look.start.picture_preset.pro"),
+    ("photo", "look.start.picture_preset.photo"),
 ];
 
 /// Xiaohu Native's TEXTURE LOD BIAS values (`crate::panels::f1::base::gpu::mip_bias`): off (the
@@ -918,6 +925,8 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "heat_haze", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_NO_HEAT_HAZE") },
     // The pattern in fog and smoke evened out (`crate::render::smooth`): off by default, at once.
     Start { key: "fog_filter", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FOG_FILTER") },
+    // Static per-pixel dither in the present against banding (`crate::render::screen`, `XIAOHU_NATIVE_DEBAND=1`): off by default, from the next start.
+    Start { key: "deband", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_DEBAND") },
     // DLSS Ray Reconstruction (`XIAOHU_NATIVE_RR=1`): off by default, at the next start.
     Start { key: "ray_reconstruction", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_RR") },
     // The light around and the reflections in fewer frames (`crate::engine::parts`, `RT_FASTER`): three parts together, for players to try.
@@ -1226,7 +1235,7 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
             _ => Some("auto".to_owned()),
         },
         super::base::extra_fps::SWITCH => Some(super::base::extra_fps::token(v).to_owned()),
-        "XIAOHU_NATIVE_FG_KEEP_FULL" | "XIAOHU_NATIVE_FG_ROOM" | "XIAOHU_NATIVE_FPS60" | "XIAOHU_NATIVE_OPTIMISED" | crate::render::reflex::TIMING => match v.to_ascii_lowercase().as_str() {
+        "XIAOHU_NATIVE_DEBAND" | "XIAOHU_NATIVE_FG_KEEP_FULL" | "XIAOHU_NATIVE_FG_ROOM" | "XIAOHU_NATIVE_FPS60" | "XIAOHU_NATIVE_OPTIMISED" | crate::render::reflex::TIMING => match v.to_ascii_lowercase().as_str() {
             "2" if o.key == "optimised" => Some("2".to_owned()),
             // (Both sets together, which only "60 fps" says: the row shows the one that lowers more.)
             "3" if o.key == "optimised" => Some("1".to_owned()),

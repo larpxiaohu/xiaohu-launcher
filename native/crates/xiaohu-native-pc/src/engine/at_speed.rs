@@ -12,7 +12,7 @@
 //!
 //! Licence: GPL-3.0-or-later. Authors and origin are listed in `native/NOTICE.md`.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,8 @@ const FINE: u8 = 2;
 const TIGHT_CARD_LEFT: i64 = 384 << 20;
 const TIGHT_DEDICATED: u64 = 7 << 30;
 const TIGHT_READ_WAIT: Duration = Duration::from_millis(400);
+const POOL_LID_ON: u64 = 300 << 20;
+const POOL_LID_OFF: u64 = 400 << 20;
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 
 static HOOK: OnceLock<(usize, u8)> = OnceLock::new();
@@ -65,6 +67,10 @@ fn bench_snapshot(speed: Option<&str>, scene: Option<&str>) -> Option<Snapshot> 
 }
 static VRAM_TIGHT: AtomicBool = AtomicBool::new(false);
 static READ_TIGHT: AtomicBool = AtomicBool::new(false);
+static POOL_LID: AtomicBool = AtomicBool::new(false);
+static POOL_LID_HELD: AtomicU64 = AtomicU64::new(0);
+static POOL_LID_HELD_TOTAL: AtomicU64 = AtomicU64::new(0);
+static POOL_LID_ENGAGED: AtomicU64 = AtomicU64::new(0);
 
 /// `XIAOHU_NATIVE_ROAD_SHARP_TIGHT=1` (off by default): on a full 8 GB card, keep centre-of-view
 /// road textures (`+0xC8 >= 7.0`) upgrading at driving speed while reads keep up, and pay for them
@@ -194,6 +200,24 @@ fn upgrade_for(mode: u8, wanted: u8, now: u8, important: bool, marked: bool, vra
     now
 }
 
+/// The same with the lid on what streamed textures may take (`lid`, [`pool_lid_next`]): while it holds, what stands beside the road stays as it is in `soft`.
+/// The road ahead goes by the rules above, on a full card too: the lid never gives anybody more than he has without it. Whether it held this one.
+#[allow(clippy::too_many_arguments)]
+fn upgrade_with_lid(mode: u8, wanted: u8, now: u8, important: bool, marked: bool, vram_tight: bool, read_tight: bool, lid: bool, road_sharp: bool) -> (u8, bool) {
+    let without = upgrade_for(mode, wanted, now, important, marked, vram_tight, read_tight, road_sharp);
+    if mode == SOFT && lid && !important { (without.min(now), without > now) } else { (without, false) }
+}
+
+/// Pure hysteresis for `soft`'s streamed-texture pool lid: engages below [`POOL_LID_ON`] (300 MiB)
+/// and releases above [`POOL_LID_OFF`] (400 MiB). Unknown pool (`None`) keeps the previous state.
+fn pool_lid_next(was: bool, textures_left: Option<u64>) -> bool {
+    match textures_left {
+        Some(left) if left < POOL_LID_ON => true,
+        Some(left) if left > POOL_LID_OFF => false,
+        _ => was,
+    }
+}
+
 /// Pure VRAM pressure predicate used by [`frame`].
 fn is_vram_tight(dedicated: u64, card_left: Option<i64>, demoted: u64) -> bool {
     (dedicated != 0 && dedicated < TIGHT_DEDICATED)
@@ -230,9 +254,16 @@ pub(crate) fn frame() {
     let left = crate::render::card_memory_left().map(|(bytes, _)| bytes);
     let demoted = crate::render::strayed::demoted_active();
     let wait = crate::system::reads_wait();
+    let tex_left = crate::system::textures_left();
+    let was_lid = POOL_LID.load(Relaxed);
+    let lid = pool_lid_next(was_lid, tex_left);
     let vram = is_vram_tight(dedicated, left, demoted);
     VRAM_TIGHT.store(vram, Relaxed);
     READ_TIGHT.store(is_read_tight(wait), Relaxed);
+    POOL_LID.store(lid, Relaxed);
+    if lid && !was_lid {
+        POOL_LID_ENGAGED.fetch_add(1, Relaxed);
+    }
     // (A card under 7 GiB counts as tight all the time: it has no room to give the road.)
     if road_sharp() && (dedicated == 0 || dedicated >= TIGHT_DEDICATED) {
         static THINS: Mutex<Thins> = Mutex::new(Thins { on: false, since: None });
@@ -241,20 +272,44 @@ pub(crate) fn frame() {
     }
 }
 
+/// For the log: how often `soft`'s streamed-texture pool lid held roadside upgrades back.
+pub(crate) fn line() -> Option<String> {
+    if !HOOK.get().is_some_and(|&(_, mode)| mode == SOFT) {
+        return None;
+    }
+    let held = POOL_LID_HELD.swap(0, Relaxed);
+    let total = POOL_LID_HELD_TOTAL.fetch_add(held, Relaxed) + held;
+    let engaged = POOL_LID_ENGAGED.load(Relaxed);
+    let state = if POOL_LID.load(Relaxed) { "holding" } else { "open" };
+    Some(format!(
+        "the engine: textures at speed: pool lid {state} (<300 / >400 MiB); held {held} roadside upgrades since last line ({total} in all, {engaged} engagements)"
+    ))
+}
+
 /// # Safety
 /// `state` points to the title's driving snapshot at `SPEED`. A non-null `thing` has a readable
 /// `f32` at `IMPORTANCE` throughout this call.
 #[cfg(test)]
 unsafe fn grade(state: usize, mode: u8, wanted: u8, now: u8, thing: usize, tight: impl FnOnce() -> bool) -> u8 {
     // SAFETY: by contract.
-    unsafe { grade_for(state, mode, wanted, now, thing, tight, || false, false) }
+    unsafe { grade_for(state, mode, wanted, now, thing, tight, || false, || false, false) }
 }
 
 /// # Safety
 /// `state` points to the title's driving snapshot at `SPEED`. A non-null `thing` has a readable
 /// `f32` at `IMPORTANCE` throughout this call.
 #[allow(clippy::too_many_arguments)]
-unsafe fn grade_for(state: usize, mode: u8, wanted: u8, now: u8, thing: usize, vram_tight: impl FnOnce() -> bool, read_tight: impl FnOnce() -> bool, road_sharp: bool) -> u8 {
+unsafe fn grade_for(
+    state: usize,
+    mode: u8,
+    wanted: u8,
+    now: u8,
+    thing: usize,
+    vram_tight: impl FnOnce() -> bool,
+    read_tight: impl FnOnce() -> bool,
+    pool_lid: impl FnOnce() -> bool,
+    road_sharp: bool,
+) -> u8 {
     if wanted <= now {
         return wanted;
     }
@@ -270,12 +325,17 @@ unsafe fn grade_for(state: usize, mode: u8, wanted: u8, now: u8, thing: usize, v
         }
         let vram = mode != GAME && vram_tight();
         let read = mode != GAME && read_tight();
-        if !vram && !read && (mode == FINE || (mode == SOFT && !on_ramp(thing, speed, limit))) {
+        let lid = mode == SOFT && pool_lid();
+        if !vram && !read && !lid && (mode == FINE || (mode == SOFT && !on_ramp(thing, speed, limit))) {
             return wanted;
         }
         let score = if thing == 0 { 0.0 } else { ((thing + IMPORTANCE) as *const f32).read_unaligned() };
         let marked = ((state + (MARK - SPEED)) as *const u8).read_volatile() != 0;
-        upgrade_for(mode, wanted, now, score >= HIGH_IMPORTANCE || score.is_nan(), marked, vram, read, road_sharp)
+        let (next, held) = upgrade_with_lid(mode, wanted, now, score >= HIGH_IMPORTANCE || score.is_nan(), marked, vram, read, lid, road_sharp);
+        if held {
+            POOL_LID_HELD.fetch_add(1, Relaxed);
+        }
+        next
     }
 }
 
@@ -286,7 +346,20 @@ extern "system" fn becomes(wanted: u8, now: u8, thing: usize) -> u32 {
         return wanted.into();
     }
     // SAFETY: title calls this with its own object and the verified snapshot address.
-    unsafe { grade_for(state, mode, wanted, now, thing, || VRAM_TIGHT.load(Relaxed), || READ_TIGHT.load(Relaxed), keeps_road()) }.into()
+    unsafe {
+        grade_for(
+            state,
+            mode,
+            wanted,
+            now,
+            thing,
+            || VRAM_TIGHT.load(Relaxed),
+            || READ_TIGHT.load(Relaxed),
+            || POOL_LID.load(Relaxed),
+            keeps_road(),
+        )
+    }
+    .into()
 }
 
 /// Installs the driving-speed texture upgrade replacement when `XIAOHU_NATIVE_TEXTURES_AT_SPEED`
@@ -470,5 +543,46 @@ mod tests {
         assert_eq!(configured_for(Some("game"), true), Some(GAME));
         assert!(!road_sharp_with(None, false) && road_sharp_with(None, true) && road_sharp_with(Some(" "), true));
         assert!(!road_sharp_with(Some("0"), true) && road_sharp_with(Some("1"), false));
+    }
+
+    #[test]
+    fn pool_lid_hysteresis_holds_below_300_and_releases_above_400() {
+        const MIB: u64 = 1 << 20;
+        // Lower edge (300 MiB): under 300 engages, at 300 stays open.
+        assert!(!pool_lid_next(false, Some(300 * MIB)));
+        assert!(pool_lid_next(false, Some(300 * MIB - 1)));
+        assert!(pool_lid_next(false, Some(0)));
+        // Deadband [300, 400] MiB keeps previous state.
+        for mid in [300 * MIB, 350 * MIB, 400 * MIB] {
+            assert!(!pool_lid_next(false, Some(mid)), "{mid}");
+            assert!(pool_lid_next(true, Some(mid)), "{mid}");
+        }
+        // Upper edge (400 MiB): over 400 releases, at 400 stays held.
+        assert!(pool_lid_next(true, Some(400 * MIB)));
+        assert!(!pool_lid_next(true, Some(400 * MIB + 1)));
+        assert!(!pool_lid_next(true, Some(512 * MIB)));
+        // Unknown pool keeps previous state.
+        assert!(!pool_lid_next(false, None));
+        assert!(pool_lid_next(true, None));
+    }
+
+    #[test]
+    fn the_lid_holds_what_stands_beside_the_road_and_gives_nobody_more() {
+        let with = |mode, wanted, now, important, vram, read, lid| upgrade_with_lid(mode, wanted, now, important, false, vram, read, lid, false);
+        // Beside the road: as it is now, and told of only where it would have got more. The road ahead goes on.
+        assert_eq!([0, 1, 2].map(|now| with(SOFT, 3, now, false, false, false, true)), [(0, true), (1, true), (2, false)]);
+        assert_eq!((with(SOFT, 3, 0, true, false, false, true), with(SOFT, 3, 0, false, false, false, false)), ((3, false), (2, false)));
+        // The title's own rule and `fine` know no lid.
+        assert!([GAME, FINE].iter().all(|&mode| with(mode, 3, 0, false, false, false, true) == with(mode, 3, 0, false, false, false, false)));
+        // Never more than without it, whatever else is short.
+        for bits in 0..64u8 {
+            let is = |n: u8| bits >> n & 1 == 1;
+            for (wanted, now) in [(1, 0), (2, 0), (3, 0), (2, 1), (3, 1), (3, 2)] {
+                for mode in [GAME, SOFT, FINE] {
+                    let of = |lid| upgrade_with_lid(mode, wanted, now, is(0), is(1), is(2), is(3), lid, is(4)).0;
+                    assert!(of(true) <= of(false) && (is(0) && of(true) == of(false) || !is(0)), "{mode} {wanted} {now} {bits:b}");
+                }
+            }
+        }
     }
 }

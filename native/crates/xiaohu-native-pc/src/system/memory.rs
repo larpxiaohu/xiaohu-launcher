@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_COMMITMENT_LIMIT, GetLastError, S_OK};
 use windows::Win32::System::Memory::{
     MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualProtect,
 };
 use windows::core::HRESULT;
 
@@ -499,6 +499,70 @@ extern "system" fn frames(own: usize, more: usize, first: usize, second: usize, 
     true
 }
 
+/// What to do with the inner whole pages of the frames' old block once `crate::render::engine::move_frames` has moved it
+/// (`XIAOHU_NATIVE_PC_FRAMES_OLD_BLOCK`: `watch`, `1`, or off by default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OldBlock {
+    Keep,
+    Watch,
+    Decommit,
+}
+
+fn old_block_mode(said: Option<&str>) -> OldBlock {
+    match said.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "watch" => OldBlock::Watch,
+        "1" => OldBlock::Decommit,
+        _ => OldBlock::Keep,
+    }
+}
+
+/// The inner whole 4 KiB pages strictly inside `[at, at + bytes)`, or `None` if none fit.
+fn inner_pages(at: usize, bytes: usize) -> Option<(usize, usize)> {
+    const OS_PAGE: usize = 4096;
+    let start = at.checked_next_multiple_of(OS_PAGE)?;
+    let end = at.checked_add(bytes)? & !(OS_PAGE - 1);
+    (end > start).then_some((start, end - start))
+}
+
+fn apply_old_block(at: usize, bytes: usize, mode: OldBlock) {
+    if mode == OldBlock::Keep {
+        return;
+    }
+    let Some((start, len)) = inner_pages(at, bytes) else {
+        tracing::warn!("memory: frames' old block {bytes:#x} bytes at {at:#x} has no inner whole pages to touch");
+        return;
+    };
+    match mode {
+        OldBlock::Keep => {}
+        OldBlock::Watch => {
+            let mut was = PAGE_PROTECTION_FLAGS::default();
+            // SAFETY: whole 4 KiB pages strictly inside the moved frames' block of ours ([`frames`]).
+            match unsafe { VirtualProtect(start as *const c_void, len, PAGE_NOACCESS, &mut was) } {
+                Ok(()) => tracing::info!(
+                    "memory: frames' old block set to PAGE_NOACCESS: {start:#x}+{len:#x} ({} MiB; XIAOHU_NATIVE_PC_FRAMES_OLD_BLOCK=watch)",
+                    len >> 20
+                ),
+                Err(e) => tracing::error!("memory: frames' old block {start:#x}+{len:#x} did not become PAGE_NOACCESS: {e}"),
+            }
+        }
+        OldBlock::Decommit => {
+            // SAFETY: whole 4 KiB pages strictly inside the moved frames' block of ours ([`frames`]); the range stays reserved.
+            match unsafe { VirtualFree(start as *mut c_void, len, MEM_DECOMMIT) } {
+                Ok(()) => tracing::info!(
+                    "memory: frames' old block decommitted: {start:#x}+{len:#x} ({} MiB; XIAOHU_NATIVE_PC_FRAMES_OLD_BLOCK=1)",
+                    len >> 20
+                ),
+                Err(e) => tracing::error!("memory: frames' old block {start:#x}+{len:#x} did not go back: {e}"),
+            }
+        }
+    }
+}
+
+/// Handles the frames' old block after `crate::render::engine::move_frames` succeeded, as `XIAOHU_NATIVE_PC_FRAMES_OLD_BLOCK` asks.
+pub(crate) fn frames_old_block(at: usize, bytes: usize) {
+    apply_old_block(at, bytes, old_block_mode(std::env::var("XIAOHU_NATIVE_PC_FRAMES_OLD_BLOCK").ok().as_deref()));
+}
+
 // ---- Small things --------------------------------------------------------------------------------------------------------------------------
 
 unsafe extern "C" {
@@ -783,5 +847,40 @@ mod tests {
         let (one, other) = (plain(100, 16 << 24), plain(100, 16 << 24));
         assert!(one != other && !one.is_null() && !other.is_null());
         plain_back(std::ptr::null_mut(), 0);
+    }
+
+    #[test]
+    fn frames_old_block_protects_or_decommits_only_inner_whole_pages() {
+        assert_eq!([None, Some(""), Some("0"), Some("off"), Some("yes"), Some("other")].map(old_block_mode), [OldBlock::Keep; 6]);
+        assert_eq!([Some("watch"), Some(" WATCH ")].map(old_block_mode), [OldBlock::Watch; 2]);
+        assert_eq!([Some("1"), Some(" 1 ")].map(old_block_mode), [OldBlock::Decommit; 2]);
+        assert_eq!(inner_pages(0x1_0000, 0x3000), Some((0x1_0000, 0x3000)));
+        assert_eq!(inner_pages(0x1_0100, 0x3100), Some((0x1_1000, 0x2000)));
+        assert_eq!(inner_pages(0x1_0100, 0x1000), None);
+        assert_eq!(inner_pages(0x1_0000, 0), None);
+        assert_eq!(inner_pages(usize::MAX - 100, 200), None);
+        let query = |at: usize| {
+            let mut what = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: asks about an address of this test's.
+            unsafe { VirtualQuery(Some(at as *const c_void), &mut what, size_of_val(&what)) };
+            (what.State, what.Protect)
+        };
+        let at = range(4 * 4096, 0, true).unwrap();
+        // Unaligned head and tail: only the two middle 4 KiB pages lie strictly inside.
+        let (slice_at, slice_len) = (at + 256, 4 * 4096 - 512);
+        apply_old_block(slice_at, slice_len, OldBlock::Keep);
+        assert!((0..4).all(|i| query(at + i * 4096) == (MEM_COMMIT, PAGE_READWRITE)));
+        apply_old_block(slice_at, slice_len, OldBlock::Watch);
+        assert_eq!(query(at), (MEM_COMMIT, PAGE_READWRITE));
+        assert_eq!(query(at + 4096), (MEM_COMMIT, PAGE_NOACCESS));
+        assert_eq!(query(at + 2 * 4096), (MEM_COMMIT, PAGE_NOACCESS));
+        assert_eq!(query(at + 3 * 4096), (MEM_COMMIT, PAGE_READWRITE));
+        apply_old_block(slice_at, slice_len, OldBlock::Decommit);
+        assert_eq!(query(at), (MEM_COMMIT, PAGE_READWRITE));
+        assert_eq!(query(at + 4096).0, MEM_RESERVE);
+        assert_eq!(query(at + 2 * 4096).0, MEM_RESERVE);
+        assert_eq!(query(at + 3 * 4096), (MEM_COMMIT, PAGE_READWRITE));
+        // SAFETY: range of this test's.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) }.unwrap();
     }
 }

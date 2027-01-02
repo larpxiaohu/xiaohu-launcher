@@ -35,7 +35,7 @@ foreach ($f in $files) {
     Test-That ((Get-LauncherText 'launcher.power.energy_saver' $EnergySaverEnglish @() $f.BaseName) -ceq $text) "$($f.BaseName): the launcher takes them"
     if ($f.BaseName -eq 'en') { Test-That ($text -ceq $EnergySaverEnglish) 'the English of the script is the one of the file' }
 }
-Test-That ($files.Count -eq 11) '11 languages'
+Test-That ($files.Count -eq 12) '12 languages'
 
 $clock = [Diagnostics.Stopwatch]::StartNew(); $mode = Get-EffectivePowerMode; $first = $clock.ElapsedMilliseconds
 $clock.Restart(); $again = Get-EffectivePowerMode; $second = $clock.ElapsedMilliseconds

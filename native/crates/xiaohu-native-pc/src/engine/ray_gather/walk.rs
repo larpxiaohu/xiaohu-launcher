@@ -3,10 +3,12 @@
 use std::cell::RefCell;
 
 use xiaohu_native_ray_gather::commit::Walk;
+use xiaohu_native_ray_gather::entry::SimplerCounts;
 use xiaohu_native_ray_gather::head::head;
 use xiaohu_native_ray_gather::mem::Process;
 use xiaohu_native_ray_gather::walk::{Looks, end, look, look_block, records};
 
+use crate::engine::parts::RAY_SIMPLER;
 use super::asked::Asked;
 use super::hand::Hand;
 use super::{helper, place};
@@ -24,8 +26,11 @@ pub(super) fn run(scene: usize) {
     // SAFETY: it reads and writes what the engine's walk does, on the thread that was about to run that.
     let (m, mut hand) = unsafe { (Process::new(), Hand::new()) };
     let s = scene as u64;
+    let simpler_in_place = RAY_SIMPLER.is_in_place();
+    let (simpler_on, simpler_from_sq) = super::simpler_from_sq();
+    let mut simpler = SimplerCounts::default();
     LOOKS.with_borrow_mut(|looks| {
-        let world = place::world(&m);
+        let world = place::world(&m, simpler_from_sq);
         let seen = head(&m, &Asked, &world, s);
         let again = |hand: &Hand, record: u64, fresh: &mut Looks| look(hand, &Asked, &world, &seen, s, record, fresh);
         // (With a helper the walk's end has to be known before blocks are handed out: behind it the list is not the walk's.)
@@ -51,6 +56,9 @@ pub(super) fn run(scene: usize) {
                     (&*looks, on)
                 }
             };
+            if simpler_in_place {
+                simpler.add(rows.simpler);
+            }
             walk.block(&mut hand, &Asked, &world, s, rows, again);
             if !on || to >= last {
                 break;
@@ -62,4 +70,7 @@ pub(super) fn run(scene: usize) {
         }
         Walk::end(&mut hand, &world, s);
     });
+    if simpler_in_place {
+        super::note_simpler(simpler_on, simpler);
+    }
 }

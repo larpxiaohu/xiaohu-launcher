@@ -118,11 +118,13 @@ fn head(p: &mut Pen, v: &MenuView, g: &Geo, hits: &mut Hits) {
     let name = if g.dock { HEAD.to_owned() } else { format!("{HEAD} {}", brand::version()) };
     x += p.words(x, Y, &name, SIZE, Weight::Bold, ink::BRAND, g.w) + 8.0;
     x += p.words(x, Y, "//", SIZE, Weight::Regular, ink::STROKES, g.w) + 8.0;
-    x += p.words(x, Y, &v.title, SIZE, Weight::Regular, ink::TITLE, g.w) + 20.0;
+    // (Drawn below, once it is known where the switch for all settings begins: in a column a long word would run into it.)
+    let title_at = x;
+    x += p.wide(&v.title, SIZE, Weight::Regular) + 20.0;
 
     // How it closes, in the corner.
     const SMALL: f32 = 12.5;
-    let close = v.bar.as_ref().map_or("CLOSE", |bar| bar.close.as_str());
+    let close = v.bar.as_ref().map_or(v.close.as_str(), |bar| bar.close.as_str());
     let (key, does) = (p.wide(&v.close_key, SMALL, Weight::SemiBold), p.wide(close, SMALL, Weight::Regular));
     let right = g.w - 16.0;
     let left = right - key - does - 33.0;
@@ -136,6 +138,7 @@ fn head(p: &mut Pen, v: &MenuView, g: &Geo, hits: &mut Hits) {
     let switch = left - 14.0 - 36.0;
     let label = p.wide(&v.expert_label, 13.0, Weight::Regular).min(130.0);
     let from = switch - 8.0 - label;
+    p.words(title_at, Y, &v.title, SIZE, Weight::Regular, ink::TITLE, from - 12.0);
     let focused = v.shortcut == Some(Hit::Expert);
     let place = [from - 8.0, Y - 14.5, switch + 42.0, Y + 14.5];
     if focused {
@@ -290,7 +293,7 @@ fn strip(p: &mut Pen, v: &MenuView, g: &Geo) {
     }
     let mut x = 16.0;
     if !g.dock {
-        x += p.words(x, y, "CHANGES AUTO-SAVE", SIZE, Weight::SemiBold, ink::STRIP, end) + 8.0;
+        x += p.words(x, y, &v.autosave, SIZE, Weight::SemiBold, ink::STRIP, end) + 8.0;
         let (sx, sy, k) = (p.at(x), p.at(y), p.k);
         draw_mini_switch(&mut p.c, sx, sy, k * 0.92);
         x += 31.0;
@@ -308,7 +311,7 @@ fn strip(p: &mut Pen, v: &MenuView, g: &Geo) {
         }
     }
     if v.preview {
-        let says = if v.tools_key == "T" { "HOLD V: ONLY THE PICTURE" } else { "HOLD L3: ONLY THE PICTURE" };
+        let says = v.hold.as_str();
         if x + p.wide(says, SIZE, Weight::SemiBold) < end {
             p.words(x, y, says, SIZE, Weight::SemiBold, ink::STRIP, end);
         }
@@ -661,7 +664,7 @@ fn foot(p: &mut Pen, v: &MenuView, g: &Geo, hits: &mut Hits) {
         x += p.words(x, y, does, size, Weight::Regular, ink::KEY_DOES, g.w - 8.0);
         if n + 1 == keys.len() {
             // (On a pad it is the key for all settings.)
-            let hit = if v.tools_label == "Tools" { Hit::More } else { Hit::Expert };
+            let hit = if v.tools_key == "T" { Hit::More } else { Hit::Expert };
             hits.shortcuts.push((hit, p.place([from, y - 12.0, x + 4.0, y + 12.0])));
         }
         x += gap;
@@ -700,7 +703,7 @@ fn buttons(p: &mut Pen, v: &MenuView, bar: &ActionBar, g: &Geo, hits: &mut Hits)
     }
     all.push(button(Hit::Bar(BarSpot::Zip), &bar.zip, g.dock || !v.compact));
     if v.compact {
-        all.push(button(Hit::More, "More actions", false));
+        all.push(button(Hit::More, &v.more, false));
     }
     all.push(button(Hit::Bar(BarSpot::Close), &bar.close, true));
     all.push(button(Hit::Bar(BarSpot::Save), &bar.save, true));

@@ -471,6 +471,14 @@ struct Described {
     words: Arc<[u8]>,
 }
 
+impl Drop for Described {
+    fn drop(&mut self) {
+        if crate::engine::parts::PIPELINE_KEYS.is_in_place() {
+            super::book::one_more();
+        }
+    }
+}
+
 static PIPELINES: Table<30> = Table(object::<Described, 30>(none!(PIPELINE: 0 1 2)));
 
 /// How the engine described the pipeline at `object`.

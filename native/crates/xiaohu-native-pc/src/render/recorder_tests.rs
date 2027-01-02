@@ -2357,3 +2357,234 @@ fn exact_rt_barriers_stay_off_when_ray_tracing_is_off() {
     assert!(!wants_exact_rt(true, true, false));
     assert!(wants_exact_rt(true, true, true));
 }
+
+#[test]
+fn direct_depth_copy_checks_exact_whole_single_plane_match() {
+    use super::super::decode::Part as ViewPart;
+    use super::super::textures::DEPTH;
+
+    let shape = |w, h, slices, mips, format, samples| Shape { dimension: 3, width: w, height: h, depth: slices, mips, format, samples, flags: DEPTH };
+    let whole = |slices| ViewPart { first_mip: 0, mips: 1, first_slice: 0, slices, plane: 0 };
+
+    // Lamp shadow maps seen across 120 frames (1, 3, and 6 slices, 128..2048 px, single-plane D16/D32).
+    for (w, h, slices, fmt) in [(256, 256, 3, 53), (256, 256, 6, 53), (512, 512, 1, 39), (2048, 2048, 1, 53)] {
+        let s = shape(w, h, slices, 1, fmt, 1);
+        let p = whole(slices);
+        assert!(can_direct_depth_copy(&s, true, fmt, 1, p, &s, true, fmt, 1, p, [(w / 32) as u32, h / 32, slices]));
+    }
+    let s = shape(256, 256, 3, 1, 53, 1);
+    let p = whole(3);
+    // Reject non-depth, 2-plane depth+stencil, format/size/slice/mip/sample/volume mismatches, partial views, and partial groups.
+    assert!(!can_direct_depth_copy(&s, false, 53, 1, p, &s, true, 53, 1, p, [8, 8, 3]));
+    assert!(!can_direct_depth_copy(&s, true, 53, 2, p, &s, true, 53, 2, p, [8, 8, 3]));
+    assert!(!can_direct_depth_copy(&s, true, 53, 1, p, &s, true, 39, 1, p, [8, 8, 3]));
+    assert!(!can_direct_depth_copy(&s, true, 53, 1, p, &shape(512, 256, 3, 1, 53, 1), true, 53, 1, p, [16, 8, 3]));
+    assert!(!can_direct_depth_copy(&s, true, 53, 1, p, &shape(256, 256, 6, 1, 53, 1), true, 53, 1, whole(6), [8, 8, 6]));
+    assert!(!can_direct_depth_copy(&shape(256, 256, 3, 2, 53, 1), true, 53, 1, p, &shape(256, 256, 3, 2, 53, 1), true, 53, 1, p, [8, 8, 3]));
+    assert!(!can_direct_depth_copy(&shape(256, 256, 3, 1, 53, 2), true, 53, 1, p, &shape(256, 256, 3, 1, 53, 2), true, 53, 1, p, [8, 8, 3]));
+    assert!(!can_direct_depth_copy(&s, true, 53, 1, ViewPart { first_slice: 1, slices: 2, ..p }, &s, true, 53, 1, p, [8, 8, 3]));
+    assert!(!can_direct_depth_copy(&s, true, 53, 1, p, &s, true, 53, 1, p, [7, 8, 3]));
+    assert!(!can_direct_depth_copy(&s, true, 53, 1, p, &s, true, 53, 1, p, [8, 7, 3]));
+    assert!(!can_direct_depth_copy(&s, true, 53, 1, p, &s, true, 53, 1, p, [8, 8, 2]));
+    assert!(!can_direct_depth_copy(&s, true, 53, 1, p, &s, true, 53, 1, p, [8, 8, 4]));
+}
+
+#[test]
+fn keep_table_cells_snapshot_matching_rejects_modified_records_and_moved_memory() {
+    let Some(gpu) = Gpu::get() else { return };
+    let space = Space::new(&gpu.device).expect("space");
+    let addr = HIGH + 0x1000;
+    space.hold(addr, 4096).expect("held");
+    let va = space.va(addr);
+    assert_ne!(va, 0);
+
+    let mut rec_words = constant_record(addr, 64);
+    let rec_ptr = std::ptr::from_ref(&rec_words) as u64;
+    let cell = Cell { record: rec_ptr, slot: SYSTEM + 10, short: 0, va: va + 4, known: true };
+    let snap = CellSnap { words: rec_words, address: addr, shift: 4 };
+    let prev_cells = [EMPTY, cell];
+    let prev_snaps = [CellSnap::NONE, snap];
+
+    // SAFETY: `rec_ptr` points to live 32-byte `rec_words` on the stack.
+    unsafe {
+        // Exact match at the same entry and when the layout shifted the entry index.
+        assert!(match_kept_cell(cell, snap, rec_ptr, &space));
+        assert!(find_kept_cell(&prev_cells, &prev_snaps, 1, rec_ptr, &space).is_some());
+        assert!(find_kept_cell(&prev_cells, &prev_snaps, 0, rec_ptr, &space).is_some());
+
+        // Rejects unknown, zero-VA (texture), wrong-VA, or untagged snapshots.
+        assert!(!match_kept_cell(Cell { known: false, ..cell }, snap, rec_ptr, &space));
+        assert!(!match_kept_cell(Cell { va: 0, ..cell }, snap, rec_ptr, &space));
+        assert!(!match_kept_cell(Cell { va: va + 8, ..cell }, snap, rec_ptr, &space));
+        assert!(!match_kept_cell(cell, CellSnap::NONE, rec_ptr, &space));
+
+        // Any single-bit change in the 32-byte record invalidates reuse immediately.
+        rec_words[4] ^= 1;
+        assert!(!match_kept_cell(cell, snap, rec_ptr, &space));
+        assert!(find_kept_cell(&prev_cells, &prev_snaps, 1, rec_ptr, &space).is_none());
+    }
+}
+
+/// With `XIAOHU_NATIVE_PC_KEEP_TABLE_CELLS=1`, dirtying a non-ready table mid-list keeps unchanged transient buffer and
+/// constant cells (avoiding duplicate ring-slot and descriptor writes) while still invalidating immediately when a record
+/// is overwritten in place, producing identical command-list calls.
+#[test]
+fn keep_table_cells_changes_no_call_and_saves_transient_views() {
+    use super::super::scribe::tests::{Witness, alone};
+    use crate::engine::parts::TEST_KEEP_TABLE_CELLS;
+
+    let Some(code) = compiled("cs_6_6", &format!("#define raw plain_raw\n{FINDS}{READS}")) else { return };
+    let data = Data {
+        stage: COMPUTE,
+        words: vec![
+            [0, u32::from(CONSTANTS), FROM_CONSTANTS, 2],
+            [1, u32::from(TABLE_A), TABLE, 0],
+            [2, u32::from(TABLE_B), TABLE, 0],
+            [4, 0, SHIFTS, 0],
+            [5, u32::from(CONSTANTS), FROM_CONSTANTS, 0],
+        ],
+        roots: [vec![128], vec![ROOT_SRV, 252, 253, 128], vec![ROOT_UAV]],
+        slot_views: vec![[u32::from(TABLE_A), 5], [u32::from(TABLE_B), 2]],
+        cbvs: vec![[128, u32::from(TABLE_A), 4]],
+        raw_srvs: vec![[128, u32::from(TABLE_A), 3, 0]],
+        srvs: [(2, 10), (2, 10), (2, 10), (1, 11), (2, 10), (3, 11)].iter().zip(0..).map(|(&(entry, shape), n)| [n, u32::from(TABLE_A), entry, shape]).collect(),
+        bundle: 2,
+        ..Data::default()
+    };
+    let Some(mut d) = Desk::new("keep-table-cells", &[(0xc311, 3, 0, data.written(), code)], &[Object { programs: vec![(5, 0xc311)], parts: vec![] }]) else { return };
+    persistent(&d);
+
+    let a = d.layout(8, &[(3, 1), (4, 3), (5, 2), (6, 7)], &[], &[(1, 0), (2, 4), (9, 5), (11, 6)]);
+    let b = d.layout(3, &[(3, 0), (3, 1), (3, 2)], &[], &[]);
+    let program = d.m.take(0x130);
+    [0xffu8, 0xff, TABLE_A, TABLE_B].iter().enumerate().for_each(|(i, s)| put(program + 0x108 + i, *s));
+    put(program + 0xe8 + 16, a);
+    put(program + 0xe8 + 24, b);
+    put(program + 0x10e, [CONSTANTS, 4]);
+    put(program + 0x110, [ROOT_SRV, 1]);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+
+    let placed_raw = |addr: u64| -> Words {
+        let shapes = super::super::records::Shapes::new(4);
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        let mut desc = [0u32; 16];
+        desc[0] = 39;
+        desc[1] = super::super::decode::BUFFER;
+        desc[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc[6] = 16;
+        desc[8] = 1;
+        desc[10] = addr as u32;
+        desc[11] = (addr >> 32) as u32;
+        super::super::records::placed(&shapes, false, &res, &desc, super::super::records::NOWHERE).expect("placed raw buffer")
+    };
+
+    // Slot 6 holds a transient placed raw buffer SRV outside the arena so it allocates a ring slot via `buffer_ring`.
+    let words_v1 = placed_raw(HIGH + 0x400);
+    let words_v2 = placed_raw(HIGH + 0x600);
+    assert!(matches!(d.r.views.raw_view_of(&words_v1), RawView::Buffer(_)));
+    let transient_rec = d.m.of(words_v1);
+    [(3, 7), (4, 8), (5, 9)].iter().for_each(|&(slot, record)| d.bind(0, slot, d.record(record)));
+    d.bind(0, 6, transient_rec);
+    d.constants(1, ARENA + 0x40, 16);
+    d.constants(2, d.arena as u64 + 0x100, 16);
+    d.constants(9, ARENA + 0x200, 64);
+
+    let (ready, constants, shader, unordered) = Pipe::Compute.values();
+    d.set(at::PROGRAM, program);
+    d.set(ready + 24, d.record(20) as u64 + 0x7000_0000_0000);
+    d.set(constants, [1u32, 2, 1234, 4]);
+    d.set(shader, HIGH + 0x204);
+    d.set(unordered, RESULTS);
+
+    let normalize = |d: &Desk, told: Vec<String>| -> Vec<String> {
+        let fmt_word = |w: u32| -> String {
+            if w < 0x8000_0000 && w >= SYSTEM + 4 {
+                format!("ring({:#x},+{})", d.r.views.va(w), d.r.views.shift(w))
+            } else {
+                w.to_string()
+            }
+        };
+        told.into_iter()
+            .map(|line| {
+                if let Some(rest) = line.strip_prefix("computing words ")
+                    && let Some((head, tail)) = rest.split_once('[')
+                    && let Some((nums, end)) = tail.split_once(']')
+                {
+                    let mut vals: Vec<u32> = nums.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                    if vals.len() >= 3 {
+                        let read_table = |encoded: u32, count: usize| -> Vec<String> {
+                            let byte_at = usize::try_from(u64::from(encoded) / 8).unwrap();
+                            // SAFETY: `tables.cpu` is mapped for the full tables buffer; `byte_at` is an in-bounds offset written here.
+                            let raw = unsafe { std::slice::from_raw_parts((d.r.views.tables.cpu + byte_at) as *const u32, count) };
+                            raw.iter().map(|&w| fmt_word(w)).collect()
+                        };
+                        let ta = read_table(vals[1], 8);
+                        let tb = read_table(vals[2], 3);
+                        vals[1] = 0;
+                        vals[2] = 0;
+                        return format!("computing words {head}{vals:?}{end} ta={ta:?} tb={tb:?}");
+                    }
+                }
+                line
+            })
+            .collect()
+    };
+
+    let witness = Witness::new();
+    let run = |d: &mut Desk, keep: bool| -> (Vec<String>, u64, u32) {
+        let _guard = SwitchGuard::set(&TEST_KEEP_TABLE_CELLS, keep);
+        put(transient_rec, words_v1);
+        let kept_before = d.rec.tally.table_cells_kept;
+        let list = alone(witness);
+        // SAFETY: test context memory owned by `d`.
+        unsafe {
+            assert!(d.rec.begin());
+            d.rec.scribe = Some(list);
+            // Dispatch 0: initial table build.
+            d.set(constants + 8, 1u32);
+            d.rec.dispatch([1, 1, 1], None);
+            // Dispatch 1: table dirtied with unchanged transient records (should keep cells and ring slot).
+            d.rec.tables[1].iter_mut().for_each(|t| t.dirty = true);
+            d.set(constants + 8, 2u32);
+            d.rec.dispatch([2, 1, 1], None);
+            // Dispatch 2: transient buffer record modified in place + table dirtied (must invalidate and rebuild).
+            put(transient_rec, words_v2);
+            d.rec.tables[1].iter_mut().for_each(|t| t.dirty = true);
+            d.set(constants + 8, 3u32);
+            d.rec.dispatch([3, 1, 1], None);
+        }
+        let kept_hits = d.rec.tally.table_cells_kept - kept_before;
+        let ring_used = d.rec.ring.1;
+        list.has_done_all();
+        d.rec.scribe = None;
+        d.rec.segment();
+        let mut told = witness.told();
+        let first = told.iter().position(|said| said.starts_with("dispatch ")).expect("a dispatch");
+        let begins: Vec<String> = told.drain(..first).filter(|said| !said.starts_with("barriers ")).collect();
+        (normalize(d, [begins, told].concat()), kept_hits, ring_used)
+    };
+
+    // Disable `read_cache` so ring-slot savings come strictly from `KEEP_TABLE_CELLS`.
+    d.rec.read_cache = None;
+    let _ = run(&mut d, false);
+    d.rec.room(PIECE, 16);
+    d.rec.ring_slots(BLOCK);
+    let (piece, block) = (d.rec.piece.0, d.rec.ring.0);
+    let reset = |d: &mut Desk| {
+        (d.rec.piece, d.rec.ring) = ((piece, 0), (block, 0));
+        d.rec.copies.clear();
+        d.rec.same.clear();
+        d.rec.table_words.clear();
+    };
+
+    reset(&mut d);
+    let (without, kept_off, ring_off) = run(&mut d, false);
+    reset(&mut d);
+    let (with, kept_on, ring_on) = run(&mut d, true);
+    assert_eq!(with, without, "KEEP_TABLE_CELLS must preserve every command-list call and table word");
+    assert_eq!(kept_off, 0);
+    assert!(kept_on >= 2, "expected unchanged transient cells to be kept on mid-list rebuild, got {kept_on}");
+    assert!(ring_on < ring_off, "KEEP_TABLE_CELLS should allocate fewer ring slots ({ring_on} vs {ring_off})");
+}

@@ -11,7 +11,7 @@ tests pass, not that it was seen in the game. What other branches bring is named
 | DualSense, DualShock 4: triggers, light bar, haptics (USB; Bluetooth not tried on a pad yet), touchpad | there | `playstation.rs`, `touchpad.rs`, `haptics.rs` (what the actuators get of the sound: `haptics/felt.rs`; what a PlayStation 5 does in another way: `haptics/ps5.rs`) |
 | Steam Controller of 2026 on its dongle: haptics in the grips, trigger vibration on the touchpads, gyro aiming | there; seen in the game by SMT, who wrote it, not in this form | `xiaohu-native-grips`, `xiaohu-native-input` (`sdl/gyro.rs`, `haptics.rs`, `playstation.rs`) |
 | First person, field of view, crowds, screen effects | there | `engine/` |
-| Rain and weather fixes | there | the weather fix only with `XIAOHU_NATIVE_WEATHER_FIX=1` |
+| Rain and weather fixes | there | a weather that a mission left standing is let go by itself (`XIAOHU_NATIVE_WEATHER_FIX=0`: not; `=1`: the whole fix, with the seasons and every lock in free roam) |
 | Sound: other endpoint, mix unlock | there | `xiaohu-native-sound` |
 | Range allocator race, turn limit | there | `engine/ranges.rs`, `small.rs` |
 | Record set guard, record pool room, script call on a gone object | there | added here |

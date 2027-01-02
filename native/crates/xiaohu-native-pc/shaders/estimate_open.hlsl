@@ -22,6 +22,10 @@
 #define GUARD_AT (MORE + 1 + 3 * PX * PY + CELLS + 1 + PX * PY)
 // `count` as bits, for `reflect_open` and `raise_open`: 1 where the sky's part is held down under a cover.
 #define GUARDS 1u
+// 4 (`SKY_SHADE`): lower-strength, hemisphere-weighted sky shade that drops to zero under cover and never lifts ceilings.
+#define SHADE_GUARDED 4u
+// 8 (`SKY_SHADE` on a rested gather frame): `34fb51b8.rested` reprojected `pastLightTex` without adding `BLEND` of fresh sky.
+#define RESTED_SKY 8u
 // How much of the sky's light a full cover takes. (Not all: what is beside the picture may be open.)
 static const float GUARD = 0.9;
 // With the guard, how much of the engine's own light is kept in the open: without rays it was a fifth to a third brighter and bluer than rays have it in
@@ -75,7 +79,10 @@ float lies_over(float3 foot, float3 up, bool wall, float2 size) {
     float2 at = (ndc * 0.5 + 0.5) * size;
     // (Beside the picture, or so high in it that nothing is above.)
     if (at.x < 2.0 || at.x >= size.x - 2.0 || at.y >= size.y || at.y < 0.06 * size.y) return -1.0;
-    if (abs(seen(int2(at), size).z - foot.z) > 0.5 + 0.1 * foot.z) return -1.0;
+    // On a wall (e.g. a narrow pillar under an overhang) side columns land in open air behind it; only a foreground occluder hides it.
+    float z_here = seen(int2(at), size).z;
+    float near_slack = 0.5 + 0.1 * foot.z;
+    if (wall ? z_here < foot.z - near_slack : abs(z_here - foot.z) > near_slack) return -1.0;
     float high[UP], far[UP];
     int n = 0;
     bool top = false;
@@ -104,7 +111,10 @@ float lies_over(float3 foot, float3 up, bool wall, float2 size) {
         bool pair = false;
         for (int i = 0; i < n; i++) {
             if (far[i] < foot.z - slack - (wall ? 4.0 : 0.0)) continue;
-            pair = pair || abs(high[i] - high[j]) < 0.75 + 0.1 * abs(far[i] - far[j]);
+            // A cover extends in depth towards the eye (`far[i] > far[j]`) at roughly level height; exclude self-pairs and vertical walls.
+            float df = far[i] - far[j];
+            if (df <= 0.5) continue;
+            pair = pair || abs(high[i] - high[j]) < 0.25 + 0.35 * df;
         }
         if (pair) over++;
     }
@@ -387,17 +397,35 @@ void raise_open(uint3 at : SV_DispatchThreadID) {
         float3 was = sound(unpack(light[p]));
         // (Blocks of what the engine's memory held: colours no sky has.)
         if (max(was.r, was.b) > 0.02 && (was.g < 0.5 * min(was.r, was.b) || (was.b > 2.5 * was.g && was.b > was.r))) was = 0.0;
-        float top = max(max(dot(found, LUMA), bright(cells[WHOLE].rgb) * level) * 4.0, 1e-6);
-        was *= min(1.0, top / max(dot(was, LUMA), 1e-6));
-        // Under a cover the sky's light is held down: what the surfaces in the picture send there is left, as without this part.
-        if ((count & GUARDS) != 0) {
-            // The share of the sky's light that is to stay. What is written here is what the engine blends its next light into, a tenth of it new in each
-            // frame: a plain factor would be taken again and again (four fifths came to less than half), so this is the one that comes to the share.
-            float share = OPEN_KEPT * (1.0 - GUARD * covered(g0, f, c.z));
-            was *= share / (BLEND + (1.0 - BLEND) * share);
+        bool guarded = (count & GUARDS) != 0;
+        if ((count & SHADE_GUARDED) != 0) {
+            float cov = guarded ? covered(g0, f, c.z) : 0.0;
+            // Hemisphere weight: downward ceilings get none, vertical walls half-sky, upward faces full; full cover drops share to zero.
+            float hemi = smoothstep(-0.5, 0.0, n.y) * lerp(0.55, 1.0, saturate(n.y));
+            float share = saturate(other) * hemi * (1.0 - cov);
+            float base = max(dot(found, LUMA), bright(cells[WHOLE].rgb) * level * 0.5);
+            float top = max(base * (1.0 + 3.0 * share), max(dot(found, LUMA), 1e-6));
+            was *= min(1.0, top / max(dot(was, LUMA), 1e-6));
+            if ((count & RESTED_SKY) != 0) {
+                if (share <= 0.0) was = 0.0;
+            } else {
+                was *= share / (BLEND + (1.0 - BLEND) * share);
+            }
+            float3 now = max(was, found);
+            found = now * min(1.0, top / max(dot(now, LUMA), 1e-6));
+        } else {
+            float top = max(max(dot(found, LUMA), bright(cells[WHOLE].rgb) * level) * 4.0, 1e-6);
+            was *= min(1.0, top / max(dot(was, LUMA), 1e-6));
+            // Under a cover the sky's light is held down: what the surfaces in the picture send there is left, as without this part.
+            if (guarded) {
+                // The share of the sky's light that is to stay. What is written here is what the engine blends its next light into, a tenth of it new in each
+                // frame: a plain factor would be taken again and again (four fifths came to less than half), so this is the one that comes to the share.
+                float share = OPEN_KEPT * (1.0 - GUARD * covered(g0, f, c.z));
+                was *= share / (BLEND + (1.0 - BLEND) * share);
+            }
+            float3 now = max(was, found);
+            found = now * min(1.0, top / max(dot(now, LUMA), 1e-6));
         }
-        float3 now = max(was, found);
-        found = now * min(1.0, top / max(dot(now, LUMA), 1e-6));
     }
     light[p] = pack(found);
 }

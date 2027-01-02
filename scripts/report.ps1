@@ -1230,9 +1230,6 @@ function Get-WindowsGameEnv {
     } catch { }
     try {
         $cfa = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Windows Defender Exploit Guard\Controlled Folder Access' -ErrorAction SilentlyContinue).EnableControlledFolderAccess
-        if ($null -eq $cfa -and (Get-Command Get-MpPreference -ErrorAction SilentlyContinue)) {
-            $cfa = (Get-MpPreference -ErrorAction Stop).EnableControlledFolderAccess
-        }
         if ($null -ne $cfa) {
             $ci = [int]$cfa
             $res.DefenderCfa = if ($ci -eq 0) { 'off' } elseif ($ci -eq 1) { 'on' } elseif ($ci -eq 2) { 'audit' } else { "state $ci" }
@@ -7088,7 +7085,7 @@ function Invoke-SelfTest {
             $idxFn = $pfText.IndexOf('function Join-Settings')
             if ($idxFn -ge 0 -and $idxEnd -gt $idxFn) {
                 $helperBlock = $pfText.Substring($idxFn, $idxEnd - $idxFn)
-                Invoke-Expression $helperBlock
+                . ([scriptblock]::Create($helperBlock))
                 $s1 = @{}; Join-Settings $s1 ([ordered]@{}) @{}; Set-HwRtDefaults $s1 ([ordered]@{}) @{}
                 if ($s1.ContainsKey('VICTORY_HW_RT') -or $s1.ContainsKey('XIAOHU_HW_RT')) { $bad++; Write-Host 'launcher Join-Settings unexpectedly set HW_RT when unset' }
                 $s2 = @{}; Join-Settings $s2 ([ordered]@{ VICTORY_HW_RT = '0' }) @{}; Set-HwRtDefaults $s2 ([ordered]@{ VICTORY_HW_RT = '0' }) @{}

@@ -210,6 +210,11 @@ pub struct MenuView {
     pub tools_key: &'static str,
     /// What that key does there: Tools (T), or Expert mode (a pad's View).
     pub tools_label: &'static str,
+    /// That changes are saved by themselves; what the key for the picture alone does; the button that opens the tools; and how the box closes.
+    pub autosave: String,
+    pub hold: String,
+    pub more: String,
+    pub close: String,
     pub scale:u32,
     pub phase:u8,
     pub preview:bool,

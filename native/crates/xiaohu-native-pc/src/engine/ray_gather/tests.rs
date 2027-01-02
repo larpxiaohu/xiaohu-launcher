@@ -67,3 +67,16 @@ fn everybody_has_it_without_a_word() {
     }
     assert!(!RAY_GATHER.is_in_place());
 }
+
+#[test]
+fn simpler_ray_threshold_parses_and_formats_log_line() {
+    assert_eq!(parse_simpler_from(None), SIMPLER_FROM_DEFAULT);
+    assert_eq!(parse_simpler_from(Some("")), SIMPLER_FROM_DEFAULT);
+    assert_eq!(parse_simpler_from(Some("12.5")), 12.5);
+    assert_eq!(parse_simpler_from(Some("-4")), SIMPLER_FROM_MIN);
+    assert_eq!(parse_simpler_from(Some("500")), SIMPLER_FROM_MAX);
+    assert_eq!(parse_simpler_from(Some("NaN")), SIMPLER_FROM_DEFAULT);
+    assert_eq!(simpler_said([0; 7], 8.0, true), None);
+    let line = simpler_said([10, 2, 40, 15, 25, 30, 12], 8.0, true).unwrap();
+    assert!(line.contains("80 stepped [composites=40 simple=15 general=25]") && line.contains("ray_simpler: active"), "{line}");
+}

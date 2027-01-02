@@ -263,6 +263,13 @@ fn no_wide_register_stays_in_use() {
     }
 }
 
+/// The switch holds a wide processor to eight samples, and takes nothing from one that has no more, or that has sixteen alone.
+#[test]
+fn eight_at_a_time_where_somebody_asks_for_it() {
+    assert_eq!([(true, true), (false, true), (true, false), (false, false)].map(|(sixteen, eight)| width_of(sixteen, eight, false)), [Some(true), Some(false), Some(true), None]);
+    assert_eq!([(true, true), (false, true), (true, false), (false, false)].map(|(sixteen, eight)| width_of(sixteen, eight, true)), [Some(false), Some(false), Some(true), None]);
+}
+
 #[test]
 fn the_calls_name_the_functions() {
     for (at, call, function) in CALLS {

@@ -25,8 +25,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::apart::Apart;
-use super::book::{self, Book};
+use super::book::{self, Book, KeyBook};
 use super::ends::Ends;
+use super::exposure_rest;
 use super::fog_rest::{self, Chosen, Fog};
 use super::gather_rest::{self, Rest};
 use super::hooks::Kinds;
@@ -40,11 +41,15 @@ use super::crash;
 use super::defer;
 use super::layouts::{Bound, Layout, Range, Tracker};
 use super::listing;
+use super::far_lit;
+use super::rayless_refl::{self, AlphaChain, Kind as RaylessRefl};
+use super::alpha_gi_rest::{self, Step as AlphaGi};
 use super::history_rest::{self, Step};
 use super::many;
 use super::mirror_rest::{self, Mirror};
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
+use super::post_at_speed;
 use super::programs::{Program, Programs};
 use super::rays::Rays;
 use super::rr;
@@ -54,6 +59,7 @@ use super::scribe::{self, Desk};
 use super::slow;
 use super::smoke_light;
 use super::sun_chequered;
+use super::sun_prop_cull;
 use super::space::{Space, Wants};
 use super::tables_rest;
 use super::targets::Targets;
@@ -67,7 +73,7 @@ use super::views::{asked_for, BLOCK, Blocks, Mapped, NULL, RawView, SYSTEM, TITL
 use crate::d3d::err;
 use crate::engine::gap::{self, Did};
 use crate::engine::parts::{
-    BACKDROP_NEAR, COMPUTE_WAITS, CUTOUT_SHADOWS_NEAR, DISCARDS, EMPTY_DISPATCH, EMPTY_MESH, EXACT_WAITS, FEWER_LOCKS, ONE_WAIT, POST_REST, SAME_VIEWS, TEXTURE_WAITS, TWIN_ANEW, WRITTEN_NAMED, fast_stage_on, fast_tables_on,
+    BACKDROP_NEAR, COMPUTE_WAITS, CUTOUT_SHADOWS_NEAR, DISCARDS, EMPTY_DISPATCH, EMPTY_MESH, ENLARGED_WHOLE, LAMP_MAPS_WHOLE, EXACT_WAITS, FEWER_LOCKS, MESHLET_CULL_LAZY, ONE_WAIT, PIPELINE_KEYS, POST_REST, SAME_VIEWS, TEXTURE_WAITS, TWIN_ANEW, WRITTEN_NAMED, fast_stage_on, fast_tables_on, keep_table_cells_on,
 };
 use crate::title::get;
 
@@ -344,6 +350,8 @@ counts! {
     /// Those of a depth or stencil through a view that only tests it: nothing is cleared.
     kept,
     copies,
+    /// `CS_DepthCopy` dispatches replaced with direct `CopyResource` (`DEPTH_COPY_DIRECT`).
+    depth_copied,
     lists,
     wasted,
     /// Left out: no target or no program (those the engine has not made a pipeline for yet: it leaves them out too), a quad mask that
@@ -368,6 +376,12 @@ counts! {
     /// Constants copied for a list, and their bytes.
     beside,
     beside_bytes,
+    /// Graphics pipeline key lookups resolved from the recorder's [`KeyBook`] (`PIPELINE_KEYS`), and misses.
+    pipeline_key_hits,
+    pipeline_key_misses,
+    /// Non-persistent table entries checked and reused across in-list table rebuilds (`KEEP_TABLE_CELLS`).
+    table_cells_checked,
+    table_cells_kept,
 }
 
 impl Renderer {
@@ -695,7 +709,19 @@ impl Renderer {
             n(&c.anew),
             n(&c.alike),
             n(&c.stayed)
-        ) + &super::ngx_memory::line().map_or(String::new(), |line| format!("; {line}"))
+        ) + &if n(&c.depth_copied) != 0 {
+            format!("; {} depth copies in place of CS_DepthCopy", n(&c.depth_copied))
+        } else {
+            String::new()
+        } + &if n(&c.pipeline_key_hits) != 0 || n(&c.pipeline_key_misses) != 0 {
+            format!("; {} pipeline keys hit ({} missed)", n(&c.pipeline_key_hits), n(&c.pipeline_key_misses))
+        } else {
+            String::new()
+        } + &if n(&c.table_cells_checked) != 0 {
+            format!("; {} of {} transient table cells kept", n(&c.table_cells_kept), n(&c.table_cells_checked))
+        } else {
+            String::new()
+        } + &super::ngx_memory::line().map_or(String::new(), |line| format!("; {line}"))
     }
 }
 
@@ -806,6 +832,50 @@ fn may_write(says: Option<&Says>, by_word: bool, named: bool) -> MayWrite {
 /// flash at night). Found by BUZZARDGTA, the wait by Obuk0: NOTICE#04 0.9.0 (`NOTICE#02-gpu`, #4360), GPL-3.0-or-later.
 fn waits_for_windows(pixel: Option<u64>, work: Work) -> bool {
     pixel == Some(FAR_WINDOWS) && matches!(work, Work::Indirect { .. })
+}
+
+/// `CS_DepthCopy`, which takes a lamp's kept map of shadows into the one that is drawn into ([`LAMP_MAPS_WHOLE`]), and how many points each of its groups
+/// writes: it has no way out and no bounds, 16 by 16 threads with 2 by 2 points each. In 40 written-down frames each of its 264 dispatches wrote all of a texture.
+const DEPTH_COPY: u64 = 0xec98_2aaa_dc62_3a49;
+const DEPTH_COPIED: [u32; 3] = [32, 32, 1];
+
+/// Whether a `CS_DepthCopy` (`ec982aaadc623a49`) dispatch copies every texel of `src` 1:1 into `dst`,
+/// so `CopyResource(dst, src)` produces the exact same bits without depth-twin hand-over copies.
+#[allow(clippy::too_many_arguments)]
+fn can_direct_depth_copy(
+    src: &Shape,
+    src_depth: bool,
+    src_format: u32,
+    src_planes: u32,
+    src_part: super::decode::Part,
+    dst: &Shape,
+    dst_depth: bool,
+    dst_format: u32,
+    dst_planes: u32,
+    dst_part: super::decode::Part,
+    groups: [u32; 3],
+) -> bool {
+    let slices = dst.slices();
+    let whole = super::decode::Part { first_mip: 0, mips: 1, first_slice: 0, slices, plane: 0 };
+    src_depth
+        && dst_depth
+        && src_planes == 1
+        && dst_planes == 1
+        && !src.volume()
+        && src.dimension == dst.dimension
+        && src.width == dst.width
+        && src.height == dst.height
+        && src.slices() == slices
+        && src.mips.max(1) == 1
+        && dst.mips.max(1) == 1
+        && src.samples == 1
+        && dst.samples == 1
+        && src_format == dst_format
+        && src_part == whole
+        && dst_part == whole
+        && u64::from(groups[0].saturating_mul(DEPTH_COPIED[0])) >= dst.width
+        && groups[1].saturating_mul(DEPTH_COPIED[1]) >= dst.height
+        && groups[2] == slices
 }
 
 /// The mesh program of the pieces of plants a car throws up in the fields. Each of its draws writes memory that the next one may write, and the engine says no
@@ -929,6 +999,21 @@ struct Cell {
 
 const EMPTY: Cell = Cell { record: 0, slot: NULL, short: 0, va: 0, known: true };
 
+/// Snapshot of a resolved non-persistent buffer or constant entry so an in-list table rebuild can verify and keep its [`Cell`] (`KEEP_TABLE_CELLS`).
+#[derive(Clone, Copy)]
+struct CellSnap {
+    /// The 32-byte engine record when the cell was resolved (`words[0] == 0` means not reusable).
+    words: Words,
+    /// Title address verified via [`Space::va`] before reuse.
+    address: u64,
+    /// Byte shift added to `Space::va(address)` (`0` for constants, `v.shift` for buffer views).
+    shift: u32,
+}
+
+impl CellSnap {
+    const NONE: Self = Self { words: [0; 8], address: 0, shift: 0 };
+}
+
 /// Which table words a cached entry of a table holds: the plan and stage whose special entries it was built for, the
 /// title's slot and whether raw views carry their shift. (Of a table without such entries plan, stage and slot are 0.)
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -951,6 +1036,11 @@ struct Table {
     /// The slot of the first record of a ready table; [`NONE`]: the cells say what is in it.
     run: u32,
     cells: Vec<Cell>,
+    /// Snapshots parallel to `cells` while `KEEP_TABLE_CELLS` is active; cleared on every list boundary (`Recorder::begin`).
+    snaps: Vec<CellSnap>,
+    /// Reusable backing storage holding the previous table's cells/snapshots during an in-list rebuild.
+    prev_cells: Vec<Cell>,
+    prev_snaps: Vec<CellSnap>,
     /// A number no other content has (0: there is no table).
     stamp: u64,
     /// Words written for it: for whose special entries, and where.
@@ -1048,6 +1138,48 @@ fn is_non_persistent_view_record(record: u64, persistent: u64) -> bool {
     record != 0 && record.wrapping_sub(persistent) / 32 >= u64::from(TITLE)
 }
 
+/// Checks whether a previously resolved transient `old_cell` with snapshot `old_snap` still matches the live engine
+/// `record` and GPU VA (`KEEP_TABLE_CELLS`).
+///
+/// # Safety
+/// `record` is a live engine view record readable for 32 bytes.
+#[inline]
+unsafe fn match_kept_cell(old_cell: Cell, old_snap: CellSnap, record: u64, space: &Space) -> bool {
+    if !old_cell.known || old_cell.record != record || old_cell.va == 0 || old_snap.words[0] != super::records::TAG {
+        return false;
+    }
+    // SAFETY: caller's contract (`record` is a live 32-byte view record).
+    if unsafe { get::<Words>(record as usize) } != old_snap.words {
+        return false;
+    }
+    let va = space.va(old_snap.address);
+    va != 0 && va + u64::from(old_snap.shift) == old_cell.va
+}
+
+/// Looks up a reusable cell in `prev_cells`/`prev_snaps` (same entry first, then by matching `record` pointer if the layout shifted entries).
+///
+/// # Safety
+/// As [`match_kept_cell`].
+#[inline]
+unsafe fn find_kept_cell(prev_cells: &[Cell], prev_snaps: &[CellSnap], entry: usize, record: u64, space: &Space) -> Option<(Cell, CellSnap)> {
+    if let (Some(&cell), Some(&snap)) = (prev_cells.get(entry), prev_snaps.get(entry))
+        // SAFETY: caller's contract.
+        && unsafe { match_kept_cell(cell, snap, record, space) }
+    {
+        return Some((cell, snap));
+    }
+    for (idx, (&cell, &snap)) in prev_cells.iter().zip(prev_snaps).enumerate() {
+        if idx == entry || cell.record != record {
+            continue;
+        }
+        // SAFETY: caller's contract.
+        if unsafe { match_kept_cell(cell, snap, record, space) } {
+            return Some((cell, snap));
+        }
+    }
+    None
+}
+
 impl Table {
     /// Whether this table already matches `layout` and `ready` without being dirtied.
     #[inline]
@@ -1065,7 +1197,19 @@ impl Table {
     fn none(&mut self) {
         self.cells.clear();
         self.words.clear();
-        *self = Table { dirty: true, run: NONE, cells: std::mem::take(&mut self.cells), words: std::mem::take(&mut self.words), ..Default::default() };
+        self.snaps.clear();
+        self.prev_cells.clear();
+        self.prev_snaps.clear();
+        *self = Table {
+            dirty: true,
+            run: NONE,
+            cells: std::mem::take(&mut self.cells),
+            snaps: std::mem::take(&mut self.snaps),
+            prev_cells: std::mem::take(&mut self.prev_cells),
+            prev_snaps: std::mem::take(&mut self.prev_snaps),
+            words: std::mem::take(&mut self.words),
+            ..Default::default()
+        };
     }
 }
 
@@ -1175,6 +1319,8 @@ pub(crate) struct Recorder {
     program_cache: [Option<(usize, Arc<Program>)>; 64],
     /// In its place: they stay from segment to segment ([`book`]).
     book: Option<Book<Arc<Program>>>,
+    /// Per-recorder graphics pipeline key cache (`PIPELINE_KEYS`), allocated lazily on first use.
+    pipeline_keys: Option<KeyBook>,
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
     copies: Rows,
     /// The slots of the ring that show buffers of this frame, by what they show ([`SAME_VIEWS`]).
@@ -1219,10 +1365,20 @@ pub(crate) struct Recorder {
     depth_state: Option<(u16, bool)>,
     /// One-dispatch override of ready-table entry `t0.56` when `XIAOHU_NATIVE_KEEP_REFLECTION_DEPTH=1` fills an empty slot: `(table_index, record, slot)`.
     depth_override: Option<(usize, u64, u32)>,
+    /// Captured sun-cascade `CS_Prop_BatchCull` pipeline and bindings for swapping a following `CS_Prop_BatchNoCull` (`sun_prop_cull`).
+    sun_prop_cull: Option<sun_prop_cull::SunPropCull>,
+    /// One-dispatch table fallback for `b1.5`/`r0.16` while `arguments` binds a swapped `CS_Prop_BatchNoCull` dispatch.
+    sun_cull_override: Option<sun_prop_cull::Override>,
+    /// Captured same-list sibling (`CS_Tree_BatchCull` / `CS_Prop_BatchCull`) context for `grass_depth`.
+    grass_sibling: Option<super::grass_depth::Sibling>,
     /// See [`turn_of_hits`].
     hits: u32,
     /// The last dispatch was the beginning of a sort that rests ([`Recorder::sorts_nothing`]).
     no_sort: bool,
+    /// Per-list state of the dead alpha reflection chain ([`AlphaChain`]).
+    alpha_chain: AlphaChain,
+    /// The last dispatch was `CS_GenerateShaderBinOffsets` for rested screen probes ([`Recorder::rayless_refl_bins`]).
+    no_probe_sort: bool,
 }
 
 /// Where the program of an object is kept in [`Recorder::program_cache`]. (`XIAOHU_NATIVE_PC_MORE_PROGRAMS=0`: in 16 places, as before.)
@@ -1258,6 +1414,12 @@ use transfer::{Asking, Queries, Uploads};
 mod structures;
 #[path = "estimate.rs"]
 pub(crate) mod estimate;
+/// Its points gathered in less time.
+#[path = "estimate_quick.rs"]
+mod estimate_quick;
+/// The same from cells in two levels.
+#[path = "estimate_hier.rs"]
+mod estimate_hier;
 /// By what lies over each place, in the same picture.
 #[path = "cover.rs"]
 mod cover;
@@ -1303,6 +1465,7 @@ impl Recorder {
             program: None,
             program_cache: std::array::from_fn(|_| None),
             book: book::wanted(),
+            pipeline_keys: None,
             copies: Rows::default(),
             same: Rows::default(),
             seat: SEATS.fetch_add(1, Relaxed),
@@ -1327,8 +1490,13 @@ impl Recorder {
             ray_cache: (0, [(0, 0, None); 4], 0),
             depth_state: None,
             depth_override: None,
+            sun_prop_cull: None,
+            sun_cull_override: None,
+            grass_sibling: None,
             hits: 0,
             no_sort: false,
+            alpha_chain: AlphaChain::Idle,
+            no_probe_sort: false,
         })
     }
 
@@ -1500,6 +1668,9 @@ impl Recorder {
         self.ray_cache.2 = 0;
         self.depth_state = None;
         self.depth_override = None;
+        self.sun_prop_cull = None;
+        self.sun_cull_override = None;
+        self.grass_sibling = None;
         if let Some(rc) = &mut self.read_cache {
             rc.begin();
         }
@@ -1515,7 +1686,10 @@ impl Recorder {
         if std::mem::replace(&mut self.went, r.views.went()) != self.went {
             self.copies.clear();
         }
-        self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
+        self.tables.iter_mut().flatten().for_each(|t| {
+            t.dirty = true;
+            t.snaps.clear();
+        });
         // Direct3D runs the lists of one call as one, so what a barrier waits for reaches over their ends; and between two calls everything is over and
         // seen. On the graphics queue every list of a call is one of ours ([`super::submit`]) and ends with a wait for everything, for everything
         // ([`Tracker::leave`]): a second one in front of the next finds nothing to do. Not so on a compute queue, where rows for the processor are
@@ -1552,6 +1726,11 @@ impl Recorder {
         self.ray_cache.2 = 0;
         self.depth_state = None;
         self.depth_override = None;
+        self.sun_prop_cull = None;
+        self.sun_cull_override = None;
+        self.grass_sibling = None;
+        self.alpha_chain = AlphaChain::Idle;
+        self.no_probe_sort = false;
         self.without_scribe();
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
@@ -1616,6 +1795,11 @@ impl Recorder {
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
             return false;
+        }
+        if let Some(target) = super::light::enlarged_watch_next(|| self.r.space.frames())
+            && textures.iter().any(|t| t.id == target.id)
+        {
+            super::light::enlarged_was_read("aside", "Recorder::aside", crate::engine::order::phase());
         }
         self.tracker.writes_nothing_of_the_engines();
         textures.iter().for_each(|t| self.tracker.open(t));
@@ -1874,6 +2058,8 @@ impl Recorder {
             if !self.begin() {
                 return;
             }
+            self.alpha_chain = AlphaChain::Idle;
+            self.no_probe_sort = false;
             let (bits, before) = self.raised(Pipe::Graphics);
             if before & engine::SHARED != 0 {
                 self.put(at::DISPATCH_BITS, ctx!(self, at::DISPATCH_BITS, u64) | engine::SHARED);
@@ -1903,6 +2089,11 @@ impl Recorder {
                 return;
             }
             if let Some(why) = super::shadow_rests::left_out(self.program.as_ref().map_or("", |(_, p)| p.title)) {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(Pipe::Graphics, why, None, None, None);
+                return;
+            }
+            if let Some(why) = super::mirror_decals::left_out(self.program.as_ref().map_or("", |(_, p)| p.title)) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, why, None, None, None);
                 return;
@@ -1968,7 +2159,7 @@ impl Recorder {
             if self.tracker.owes_late() {
                 if made.plan.writes_no_texture() {
                     self.tracker.writes(Some(&[]));
-                } else if WRITTEN_NAMED.on() {
+                } else if WRITTEN_NAMED.on() || self.tracker.owes_twins() {
                     let these = self.written_by(Pipe::Graphics, &made.plan, true);
                     self.tracker.writes(these.as_deref());
                 }
@@ -1978,6 +2169,21 @@ impl Recorder {
                 self.tracker.writes_planes(these);
             }
             self.tracker.emit_said(&list);
+            if exposure_rest::watches() && self.exposure_draw_rests() {
+                self.worked = true;
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(Pipe::Graphics, "LEFT OUT (exposure rests)", None, None, None);
+                return;
+            }
+            if post_at_speed::watches() && self.post_at_speed_draw_rests() {
+                self.worked = true;
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(Pipe::Graphics, "LEFT OUT (post backdrop rests at speed)", None, None, None);
+                return;
+            }
+            if let Some(target) = super::light::enlarged_watch_for(|| r.space.frames()) {
+                self.check_enlarged_read(Pipe::Graphics, &made.plan, target, true);
+            }
             if exact_rt {
                 super::rays::before_trace_barrier(&list);
             }
@@ -2009,7 +2215,7 @@ impl Recorder {
                 return;
             }
             // (Also while it is held off: else each turn of the part would begin with the half second it wants the radar to be alone.)
-            if BACKDROP_NEAR.on() || BACKDROP_NEAR.is_in_place() {
+            if BACKDROP_NEAR.on() || BACKDROP_NEAR.is_in_place() || post_at_speed::watches() {
                 self.backdrop_drew();
             }
             if super::hudless::wanted()
@@ -2147,6 +2353,77 @@ impl Recorder {
         Some(these)
     }
 
+    /// The enlarged depth texture written by `CS_DepthUpscale` (id + engine object when object-backed).
+    ///
+    /// # Safety
+    /// As [`Self::says`].
+    unsafe fn enlarged_target(&mut self, pipe: Pipe, plan: &Plan) -> Option<super::light::EnlargedTarget> {
+        let views = plan.stages.iter().flat_map(|s| &s.uavs).flat_map(|run| &run.views).map(|(_, v)| (v.slot, v.entry));
+        for (slot, entry) in views.chain(plan.slot_entries.iter().copied()) {
+            // SAFETY: the caller's.
+            let Some(says) = (unsafe { self.says(pipe, slot, entry) }) else { continue };
+            match says {
+                Says::Unordered { resource, .. } => {
+                    if let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.twins()[0].is_some()) {
+                        return Some(super::light::EnlargedTarget { id: tex.id, object: resource.object });
+                    }
+                }
+                Says::Placed { unordered: true, resource, desc } if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
+                    let addr = self.r.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
+                    if let Some(tex) = self.r.textures.shown_at(addr).filter(|t| t.twins()[0].is_some()) {
+                        return Some(super::light::EnlargedTarget { id: tex.id, object: 0 });
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn enlarged_reader_name(&self) -> String {
+        self.program.as_ref().map_or_else(|| "unknown".to_owned(), |(_, p)| if p.title.is_empty() { p.names() } else { p.title.to_owned() })
+    }
+
+    /// Tripwire for `enlarged_rest`: runs only on draws/dispatches after `CS_DepthUpscale` in the same frame.
+    ///
+    /// # Safety
+    /// Behind [`Self::arguments`] (and [`Self::bind_targets`] when `graphics`).
+    unsafe fn check_enlarged_read(&self, pipe: Pipe, plan: &Plan, target: super::light::EnlargedTarget, graphics: bool) {
+        if graphics && self.bound.iter().any(|b| matches!(b.layout, Layout::Depth | Layout::DepthRead) && b.tex.id == target.id) {
+            let who = self.enlarged_reader_name();
+            super::light::enlarged_was_read("DSV", &who, crate::engine::order::phase());
+            return;
+        }
+        // SAFETY: the caller's; tables were just brought up to date by `arguments`.
+        let Some(roots) = (unsafe { pipe.roots(self.ctx) }) else { return };
+        let n = usize::from(pipe != Pipe::Graphics);
+        let srvs = plan.stages.iter().flat_map(|s| &s.srvs).flat_map(|run| &run.views).map(|(_, v)| (v.slot, v.entry));
+        for (slot, entry) in srvs.chain(plan.slot_entries.iter().copied()) {
+            let Some(i) = roots.table_at(slot) else { continue };
+            // SAFETY: as above; reads the bound view record directly without descriptor-heap lookups.
+            let record = unsafe { self.record_at(n, i, entry) };
+            if record == 0 {
+                continue;
+            }
+            // SAFETY: a live 32-byte view record of the engine's.
+            let Some(tex) = super::records::shader_texture_of(&unsafe { get::<Words>(record as usize) }) else { continue };
+            let hit = match tex {
+                Ok(object) => {
+                    if target.object != 0 { object == target.object } else { self.r.textures.get(object).is_some_and(|t| t.id == target.id) }
+                }
+                Err(at) => {
+                    let addr = self.r.space.title_address(at);
+                    self.r.textures.shown_at(addr).is_some_and(|t| t.id == target.id)
+                }
+            };
+            if hit {
+                let who = self.enlarged_reader_name();
+                super::light::enlarged_was_read("SRV", &who, crate::engine::order::phase());
+                return;
+            }
+        }
+    }
+
     /// The bytes such an entry shows, whatever its kind: the title's address, and how many.
     ///
     /// # Safety
@@ -2212,6 +2489,54 @@ impl Recorder {
         self.ctx
     }
 
+    /// Replaces a whole-texture `CS_DepthCopy` (`ec982aaadc623a49`) dispatch with direct `CopyResource(dst, src)`
+    /// while keeping single-plane depth textures at `Layout::Home` (zero twin hand-over copies). Returns `false`
+    /// without mutating tracker state if any precondition does not hold, so the original compute dispatch runs.
+    ///
+    /// # Safety
+    /// Behind [`Self::arguments`] for the dispatch; the context's thread.
+    unsafe fn direct_depth_copy(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, plan: &Plan, groups: [u32; 3]) -> bool {
+        if !plan.slot_entries.is_empty() {
+            return false;
+        }
+        let mut srvs = plan.stages.iter().flat_map(|s| &s.srvs).flat_map(|run| &run.views).map(|(_, v)| (v.slot, v.entry));
+        let mut uavs = plan.stages.iter().flat_map(|s| &s.uavs).flat_map(|run| &run.views).map(|(_, v)| (v.slot, v.entry));
+        let (Some(src_at), None) = (srvs.next(), srvs.next()) else { return false };
+        let (Some(dst_at), None) = (uavs.next(), uavs.next()) else { return false };
+        // SAFETY: the caller's.
+        let (Some(Says::Shader { resource: src_res, desc: src_desc }), Some(Says::Unordered { resource: dst_res, desc: dst_desc })) =
+            (unsafe { (self.says(pipe, src_at.0, src_at.1), self.says(pipe, dst_at.0, dst_at.1)) })
+        else {
+            return false;
+        };
+        let (Some(src), Some(dst)) = (self.r.textures.get(src_res.object), self.r.textures.get(dst_res.object)) else {
+            return false;
+        };
+        if src.id == dst.id || src.alias_slot.is_some() || dst.alias_slot.is_some() {
+            return false;
+        }
+        let (Some((_, src_part)), Some((_, dst_part))) = (src.view(src_desc.as_ref(), false), dst.view(dst_desc.as_ref(), true)) else {
+            return false;
+        };
+        if !can_direct_depth_copy(&src.title, src.depth(), src.format, src.planes, src_part, &dst.title, dst.depth(), dst.format, dst.planes, dst_part, groups) {
+            return false;
+        }
+        if !self.tracker.prepare_direct_depth_copy(&src, &dst) {
+            return false;
+        }
+        self.tracker.emit(list);
+        if crash::on() {
+            let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
+            self.crumb(|| names);
+        }
+        // SAFETY: `src` and `dst` have identical dimension, size, slices, mips, samples and format, and both are at `Layout::Home`.
+        unsafe { list.CopyResource(&dst.resource, &src.resource) };
+        dst.mark_written();
+        self.tracker.wrote(&dst);
+        self.waits_for_copies();
+        true
+    }
+
     /// Whether this dispatch goes before a sort of a light cache's hits, of which there are none ([`super::light::before_sorts`]): by how long a list it writes, and what empties
     /// the counts by having come right behind that.
     ///
@@ -2235,6 +2560,45 @@ impl Recorder {
         self.no_sort
     }
 
+    /// Whether this dispatch clears or prepares shader-bin buffers that have no readers without rays ([`rayless_refl`]):
+    /// `CS_ClearShaderBins` for `0x2d20` (light caches) or `0x2d40` (rested screen probes), and `CS_GenerateShaderBinOffsets` /
+    /// `CS_ClearShaderBinCoordCounts` for `0x2d40` (rested screen probes).
+    ///
+    /// # Safety
+    /// Behind [`Self::arguments`] for it; the context's thread.
+    #[inline]
+    unsafe fn rayless_refl_bins(&mut self, pipe: Pipe, begun: bool) -> bool {
+        if !rayless_refl::rests() {
+            return false;
+        }
+        let title = self.program.as_ref().map_or("", |(_, p)| p.title);
+        if title == rayless_refl::BIN_EMPTIES {
+            if begun {
+                rayless_refl::counts(RaylessRefl::Bins);
+            }
+            return begun;
+        }
+        let (place, check): ((u8, u32), fn(u64) -> bool) = match title {
+            rayless_refl::CLEARS_BINS => (rayless_refl::CLEAR_DISPATCHES, rayless_refl::skips_clear_bins),
+            rayless_refl::BIN_OFFSETS => (super::light::DISPATCHES, rayless_refl::skips_probe_bins),
+            _ => return false,
+        };
+        // SAFETY: the caller's: the records are bound now.
+        let skipped = unsafe {
+            let Some(roots) = pipe.roots(self.ctx) else { return false };
+            let Some(table) = roots.table_at(place.0) else { return false };
+            let record = self.cell(1, table, place.1).record;
+            record != 0 && self.r.views.bytes_shown(record).is_some_and(|(_, bytes)| check(bytes))
+        };
+        if skipped {
+            if title == rayless_refl::BIN_OFFSETS {
+                self.no_probe_sort = true;
+            }
+            rayless_refl::counts(RaylessRefl::Bins);
+        }
+        skipped
+    }
+
     /// Records a dispatch with the state in the context; `indirect`: the card reads the numbers of groups at a title address.
     ///
     /// # Safety
@@ -2248,7 +2612,16 @@ impl Recorder {
             if !self.begin() {
                 return;
             }
+            let prev_probe_sort = std::mem::take(&mut self.no_probe_sort);
             let pipe = if self.compute_queue { Pipe::Async } else { Pipe::Compute };
+            if indirect.is_none()
+                && MESHLET_CULL_LAZY.is_in_place()
+                && let Some((slot_word, uav)) = crate::engine::meshlet_cull_lazy::take_init_uav_override(groups)
+            {
+                let (slot_off, dirty_bit) = crate::engine::meshlet_cull_lazy::uav_slot_offset_and_bit(slot_word);
+                self.put(at::UNORDERED + slot_off, uav);
+                self.put(at::PENDING, ctx!(self, at::PENDING, u64) | dirty_bit);
+            }
             let (bits, before) = self.raised(pipe);
             if pipe == Pipe::Compute && before & engine::SHARED != 0 {
                 self.put(at::DRAW_BITS, ctx!(self, at::DRAW_BITS, u64) | engine::SHARED);
@@ -2268,11 +2641,20 @@ impl Recorder {
                 made
             });
             let Some(made) = made else {
+                self.alpha_chain = AlphaChain::Idle;
                 r.counts.left_out.fetch_add(1, Relaxed);
                 r.counts.not_made_compute.fetch_add(u64::from(object == 0), Relaxed);
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
+            if indirect.is_some()
+                && MESHLET_CULL_LAZY.is_in_place()
+                && crate::engine::meshlet_cull_lazy::skips_speculative_init(self.hashes()[0], self.program.as_ref().map_or("", |(_, p)| p.title))
+            {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (speculative meshlet init)", None, None, None);
+                return;
+            }
             if indirect.is_some() && self.hashes()[0].is_some_and(|h| super::gi_pace::skip_check(h, r.space.frames())) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (GI check pace)", None, None, None);
@@ -2281,11 +2663,17 @@ impl Recorder {
             let rest = self.hashes()[0].and_then(gather_rest::of);
             let rests = rest.is_some() && gather_rest::rests();
             if rests && rest == Some(Rest::LeftOut) {
+                if self.hashes()[0].is_some_and(super::probes_shine::dead_at_rest) {
+                    super::probes_shine::counted_rest_skip();
+                }
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (the light rests)", None, None, None);
                 return;
             }
-            let history = self.hashes()[0].and_then(history_rest::of).filter(|_| history_rest::rests());
+            let history_step = self.hashes()[0].and_then(history_rest::of);
+            let history_by_part = history_step.is_some() && history_rest::rests_in(r.space.frames());
+            let history_speed = history_step.is_some() && !history_by_part && post_at_speed::rests_history(r.space.frames());
+            let history = history_step.filter(|_| history_by_part || history_speed);
             if history == Some(Step::Depths) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (nobody asks what was hidden)", None, None, None);
@@ -2316,6 +2704,27 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (the sky rests)", None, None, None);
                 return;
             }
+            let rayless_refl_on = rayless_refl::rests();
+            if rayless_refl_on {
+                let hash = self.hashes()[0].unwrap_or(0);
+                let title = self.program.as_ref().map_or("", |(_, p)| p.title);
+                if let Some(kind) = self.alpha_chain.step(hash, title, rayless_refl::alpha_dead(), rayless_refl::hits_rest()) {
+                    rayless_refl::counts(kind);
+                    r.counts.left_out.fetch_add(1, Relaxed);
+                    self.write_down(pipe, kind.reason(), None, None, None);
+                    return;
+                }
+            } else {
+                self.alpha_chain = AlphaChain::Idle;
+            }
+            let alpha_gi = self.hashes()[0].and_then(alpha_gi_rest::of);
+            let alpha_gi_rests = alpha_gi.is_some() && alpha_gi_rest::rests_in(r.space.frames());
+            if alpha_gi_rests && matches!(alpha_gi, Some(AlphaGi::RayWork | AlphaGi::Shade | AlphaGi::Spatial)) {
+                alpha_gi_rest::counts_left_out();
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (the alpha light volume rests)", None, None, None);
+                return;
+            }
             let mirror = self.hashes()[0].and_then(mirror_rest::of);
             let mirrors_rest = mirror.is_some() && mirror_rest::rests();
             // (At rest one corner is listed.)
@@ -2342,10 +2751,24 @@ impl Recorder {
                     self.timed(object as u64, || names.trim_end().to_owned());
                 }
             }
-            if !self.arguments(&list, pipe, made, 0) {
+            let original_made = made;
+            let swapped_made = if self.sun_prop_cull.is_some() || self.hashes()[0] == Some(sun_prop_cull::PROP_NO_CULL) {
+                self.try_swap_sun_prop_cull(pipe, original_made, groups, indirect)
+            } else {
+                None
+            };
+            let made: &Made = swapped_made.as_deref().unwrap_or(original_made);
+            let args_ok = self.arguments(&list, pipe, made, 0);
+            if swapped_made.is_some() {
+                self.sun_cull_override = None;
+            }
+            if !args_ok {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
+            }
+            if swapped_made.is_some() {
+                sun_prop_cull::note_swapped(groups[0]);
             }
             if let Some(Fog::Ends(of)) = fog
                 && fog_does == Chosen::Rests
@@ -2360,6 +2783,20 @@ impl Recorder {
                 if rests {
                     r.counts.left_out.fetch_add(1, Relaxed);
                     self.write_down(pipe, "LEFT OUT (the light rests, what it keeps was copied)", None, None, None);
+                    return;
+                }
+            }
+            if alpha_gi == Some(AlphaGi::HandsOn) {
+                let copied = self.hands_alpha_gi_on(pipe, alpha_gi_rests);
+                if alpha_gi_rests {
+                    let why = if copied {
+                        alpha_gi_rest::counts_copied();
+                        "LEFT OUT (the alpha light volume rests, what it keeps was copied)"
+                    } else {
+                        "LEFT OUT (the alpha light volume rests, copy failed)"
+                    };
+                    r.counts.left_out.fetch_add(1, Relaxed);
+                    self.write_down(pipe, why, None, None, None);
                     return;
                 }
             }
@@ -2396,12 +2833,51 @@ impl Recorder {
                     self.tracker.memory();
                 }
             }
+            // The depth made as large as the output is a depth texture, and so a program writes it in a twin: all its texels went there and back around this one
+            // dispatch, which costs more than that does. (Asked here, for only now a view says what it shows.)
+            let enlarges = pipe == Pipe::Compute && indirect.is_none() && self.hashes()[0] == Some(super::light::ENLARGES);
+            let enlarged_rests = enlarges && super::light::enlarged_rests();
+            let arm_enlarged = enlarges && (enlarged_rests || super::light::enlarged_watches_hold());
+            // (A lamp's kept map of shadows goes into the one of this frame by a program too, before what moves is drawn there.)
+            let keeps = pipe == Pipe::Compute && indirect.is_none() && self.hashes()[0] == Some(DEPTH_COPY);
+            if keeps && self.tracker.defers_twins() && self.direct_depth_copy(&list, pipe, &made.plan, groups) {
+                if listing::on() {
+                    self.write_down(pipe, "COPY (CS_DepthCopy direct)", None, Some((made, 0)), None);
+                }
+                self.worked = true;
+                self.tally.copies += 1;
+                self.tally.depth_copied += 1;
+                return;
+            }
+            let enlarged: Vec<u32> = if enlarged_rests || enlarges && ENLARGED_WHOLE.on() || keeps && LAMP_MAPS_WHOLE.on() {
+                self.planes_written_by(pipe, &made.plan).unwrap_or_default().into_iter().map(|(id, _)| id).collect()
+            } else {
+                Vec::new()
+            };
+            if arm_enlarged {
+                if let Some(target) = self.enlarged_target(pipe, &made.plan) {
+                    super::light::enlarged_arm(r.space.frames(), target);
+                }
+            } else if enlarges {
+                super::light::enlarged_disarm();
+            }
+            if enlarged_rests {
+                self.tracker.stays_home(&enlarged);
+                super::light::enlarged_is_left_out();
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (nobody reads the enlarged depth)", None, None, None);
+                return;
+            }
             // (Lists for a compute queue owe something, and with `WRITTEN_LATE` those for the graphics queue.)
             if self.tracker.owes() {
                 // (On a compute queue as ever.)
-                let named = self.tracker.owes_late() && WRITTEN_NAMED.on();
+                let named = self.tracker.owes_late() && WRITTEN_NAMED.on() || self.tracker.owes_twins();
                 let these = self.written_by(pipe, &made.plan, named);
                 self.tracker.writes(these.as_deref());
+            }
+            if !enlarged.is_empty() {
+                let of = if keeps { DEPTH_COPIED } else { super::light::ENLARGED_BY };
+                self.tracker.made_whole(&enlarged, std::array::from_fn(|i| groups[i].saturating_mul(of[i])));
             }
             if self.tracker.watches_planes() {
                 let these = self.planes_written_by(pipe, &made.plan);
@@ -2414,19 +2890,44 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (no hits to sort)", None, None, None);
                 return;
             }
+            if rayless_refl_on && self.rayless_refl_bins(pipe, prev_probe_sort) {
+                self.worked = true;
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, RaylessRefl::Bins.reason(), None, None, None);
+                return;
+            }
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
-                self.reflect_nothing(&list, pipe);
+                if rayless_refl::skips_miss_clear(self.whose_misses(pipe)) {
+                    rayless_refl::counts(RaylessRefl::Alpha);
+                } else {
+                    self.reflect_nothing(&list, pipe);
+                }
                 self.worked = true;
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (no rays)", None, None, None);
                 return;
             }
+            // Pre-warm `estimate.rs::Passes` once on the first `CS_Disocclusion` dispatch so `post_at_speed` never creates a PSO mid-drive.
+            if history_step == Some(Step::Mask) && post_at_speed::needs_history_warm() {
+                let _ = self.passes();
+            }
             // (If its picture is not found, the engine's program runs: nothing was touched yet.)
             if history == Some(Step::Mask) && self.was_hidden_nowhere(&list, pipe) {
+                if history_speed {
+                    post_at_speed::counted_history();
+                }
                 self.worked = true;
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (nothing was hidden)", None, None, None);
+                return;
+            }
+            if let Some(step) = self.hashes()[0].and_then(far_lit::of).filter(|_| far_lit::rests())
+                && self.far_is_lit(&list, pipe, step)
+            {
+                self.worked = true;
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (no rays to far lights)", None, None, None);
                 return;
             }
             // (Behind the barriers, which stay: whoever reads the table waits as ever, and by them it is known whether somebody else wrote it.)
@@ -2435,6 +2936,21 @@ impl Recorder {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (the table is there)", None, None, None);
                 return;
+            }
+            if indirect.is_none() && pipe == Pipe::Compute && exposure_rest::watches() && self.exposure_compute_rests(pipe, &made.plan, groups) {
+                self.worked = true;
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (exposure rests)", None, None, None);
+                return;
+            }
+            if indirect.is_none() && pipe == Pipe::Compute && post_at_speed::watches() {
+                let title = self.program.as_ref().map_or("", |(_, p)| p.title);
+                if self.post_at_speed_compute_rests(pipe, &made.plan, title) {
+                    self.worked = true;
+                    r.counts.left_out.fetch_add(1, Relaxed);
+                    self.write_down(pipe, "LEFT OUT (post bloom rests at speed)", None, None, None);
+                    return;
+                }
             }
             let held = role == Some(Role::Air) && self.hold_air(&list, pipe);
             if held {
@@ -2475,16 +2991,58 @@ impl Recorder {
             if rest == Some(Rest::Again) {
                 self.lights_again(&list, made, rests);
             }
-            if self.hashes()[0].is_some_and(|hash| super::grass_depth::of(hash, r.space.frames())) {
-                use super::grass_depth::{JOBS, RECORDS};
-                let [jobs, records] = [JOBS, RECORDS].map(|(slot, entry)| self.bytes_said(pipe, slot, entry).map(|(at, _)| at));
-                super::grass_depth::look(jobs, records, |place| r.views.tex_id(place));
+            if self.hashes()[0] == Some(gather_rest::MIXES) {
+                // (A frame at rest has no light of its own to even out.)
+                if !rests && super::young_light::of(gather_rest::MIXES) {
+                    self.evens_young_light(&list, made);
+                }
+                if super::probes_shine::of(gather_rest::MIXES) {
+                    self.shines_probes_alone(&list, made, rests);
+                }
+            }
+            if let Some(hash) = self.hashes()[0]
+                && (hash == super::grass_depth::CULLS || super::grass_depth::is_sibling(hash))
+                && super::grass_depth::of(hash, r.space.frames())
+            {
+                use super::grass_depth::{JOBS, RAW, RECORDS};
+                let [jobs, records, raw] = [JOBS, RECORDS, RAW].map(|(slot, entry)| self.bytes_said(pipe, slot, entry));
+                super::grass_depth::look(
+                    hash,
+                    jobs,
+                    records,
+                    raw,
+                    if indirect.is_none() { groups[0] } else { 0 },
+                    |place| r.views.tex_id(place),
+                );
             }
             if let Some(ours) = self.hashes()[0].and_then(sun_chequered::of) {
                 self.suns_tiles_by_hand(&list, made, ours);
             }
             if let Some((_, ours)) = &shown {
                 self.mirrors_again(&list, ours);
+            }
+            if !enlarges {
+                if let Some(target) = super::light::enlarged_watch_for(|| r.space.frames()) {
+                    self.check_enlarged_read(pipe, &made.plan, target, false);
+                }
+            }
+            let grass_bracket = if self.hashes()[0] == Some(super::grass_depth::CULLS) {
+                self.grass_depth_before(&list, pipe, made, groups, indirect)
+            } else {
+                None
+            };
+            if let Some(bracket) = grass_bracket {
+                if clock::running().is_some() {
+                    let names = self.program.as_ref().map(|(_, p)| format!("{} {}", p.names(), p.title)).unwrap_or_default();
+                    self.timed(object as u64, || names.trim_end().to_owned());
+                }
+                if !self.arguments(&list, pipe, made, 0) {
+                    self.grass_depth_after(&list, bracket);
+                    self.worked = true;
+                    r.counts.left_out.fetch_add(1, Relaxed);
+                    self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
+                    return;
+                }
             }
             let began = slow::begins();
             if exact_rt {
@@ -2503,6 +3061,9 @@ impl Recorder {
                 }
             }
             super::call_cost::ends(super::call_cost::Call::Dispatch, cost);
+            if let Some(bracket) = grass_bracket {
+                self.grass_depth_after(&list, bracket);
+            }
             if exact_rt {
                 super::rays::after_trace_barrier(&list);
             }
@@ -2550,6 +3111,320 @@ impl Recorder {
             {
                 self.keeps_fog(pipe, of);
             }
+            if let Some(hash) = self.hashes()[0] {
+                match hash {
+                    sun_prop_cull::PROP_CULL => {
+                        if swapped_made.is_none() && sun_prop_cull::is_on() {
+                            self.capture_sun_prop_cull(pipe, original_made, indirect);
+                        }
+                        if super::grass_depth::is_active() {
+                            self.capture_grass_sibling(pipe, groups, indirect);
+                        }
+                    }
+                    super::grass_depth::TREE_CULL => {
+                        if super::grass_depth::is_active() {
+                            self.capture_grass_sibling(pipe, groups, indirect);
+                        }
+                    }
+                    super::grass_depth::BATCH_MESHLETS => {
+                        if super::grass_depth::wants_pyramid() {
+                            self.capture_grass_pyramid(pipe);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The engine's record at `(n, table_index, entry)` without triggering a lookup or ring allocation.
+    unsafe fn record_at(&self, n: usize, i: usize, entry: u32) -> u64 {
+        let t = &self.tables[n][i];
+        if t.run != NONE {
+            let place = t.run + entry;
+            // SAFETY: a variable of the engine's.
+            if place < TITLE { (unsafe { get::<u64>(self.r.engine.views) }) + 32 * u64::from(place) } else { 0 }
+        } else {
+            t.cells.get(entry as usize).map_or(0, |c| c.record)
+        }
+    }
+
+    /// Swaps a sun-cascade `CS_Prop_BatchNoCull` dispatch to the same list's `CS_Prop_BatchCull` pipeline when every binding, view and bound matches.
+    ///
+    /// # Safety
+    /// See [`Self::begin`]; called from [`Self::dispatch`] after [`Self::note_tables`] and before [`Self::arguments`].
+    unsafe fn try_swap_sun_prop_cull(&mut self, pipe: Pipe, nocull: &Made, groups: [u32; 3], indirect: Option<u64>) -> Option<Arc<Made>> {
+        let hash = self.hashes()[0].unwrap_or(0);
+        if self.sun_prop_cull.is_none() && hash != sun_prop_cull::PROP_NO_CULL {
+            return None;
+        }
+        match sun_prop_cull::state() {
+            sun_prop_cull::State::Off => {
+                if self.sun_prop_cull.is_some() {
+                    self.sun_prop_cull = None;
+                }
+                return None;
+            }
+            sun_prop_cull::State::Held => {
+                self.sun_prop_cull = None;
+                if hash == sun_prop_cull::PROP_NO_CULL {
+                    sun_prop_cull::note_held(if indirect.is_none() { groups[0] } else { 0 });
+                }
+                return None;
+            }
+            sun_prop_cull::State::Active => {}
+        }
+        if !sun_prop_cull::keeps_state(hash) {
+            self.sun_prop_cull = None;
+            return None;
+        }
+        if hash != sun_prop_cull::PROP_NO_CULL || indirect.is_some() || groups[0] == 0 || groups[1] != 1 || groups[2] != 1 || self.no_room {
+            return None;
+        }
+        let kept = self.sun_prop_cull.clone()?;
+        if kept.made.state().is_none() || kept.made.signature.is_none() || !sun_prop_cull::compatible_plans(&kept.made.plan, &nocull.plan) {
+            sun_prop_cull::skip_plan();
+            return None;
+        }
+        // SAFETY: the caller's; brings the compute tables up to date (idempotent for `arguments` right after).
+        let Some(roots) = (unsafe { pipe.roots(self.ctx) }) else {
+            sun_prop_cull::skip_bind();
+            return None;
+        };
+        // SAFETY: as above; `table` does not allocate from `piece` or `ring`.
+        unsafe { (0..4).for_each(|i| self.table(pipe, 1, i, &roots)) };
+        let (Some(i_cbv), Some(i_raw)) = (roots.table_at(sun_prop_cull::CBV.0), roots.table_at(sun_prop_cull::RAW.0)) else {
+            sun_prop_cull::skip_bind();
+            return None;
+        };
+        let bytes_of_slot = |slot: u8, entry: u32| -> Option<(u64, u64)> {
+            let ti = roots.table_at(slot)?;
+            // SAFETY: `tables[1]` was just brought up to date for this dispatch.
+            let record = unsafe { self.record_at(1, ti, entry) };
+            // SAFETY: a live view record bound by the engine for this dispatch.
+            (record != 0).then(|| unsafe { self.r.views.bytes_shown(record) }).flatten()
+        };
+        let (Some((out_args, _)), Some((out_counts, _)), Some((jobs_addr, jobs_len)), Some((rec_addr, rec_len))) = (
+            bytes_of_slot(sun_prop_cull::OUT_ARGS.0, sun_prop_cull::OUT_ARGS.1),
+            bytes_of_slot(sun_prop_cull::OUT_COUNTS.0, sun_prop_cull::OUT_COUNTS.1),
+            bytes_of_slot(sun_prop_cull::JOBS.0, sun_prop_cull::JOBS.1),
+            bytes_of_slot(sun_prop_cull::RECORDS.0, sun_prop_cull::RECORDS.1),
+        ) else {
+            sun_prop_cull::skip_bind();
+            return None;
+        };
+        if [out_args, out_counts] != kept.outputs || jobs_len < 4 * u64::from(groups[0]) || rec_len < 64 {
+            sun_prop_cull::skip_bind();
+            return None;
+        }
+        if let Err(why) = sun_prop_cull::validate_nocull_jobs(jobs_addr, rec_addr, rec_len, groups[0], kept.sun) {
+            sun_prop_cull::skip_reason(why);
+            return None;
+        }
+        // Always supply `b1.5` and `r0.16` from the preceding sun `CS_Prop_BatchCull`: `CS_Prop_BatchNoCull` does not declare
+        // either binding, so any non-null entry left in those slots (e.g. by `CS_Tree_BatchCull_ImposterOnly`) may be unrelated.
+        let ov = sun_prop_cull::Override {
+            cbv: Some((i_cbv, kept.cbv.0, kept.cbv.1)),
+            raw: Some((i_raw, kept.raw.0, kept.raw.1)),
+        };
+        self.sun_cull_override = ov.any().then_some(ov);
+        Some(kept.made)
+    }
+
+    /// Captures a ready sun-cascade `CS_Prop_BatchCull` pipeline and its extra inputs (`b1.5`, `r0.16`) after it was bound and dispatched.
+    ///
+    /// # Safety
+    /// Behind [`Self::arguments`] for `CS_Prop_BatchCull` in [`Self::dispatch`].
+    unsafe fn capture_sun_prop_cull(&mut self, pipe: Pipe, made: &Arc<Made>, indirect: Option<u64>) {
+        self.sun_prop_cull = None;
+        if indirect.is_some() || !sun_prop_cull::cull_plan_valid(&made.plan) {
+            return;
+        }
+        // SAFETY: the caller's; tables for this dispatch are already up to date.
+        let Some(roots) = (unsafe { pipe.roots(self.ctx) }) else { return };
+        let (Some(i_cbv), Some(i_raw)) = (roots.table_at(sun_prop_cull::CBV.0), roots.table_at(sun_prop_cull::RAW.0)) else { return };
+        // SAFETY: `stage` just resolved `b1.5` and `r0.16` for this dispatch, so `beside` / `tables[1]` already hold them.
+        let (cbv_rec, cbv_va, raw_rec, raw_va) = unsafe {
+            let cbv_rec = self.cell(1, i_cbv, sun_prop_cull::CBV.1).record;
+            let cbv_va = match self.bytes_of(1, i_cbv, sun_prop_cull::CBV.1) {
+                va if va != 0 && va.is_multiple_of(256) => va,
+                _ => self.beside(1, i_cbv, sun_prop_cull::CBV.1).map_or(0, |(va, _)| va),
+            };
+            let raw_rec = self.cell(1, i_raw, sun_prop_cull::RAW.1).record;
+            let raw_va = self.bytes_of(1, i_raw, sun_prop_cull::RAW.1);
+            (cbv_rec, cbv_va, raw_rec, raw_va)
+        };
+        if cbv_rec == 0 || cbv_va == 0 || !cbv_va.is_multiple_of(256) || raw_rec == 0 || raw_va == 0 {
+            return;
+        }
+        // SAFETY: as above.
+        let (Some((out_args, _)), Some((out_counts, _)), Some((jobs_addr, jobs_len)), Some((rec_addr, rec_len))) = (unsafe {
+            (
+                self.bytes_said(pipe, sun_prop_cull::OUT_ARGS.0, sun_prop_cull::OUT_ARGS.1),
+                self.bytes_said(pipe, sun_prop_cull::OUT_COUNTS.0, sun_prop_cull::OUT_COUNTS.1),
+                self.bytes_said(pipe, sun_prop_cull::JOBS.0, sun_prop_cull::JOBS.1),
+                self.bytes_said(pipe, sun_prop_cull::RECORDS.0, sun_prop_cull::RECORDS.1),
+            )
+        }) else {
+            return;
+        };
+        if jobs_len < 4 || rec_len < 1024 {
+            return;
+        }
+        let Some(sun) = sun_prop_cull::inspect_cull_view(jobs_addr, rec_addr, rec_len) else { return };
+        self.sun_prop_cull = Some(sun_prop_cull::SunPropCull {
+            made: Arc::clone(made),
+            sun,
+            outputs: [out_args, out_counts],
+            cbv: (cbv_rec, cbv_va),
+            raw: (raw_rec, raw_va),
+        });
+    }
+
+    /// Brackets a single-queue `CS_Grass_BatchCull` dispatch with `grass_depth_set` when `XIAOHU_NATIVE_GRASS_DEPTH=1` is active.
+    ///
+    /// # Safety
+    /// Open graphics-queue command list behind [`Self::arguments`] and barriers in [`Self::dispatch`].
+    unsafe fn grass_depth_before(
+        &mut self,
+        list: &ID3D12GraphicsCommandList7,
+        pipe: Pipe,
+        made: &Made,
+        groups: [u32; 3],
+        indirect: Option<u64>,
+    ) -> Option<super::grass_depth::Bracket> {
+        use super::grass_depth::{self, JOBS, RECORDS, RECORDS_UAV, State};
+        match grass_depth::state() {
+            State::Off => {
+                self.grass_sibling = None;
+                return None;
+            }
+            State::Held => {
+                self.grass_sibling = None;
+                grass_depth::note_held(if indirect.is_none() { groups[0] } else { 0 });
+                return None;
+            }
+            State::Active => {}
+        }
+        if pipe != Pipe::Compute {
+            grass_depth::skip_async();
+            return None;
+        }
+        if indirect.is_some() || groups[0] == 0 || groups[1] != 1 || groups[2] != 1 || self.no_room {
+            grass_depth::skip_bind();
+            return None;
+        }
+        if !grass_depth::binds(&made.plan) {
+            grass_depth::skip_plan();
+            return None;
+        }
+        // SAFETY: the caller's; compute tables were just brought up to date by `arguments`.
+        let (Some((_, jobs_len)), Some(jobs_va), Some((rec_addr, rec_len)), Some(rec_va), Some((uav_addr, uav_len)), Some(uav_va)) = (unsafe {
+            (
+                self.bytes_said(pipe, JOBS.0, JOBS.1),
+                self.card_address_said(pipe, JOBS.0, JOBS.1),
+                self.bytes_said(pipe, RECORDS.0, RECORDS.1),
+                self.card_address_said(pipe, RECORDS.0, RECORDS.1),
+                self.bytes_said(pipe, RECORDS_UAV.0, RECORDS_UAV.1),
+                self.card_address_said(pipe, RECORDS_UAV.0, RECORDS_UAV.1),
+            )
+        }) else {
+            grass_depth::skip_bind();
+            return None;
+        };
+        if self.no_room
+            || jobs_len < 4
+            || (jobs_va & 3) != 0
+            || rec_addr != uav_addr
+            || rec_va != uav_va
+            || (uav_va & 3) != 0
+            || rec_len < 932
+            || uav_len < 932
+        {
+            grass_depth::skip_bind();
+            return None;
+        }
+        let r = self.shared();
+        if !grass_depth::ready(&r.device) {
+            return None;
+        }
+        let records_len = rec_len.min(uav_len).min(u64::from(u32::MAX)) as u32;
+        let sib_va = self.grass_sibling.filter(|s| s.records_addr == rec_addr).map(|s| s.jobs_va);
+        let fallback = grass_depth::fallback_pyramid(r.space.frames(), groups[0], self.went, |place| r.views.tex_id(place));
+        self.timed(1 << 61 | 0x67a5, || "our own: grass depth".to_owned());
+        // SAFETY: open graphics-queue command list; validated live 4-byte-aligned buffer GPU VAs.
+        let bracket = unsafe {
+            grass_depth::begin_bracket(&r.device, list, jobs_va, sib_va, uav_va, records_len, fallback, groups[0])?
+        };
+        self.forget_state(1);
+        Some(bracket)
+    }
+
+    /// Emits `grass_depth_restore` right after a bracketed `CS_Grass_BatchCull` dispatch and clears cached compute root state.
+    ///
+    /// # Safety
+    /// Open command list right after the matching [`Self::grass_depth_before`].
+    unsafe fn grass_depth_after(&mut self, list: &ID3D12GraphicsCommandList7, bracket: super::grass_depth::Bracket) {
+        self.timed(1 << 61 | 0x67a5, || "our own: grass depth".to_owned());
+        // SAFETY: the caller's; buffers match `grass_depth_before`.
+        unsafe { super::grass_depth::end_bracket(list, bracket) };
+        self.forget_state(1);
+    }
+
+    /// Captures a same-list `CS_Tree_BatchCull` or `CS_Prop_BatchCull` jobs buffer VA so `grass_depth` can copy its pyramid slot if needed.
+    ///
+    /// # Safety
+    /// Behind [`Self::arguments`] in [`Self::dispatch`].
+    unsafe fn capture_grass_sibling(&mut self, pipe: Pipe, groups: [u32; 3], indirect: Option<u64>) {
+        use super::grass_depth::{JOBS, MIN_MAIN_GROUPS, RECORDS, Sibling};
+        if pipe != Pipe::Compute || indirect.is_some() || groups[0] == 0 || groups[1] != 1 || groups[2] != 1 {
+            return;
+        }
+        // SAFETY: the caller's; compute tables for this dispatch are already up to date.
+        let (Some((_, jobs_len)), Some(jobs_va), Some((rec_addr, _))) = (unsafe {
+            (
+                self.bytes_said(pipe, JOBS.0, JOBS.1),
+                self.card_address_said(pipe, JOBS.0, JOBS.1),
+                self.bytes_said(pipe, RECORDS.0, RECORDS.1),
+            )
+        }) else {
+            return;
+        };
+        if jobs_len < 4 || (jobs_va & 3) != 0 {
+            return;
+        }
+        if let Some(prev) = self.grass_sibling
+            && prev.records_addr == rec_addr
+            && prev.groups_x >= MIN_MAIN_GROUPS
+            && groups[0] < MIN_MAIN_GROUPS
+        {
+            return;
+        }
+        self.grass_sibling = Some(Sibling { jobs_va, records_addr: rec_addr, groups_x: groups[0] });
+    }
+
+    /// Captures the persistent depth-pyramid SRV slot (`t0.3`) of `CS_BatchCullBatchCSMeshlets` for the optional `GRASS_DEPTH_PYRAMID` fallback.
+    ///
+    /// # Safety
+    /// Behind [`Self::arguments`] in [`Self::dispatch`].
+    unsafe fn capture_grass_pyramid(&self, pipe: Pipe) {
+        if pipe == Pipe::Graphics {
+            return;
+        }
+        // SAFETY: the caller's; compute tables for this dispatch are already up to date.
+        let Some(roots) = (unsafe { pipe.roots(self.ctx) }) else { return };
+        let Some(ti) = roots.table_at(super::grass_depth::PYRAMID_SRV.0) else { return };
+        let t = &self.tables[1][ti];
+        let slot = if t.run != NONE {
+            let place = t.run + super::grass_depth::PYRAMID_SRV.1;
+            if place < TITLE { self.r.views.of(place) } else { NULL }
+        } else {
+            t.cells.get(super::grass_depth::PYRAMID_SRV.1 as usize).map_or(NULL, |c| if c.known { c.slot } else { NULL })
+        };
+        if slot < TITLE
+            && let Some(tex_id) = self.r.views.tex_id(slot)
+        {
+            super::grass_depth::note_pyramid(slot, tex_id, self.went);
         }
     }
 
@@ -2870,23 +3745,40 @@ impl Recorder {
         // SAFETY: the caller's.
         unsafe {
             let r = self.shared();
-            let object = r.engine.graphics_pipeline(self.ctx, bits, self.object);
-            self.object = object;
-            if object == 0 {
-                self.program_of(0)?;
-            }
-            if ctx!(self, at::PIPELINE_WAIT, u8) == 1 {
-                // The engine waits here for its own thread that makes the object.
-                while get::<i8>(object + 0x1d) >= 0 && ctx!(self, at::PIPELINE_WAIT, u8) != 0 {
-                    std::thread::yield_now();
+            let pso = if PIPELINE_KEYS.on() {
+                let named = get::<usize>(self.ctx + at::PIPELINE);
+                if named != 0 {
+                    self.object = named;
+                    self.resolve_graphics_pso(named)?
+                } else if bits & engine::PIPELINE == 0 && self.object != 0 {
+                    self.resolve_graphics_pso(self.object)?
+                } else {
+                    let key = Engine::graphics_pipeline_key(self.ctx);
+                    let cache = self.pipeline_keys.get_or_insert_with(KeyBook::new);
+                    cache.stands(book::described());
+                    if let Some((object, pso)) = cache.get(&key.0) {
+                        self.tally.pipeline_key_hits += 1;
+                        self.object = object;
+                        pso
+                    } else {
+                        self.tally.pipeline_key_misses += 1;
+                        let object = (r.engine.pipeline)(key.as_ptr(), 1);
+                        self.object = object;
+                        let pso = self.resolve_graphics_pso(object)?;
+                        if pso != 0 && get::<i8>(object + 0x1d) < 0 {
+                            let cache = self.pipeline_keys.get_or_insert_with(KeyBook::new);
+                            cache.stands(book::described());
+                            cache.put(key.0, object, pso);
+                        }
+                        pso
+                    }
                 }
-            }
-            if get::<usize>(object + 0x38) == 0 {
-                // Another thread is just making it, or the engine had it put on its list elsewhere.
-                r.counts.met.fetch_add(1, Relaxed);
-                soon(LONGEST_FOR_ANOTHER, || get::<i8>(object + 0x1d) < 0);
-            }
-            let p = self.program_of(get::<usize>(object + 0x38))?;
+            } else {
+                let object = r.engine.graphics_pipeline(self.ctx, bits, self.object);
+                self.object = object;
+                self.resolve_graphics_pso(object)?
+            };
+            let p = self.program_of(pso)?;
             let quad = engine::quad_pixels(ctx!(self, at::QUAD_MASK), p.samples, p.sample_mask);
             if quad == Some(0) {
                 r.counts.masked.fetch_add(1, Relaxed);
@@ -2904,6 +3796,33 @@ impl Recorder {
             };
             let made = r.programs.ready_for(p, quad.is_some(), draw)?;
             Some((made, quad.unwrap_or(0xf)))
+        }
+    }
+
+    /// Waits if needed for the engine's pipeline record `object` to finish and returns its API object address.
+    ///
+    /// # Safety
+    /// `object` is 0 or a live graphics pipeline record of the engine's, on the thread that records `self.ctx`.
+    #[inline]
+    unsafe fn resolve_graphics_pso(&mut self, object: usize) -> Option<usize> {
+        // SAFETY: the caller's.
+        unsafe {
+            let r = self.shared();
+            if object == 0 {
+                self.program_of(0)?;
+            }
+            if ctx!(self, at::PIPELINE_WAIT, u8) == 1 {
+                // The engine waits here for its own thread that makes the object.
+                while get::<i8>(object + 0x1d) >= 0 && ctx!(self, at::PIPELINE_WAIT, u8) != 0 {
+                    std::thread::yield_now();
+                }
+            }
+            if get::<usize>(object + 0x38) == 0 {
+                // Another thread is just making it, or the engine had it put on its list elsewhere.
+                r.counts.met.fetch_add(1, Relaxed);
+                soon(LONGEST_FOR_ANOTHER, || get::<i8>(object + 0x1d) < 0);
+            }
+            Some(get::<usize>(object + 0x38))
         }
     }
 
@@ -3016,7 +3935,7 @@ impl Recorder {
             }
             let [x, y, w, h, ..] = viewport.map(f32::from_bits);
             let mut scissor = engine::scissor(ctx!(self, at::SCISSOR), [x, y, w, h]);
-            if BACKDROP_NEAR.on()
+            if (BACKDROP_NEAR.on() || post_at_speed::scissors_backdrop())
                 && let Some(near) = self.backdrop_near()
             {
                 scissor = super::backdrop::within(scissor, near);
@@ -3305,6 +4224,9 @@ impl Recorder {
         self.ray_cache.2 = 0;
         self.depth_state = None;
         self.depth_override = None;
+        self.sun_prop_cull = None;
+        self.sun_cull_override = None;
+        self.grass_sibling = None;
         if let Some(rc) = &mut self.read_cache {
             rc.begin();
         }
@@ -3355,8 +4277,18 @@ impl Recorder {
             return;
         }
         (t.dirty, t.layout, t.layout_id, t.ready) = (false, layout.address(), layout_id, ready);
+        let keep_cells = keep_table_cells_on();
+        let can_keep = keep_cells && ready == 0 && t.run == NONE && !t.snaps.is_empty();
+        if can_keep {
+            std::mem::swap(&mut t.cells, &mut t.prev_cells);
+            std::mem::swap(&mut t.snaps, &mut t.prev_snaps);
+        } else {
+            t.prev_cells.clear();
+            t.prev_snaps.clear();
+        }
         t.words.clear();
         t.cells.clear();
+        t.snaps.clear();
         if ready != 0 {
             // SAFETY: variables of the engine's.
             let (first, delta) = unsafe { (get::<u64>(r.engine.views), get::<u64>(r.engine.views_delta)) };
@@ -3370,6 +4302,7 @@ impl Recorder {
         }
         self.stamps += 1;
         (t.run, t.stamp) = (NONE, 2 << 40 | self.stamps);
+        let (mut checked, mut kept_count) = (0u64, 0u64);
         // SAFETY: the caller's; a layout of the engine's.
         unsafe {
             let size = layout.size();
@@ -3377,8 +4310,11 @@ impl Recorder {
             if ready != 0 {
                 return;
             }
+            if keep_cells {
+                t.snaps.resize(size as usize, CellSnap::NONE);
+            }
             let (counts, mut lines) = layout.lines();
-            let persistent = if self.v2 { get::<u64>(r.engine.views) } else { 0 };
+            let persistent = if self.v2 || can_keep { get::<u64>(r.engine.views) } else { 0 };
             if fast_tables {
                 let async_off = if pipe == Pipe::Async { 2 } else { 0 };
                 for (kind, count) in counts.into_iter().enumerate() {
@@ -3402,12 +4338,27 @@ impl Recorder {
                             (place as *mut usize).write(object);
                         }
                         let record = if object == 0 { r.engine.null(kind, line.null) } else { get::<u64>(object + rec_off) };
-                        #[cfg(target_arch = "x86_64")]
-                        if self.v2 && is_non_persistent_view_record(record, persistent) {
-                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(record as *const i8);
-                        }
-                        if let Some(c) = t.cells.get_mut(line.entry as usize) {
+                        let entry = line.entry as usize;
+                        if let Some(c) = t.cells.get_mut(entry) {
+                            if can_keep && is_non_persistent_view_record(record, persistent) {
+                                checked += 1;
+                                if let Some((kept_cell, kept_snap)) = find_kept_cell(&t.prev_cells, &t.prev_snaps, entry, record, &r.space) {
+                                    kept_count += 1;
+                                    *c = kept_cell;
+                                    if let Some(s) = t.snaps.get_mut(entry) {
+                                        *s = kept_snap;
+                                    }
+                                    continue;
+                                }
+                            }
+                            #[cfg(target_arch = "x86_64")]
+                            if self.v2 && is_non_persistent_view_record(record, persistent) {
+                                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(record as *const i8);
+                            }
                             *c = Cell { record, known: false, ..EMPTY };
+                            if let Some(s) = t.snaps.get_mut(entry) {
+                                *s = CellSnap::NONE;
+                            }
                         }
                     }
                 }
@@ -3415,17 +4366,34 @@ impl Recorder {
                 for (kind, count) in counts.into_iter().enumerate() {
                     for line in lines.by_ref().take(count) {
                         let record = r.engine.record(self.ctx, pipe, kind, line);
-                        #[cfg(target_arch = "x86_64")]
-                        if self.v2 && is_non_persistent_view_record(record, persistent) {
-                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(record as *const i8);
-                        }
-                        if let Some(c) = t.cells.get_mut(line.entry as usize) {
+                        let entry = line.entry as usize;
+                        if let Some(c) = t.cells.get_mut(entry) {
+                            if can_keep && is_non_persistent_view_record(record, persistent) {
+                                checked += 1;
+                                if let Some((kept_cell, kept_snap)) = find_kept_cell(&t.prev_cells, &t.prev_snaps, entry, record, &r.space) {
+                                    kept_count += 1;
+                                    *c = kept_cell;
+                                    if let Some(s) = t.snaps.get_mut(entry) {
+                                        *s = kept_snap;
+                                    }
+                                    continue;
+                                }
+                            }
+                            #[cfg(target_arch = "x86_64")]
+                            if self.v2 && is_non_persistent_view_record(record, persistent) {
+                                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(record as *const i8);
+                            }
                             *c = Cell { record, known: false, ..EMPTY };
+                            if let Some(s) = t.snaps.get_mut(entry) {
+                                *s = CellSnap::NONE;
+                            }
                         }
                     }
                 }
             }
         }
+        self.tally.table_cells_checked += checked;
+        self.tally.table_cells_kept += kept_count;
         self.tally.tables += 1;
     }
 
@@ -3504,6 +4472,9 @@ impl Recorder {
         if run == NONE {
             if let Some(cell) = self.tables[1][i].cells.get_mut(ENTRY as usize) {
                 *cell = Cell { record: kept.record, slot, short: 0, va: 0, known: true };
+                if let Some(s) = self.tables[1][i].snaps.get_mut(ENTRY as usize) {
+                    *s = CellSnap::NONE;
+                }
                 self.tables[1][i].words.clear();
                 reflection_depth::mark_filled(pass);
             }
@@ -3530,6 +4501,9 @@ impl Recorder {
         if let Some(record) = smoke_light::stands_in(words.as_ref(), self.r.space.frames()) {
             let table = &mut self.tables[1][i];
             table.cells[entry as usize] = Cell { record, known: false, ..EMPTY };
+            if let Some(s) = table.snaps.get_mut(entry as usize) {
+                *s = CellSnap::NONE;
+            }
             table.words.clear();
             // (For this dispatch alone: the next one's table is put together anew.)
             table.dirty = true;
@@ -3544,6 +4518,12 @@ impl Recorder {
             && ti == i
         {
             return Cell { record, slot, short: 0, va: self.r.views.va(slot), known: true };
+        }
+        if n == 1
+            && (entry == sun_prop_cull::CBV.1 || entry == sun_prop_cull::RAW.1)
+            && let Some((record, va)) = self.sun_cull_override.and_then(|ov| ov.cell(i, entry))
+        {
+            return Cell { record, slot: NULL, short: 0, va, known: true };
         }
         let t = &self.tables[n][i];
         if t.run != NONE {
@@ -3561,28 +4541,36 @@ impl Recorder {
             return c;
         }
         // SAFETY: the caller's: a record the engine wrote.
-        let c = unsafe { self.look_up(c.record) };
+        let (c, snap) = unsafe { self.look_up(c.record) };
         self.tables[n][i].cells[entry as usize] = c;
+        if let Some(s) = self.tables[n][i].snaps.get_mut(entry as usize) {
+            *s = snap;
+        }
         c
     }
 
-    unsafe fn look_up(&mut self, record: u64) -> Cell {
+    unsafe fn look_up(&mut self, record: u64) -> (Cell, CellSnap) {
         if record == 0 {
-            return EMPTY;
+            return (EMPTY, CellSnap::NONE);
         }
         let r = self.shared();
         if let Some(place) = self.persistent(record) {
             let slot = r.views.of(place);
-            return Cell { record, slot, short: 0, va: 0, known: true };
+            return (Cell { record, slot, short: 0, va: 0, known: true }, CellSnap::NONE);
         }
         // Made for this draw. Constants stand whole in their record.
         // SAFETY: the caller's: 32 bytes the engine wrote.
         let words = unsafe { get::<Words>(record as usize) };
         let constants = super::records::constants_of(&words);
+        let want_snap = keep_table_cells_on();
+        let mut snap = CellSnap::NONE;
         let bytes = match constants {
             Some((address, size)) => Some((address, u64::from(size))),
             None => match r.views.raw_view_of(&words) {
                 RawView::Buffer(v) => {
+                    if want_snap {
+                        snap = CellSnap { words, address: v.address, shift: v.shift };
+                    }
                     let raw = (v.form == super::decode::Form::Raw && !v.unordered)
                         .then(|| (v.address + u64::from(v.shift), v.bytes() - u64::from(v.shift)));
                     self.last_view = Some((record, v));
@@ -3613,13 +4601,16 @@ impl Recorder {
                 if short == 0 && constants.is_some() {
                     // SAFETY: bytes the card would read.
                     if let Some((va, short)) = unsafe { self.copy_constants(address, len as u32) } {
-                        return Cell { record, slot: NONE, short: short_word(short), va, known: true };
+                        return (Cell { record, slot: NONE, short: short_word(short), va, known: true }, CellSnap::NONE);
                     }
                     r.why_of("constants of a draw the programs cannot name", || format!("{len} bytes at {address:#x}"));
                 }
-                Cell { record, slot: NONE, short, va, known: true }
+                if want_snap && constants.is_some() && short != 0 && va % 256 == 0 {
+                    snap = CellSnap { words, address, shift: 0 };
+                }
+                (Cell { record, slot: NONE, short, va, known: true }, snap)
             }
-            None => Cell { record, slot: NONE, short: 0, va: 0, known: true },
+            None => (Cell { record, slot: NONE, short: 0, va: 0, known: true }, snap),
         }
     }
 
@@ -3802,6 +4793,12 @@ impl Recorder {
 
     /// The card's address of an entry's bytes (0: it has none).
     unsafe fn bytes_of(&mut self, n: usize, i: usize, entry: u32) -> u64 {
+        if n == 1
+            && (entry == sun_prop_cull::CBV.1 || entry == sun_prop_cull::RAW.1)
+            && let Some(va) = self.sun_cull_override.and_then(|ov| ov.va(i, entry))
+        {
+            return va;
+        }
         // Ready tables: only the slot's card address is needed, not a whole Cell.
         let run = self.tables[n][i].run;
         // A table put together for the draw keeps the address it already looked up.
@@ -3993,8 +4990,11 @@ impl Recorder {
                                 r.views.told_word((c.record.wrapping_sub(first) / 32) as u32, packed)
                             }
                             Some(c) => {
-                                let c = self.look_up(c.record);
+                                let (c, snap) = self.look_up(c.record);
                                 self.tables[n][i].cells[e as usize] = c;
+                                if let Some(s) = self.tables[n][i].snaps.get_mut(e as usize) {
+                                    *s = snap;
+                                }
                                 if c.short != 0 {
                                     c.short
                                 } else if c.slot != NONE {
@@ -4017,8 +5017,11 @@ impl Recorder {
                                 c
                             }
                             Some(c) => {
-                                let c = self.look_up(c.record);
+                                let (c, snap) = self.look_up(c.record);
                                 self.tables[n][i].cells[e as usize] = c;
+                                if let Some(s) = self.tables[n][i].snaps.get_mut(e as usize) {
+                                    *s = snap;
+                                }
                                 c
                             }
                             None => EMPTY,
@@ -4352,6 +5355,16 @@ impl Recorder {
             if self.went != went {
                 self.went = went;
                 self.copies.clear();
+            }
+            // Check kept persistent runs before `self.copies` and do not cache them in `self.copies`:
+            // `self.copies` is keyed by slot numbers alone and would bypass `Views::rev` validation on mid-frame rewrites.
+            if let Some((first, hit)) = r.views.kept_run(from) {
+                if hit {
+                    self.tally.runs_again += 1;
+                } else {
+                    self.tally.runs += 1;
+                }
+                return (first, shifts);
             }
             if let Some(first) = self.copies.get(from) {
                 self.tally.runs_again += 1;

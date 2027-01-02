@@ -107,6 +107,16 @@ pub(super) fn frame_begins() {
     }
 }
 
+/// How many spare command blocks the engine has left right now (`None`: the address was not verified or is not in place).
+pub(super) fn spare_left() -> Option<u32> {
+    let spare = SPARE_AT.load(Relaxed);
+    if spare == 0 {
+        return None;
+    }
+    // SAFETY: the engine's global count of spare blocks, verified at install and valid for the lifetime of the process.
+    Some(unsafe { (spare as *const u32).read_volatile() })
+}
+
 /// The job of kind `kind` this thread took is recorded: what its word says now, and how many spare blocks are left.
 pub(super) fn recorded(kind: usize) {
     let (spare, job) = (SPARE_AT.load(Relaxed), JOB.replace(0));
@@ -276,6 +286,7 @@ mod tests {
     fn nothing_is_read_before_it_is_in_place() {
         // (As in every test: no address is known, so no word of a job that is none is looked at.)
         assert_eq!(SPARE_AT.load(Relaxed), 0);
+        assert_eq!(spare_left(), None);
         took(0x1000);
         recorded(11);
         assert_eq!(OF[11].jobs.load(Relaxed), 0);

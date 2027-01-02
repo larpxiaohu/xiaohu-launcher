@@ -1120,8 +1120,8 @@ struct Turn<T> {
     /// The card's signal behind the list that makes them, and when it was seen.
     made: u64,
     ready: Option<Instant>,
-    /// When the first is shown, and how far apart they are.
-    from: Option<(Instant, Duration)>,
+    /// When the first is shown, how far apart they are, and where their steps end.
+    from: Option<(Instant, Duration, Instant)>,
     next: u32,
 }
 
@@ -1139,11 +1139,27 @@ pub(super) struct Pace<T> {
     said: Option<Instant>,
     /// By how many steps a frame's pictures may begin behind the card, so that they follow the last frame's evenly ([`waits`]).
     waits: f64,
+    /// When the engine's own was shown last, and whether an early frame's steps are spread from there ([`spreads`]).
+    real: Option<Instant>,
+    spreads: bool,
+    /// Of the pictures shown: how many, how many of them over a quarter of a step behind their time, and the longest ([`Pace::behind_time`]).
+    behind: (u32, u32, Duration),
 }
 
 impl<T> Default for Pace<T> {
     fn default() -> Self {
-        Pace { turns: VecDeque::new(), last: None, every: Duration::ZERO, free: None, left: [0; 2], said: None, waits: waits() }
+        Pace {
+            turns: VecDeque::new(),
+            last: None,
+            every: Duration::ZERO,
+            free: None,
+            left: [0; 2],
+            said: None,
+            waits: waits(),
+            real: None,
+            spreads: spreads(),
+            behind: (0, 0, Duration::ZERO),
+        }
     }
 }
 
@@ -1159,6 +1175,21 @@ fn waits() -> f64 {
         }
         tracing::info!("frame generation: pictures wait up to a whole step for an even one (XIAOHU_NATIVE_FG_EVEN)");
         1.0
+    })
+}
+
+/// `XIAOHU_NATIVE_FG_SPREAD=1`: where the card is through with a frame so early that its pictures can't all follow at whole steps, all its steps are shorter alike.
+/// Else the first alone is, and comes right behind the engine's own before it: with 3x wherever a frame is earlier than it should be by a third of its time, for
+/// a step is no longer than that (with 2x it takes half of it). The engine's own is shown at the same time either way; only generated ones that came too soon come
+/// later. Off until somebody has seen it.
+fn spreads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FG_SPREAD");
+        if on {
+            tracing::info!("frame generation: an early frame's pictures are spread over the time there is (XIAOHU_NATIVE_FG_SPREAD)");
+        }
+        on
     })
 }
 
@@ -1185,6 +1216,14 @@ impl<T: Clone> Pace<T> {
         }
         self.said = Some(now);
         Some(std::mem::take(&mut self.left)).filter(|left| *left != [0; 2])
+    }
+
+    /// For the log: how late whoever shows them was for their times, since this was last asked. (Late by half a step the next is half a step behind it.)
+    pub(super) fn behind_time(&mut self) -> Option<String> {
+        let (all, late, longest) = std::mem::take(&mut self.behind);
+        (all > 0).then(|| {
+            format!("frame generation: of {all} pictures {late} were handed over more than a quarter of a step behind their time, the longest by {:.1} ms", longest.as_secs_f64() * 1000.0)
+        })
     }
 
     pub(super) fn waiting(&self) -> impl Iterator<Item = &T> {
@@ -1216,15 +1255,24 @@ impl<T: Clone> Pace<T> {
                 self.every = if self.every.is_zero() { took } else { (self.every * 3 + took) / 4 };
             }
         }
-        let waits = self.waits;
+        let (waits, real) = (self.waits, self.real.filter(|_| self.spreads));
         let behind = self.turns.get(1).and_then(|turn| turn.ready);
         let Some(turn) = self.turns.front_mut() else { return Next::Nothing };
         let Some(ready) = turn.ready else { return Next::Card };
-        let (from, step) = *turn.from.get_or_insert_with(|| {
+        let (from, step, ends) = *turn.from.get_or_insert_with(|| {
             let step = self.every / (turn.each + 1);
             // (Where the last frame's steps end, if that is no more than half a step from now: frames do not come as evenly as they are shown.)
             let from = self.free.map_or(ready, |free| free.clamp(ready, ready + step.mul_f64(waits)));
-            (from.max(now), step)
+            let from = from.max(now);
+            let ends = from + step * (turn.each + 1);
+            // (Early: the last frame's steps are not over yet. The same time for the engine's own, and equal steps from the one before it to there.)
+            match real.filter(|_| turn.each > 0 && self.free.is_some_and(|free| free > from)) {
+                Some(real) => {
+                    let step = (from + step * turn.each).saturating_duration_since(real) / (turn.each + 1);
+                    (real + step, step, ends)
+                }
+                None => (from, step, ends),
+            }
         });
         let at = from + step * turn.next;
         // (The frame behind it has waited for a step already: the engine's own is shown, and that one follows.)
@@ -1232,6 +1280,10 @@ impl<T: Clone> Pace<T> {
         if at > now && !late {
             return Next::At(at);
         }
+        let behind_time = now.saturating_duration_since(at);
+        self.behind.0 += 1;
+        self.behind.1 += u32::from(behind_time > step / 4);
+        self.behind.2 = self.behind.2.max(behind_time);
         // Generated ones that the next has overtaken are left out, the engine's own never.
         while turn.next < turn.each && (late || from + step * (turn.next + 1) <= now) {
             turn.next += 1;
@@ -1240,7 +1292,8 @@ impl<T: Clone> Pace<T> {
         let (of, one) = (turn.of.clone(), if turn.next < turn.each { One::Generated(turn.next as usize) } else { One::Real });
         turn.next += 1;
         if one == One::Real {
-            self.free = Some(from + step * (turn.each + 1));
+            self.free = Some(ends);
+            self.real = Some(now);
             self.turns.pop_front();
         }
         Next::Show(of, one)
@@ -1255,7 +1308,7 @@ impl<T: Clone> Pace<T> {
     /// Something else is shown now: the last frame that waits, whose own picture was not shown yet.
     pub(super) fn over(&mut self) -> Option<T> {
         let last = self.turns.pop_back().map(|turn| turn.of);
-        (self.last, self.free) = (None, None);
+        (self.last, self.free, self.real) = (None, None, None);
         self.turns.clear();
         last
     }

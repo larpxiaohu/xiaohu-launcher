@@ -91,93 +91,111 @@ fn main() {
     replacements();
 }
 
-/// Locates the Windows SDK resource compiler (`rc.exe`) via `RC`, Windows Kits,
-/// or `PATH`, matching how [`dxc`] locates `dxc.exe`.
-fn rc_exe() -> Option<PathBuf> {
-    println!("cargo:rerun-if-env-changed=RC");
-    let named = std::env::var_os("RC").filter(|r| !r.is_empty());
-    if let Some(named) = &named
-        && !dxc_path::is_bare(named)
-    {
-        return Some(named.into());
-    }
-    if cfg!(windows) && named.is_none() {
-        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|version| version.path().join("x64").join("rc.exe"))
-            .filter(|exe| exe.is_file())
-            .collect();
-        found.sort();
-        if let Some(newest) = found.pop() {
-            return Some(newest);
-        }
-    }
-    println!("cargo:rerun-if-env-changed=PATH");
-    println!("cargo:rerun-if-env-changed=PATHEXT");
-    let name = named.unwrap_or_else(|| "rc".into());
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let pathext = cfg!(windows).then(|| std::env::var("PATHEXT").unwrap_or_default());
-    dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file)
-}
-
-/// Compiles `assets/xiaohu.ico` into a Windows `.res` file (resource ID `1`,
-/// the executable's primary icon) and links it into `victory.exe`.
+/// Embeds `assets/xiaohu.ico` (resource ID `1`, the executable's primary icon)
+/// and a `VS_VERSIONINFO` resource into `victory.exe` via a pure-Rust `.res`
+/// writer (no `rc.exe` dependency).
 fn embed_icon() {
+    fn res_entry(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(32u32.to_le_bytes());
+        for n in [0xFFFF, kind, 0xFFFF, id] {
+            out.extend(n.to_le_bytes());
+        }
+        out.extend(0u32.to_le_bytes());
+        out.extend(0x1030u16.to_le_bytes());
+        out.extend(0x0409u16.to_le_bytes());
+        out.extend([0u8; 8]);
+        out.extend(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    fn version_info(version: &str) -> Vec<u8> {
+        fn block(name: &str, text: bool, value: &[u8], inner: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = vec![0; 6];
+            let fill = |out: &mut Vec<u8>| out.resize(out.len().next_multiple_of(4), 0);
+            out.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+            fill(&mut out);
+            out.extend(value);
+            for one in inner {
+                fill(&mut out);
+                out.extend(one);
+            }
+            let sizes = [out.len(), if text { value.len() / 2 } else { value.len() }, usize::from(text)];
+            for (i, n) in sizes.into_iter().enumerate() {
+                out[2 * i..2 * i + 2].copy_from_slice(&(n as u16).to_le_bytes());
+            }
+            out
+        }
+        let mut parts = version.split(['.', '-']).map(|n| n.parse::<u32>().unwrap_or(0));
+        let [a, b, c] = std::array::from_fn(|_| parts.next().unwrap_or(0));
+        let number = [a << 16 | b, c << 16];
+        let fixed: Vec<u8> = [0xFEEF_04BD, 0x0001_0000, number[0], number[1], number[0], number[1], 0x3F, 0, 0x0004_0004, 1, 0, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let says = [
+            ("CompanyName", "Xiaohu Contributors"),
+            ("FileDescription", "Xiaohu Classic Compatibility Layer"),
+            ("FileVersion", version),
+            ("InternalName", "victory"),
+            ("LegalCopyright", "GPL-3.0-or-later; see CREDITS.md"),
+            ("OriginalFilename", "victory.exe"),
+            ("ProductName", "Xiaohu"),
+            ("ProductVersion", version),
+        ];
+        let wide = |text: &str| text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let strings: Vec<_> = says.iter().map(|(name, text)| block(name, true, &wide(text), &[])).collect();
+        let table = block("StringFileInfo", true, &[], &[block("040904b0", true, &[], &strings)]);
+        let language = block("VarFileInfo", true, &[], &[block("Translation", false, &[0x09, 0x04, 0xb0, 0x04], &[])]);
+        block("VS_VERSION_INFO", false, &fixed, &[table, language])
+    }
+
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    let ico = repo.join("assets").join("xiaohu.ico");
-    println!("cargo:rerun-if-changed={}", ico.display());
-    if !ico.is_file() {
+    let ico_path = repo.join("assets").join("xiaohu.ico");
+    let ver_path = repo.join("VERSION");
+    println!("cargo:rerun-if-changed={}", ico_path.display());
+    println!("cargo:rerun-if-changed={}", ver_path.display());
+    let version = std::fs::read_to_string(&ver_path).unwrap_or_default().trim().to_owned();
+
+    let mut res = Vec::new();
+    res_entry(&mut res, 0, 0, &[]);
+    if let Ok(ico) = std::fs::read(&ico_path) {
+        let word = |at: usize| u16::from_le_bytes([ico[at], ico[at + 1]]) as usize;
+        let long = |at: usize| u32::from_le_bytes([ico[at], ico[at + 1], ico[at + 2], ico[at + 3]]) as usize;
+        if ico.len() >= 6 && word(0) == 0 && word(2) == 1 && ico.len() >= 6 + 16 * word(4) {
+            let count = word(4);
+            let mut group = ico[..6].to_vec();
+            let mut ok = true;
+            for i in 0..count {
+                let at = 6 + 16 * i;
+                let (size, offset) = (long(at + 8), long(at + 12));
+                if let Some(picture) = ico.get(offset..offset + size) {
+                    res_entry(&mut res, 3, i as u16 + 1, picture);
+                    group.extend(&ico[at..at + 12]);
+                    group.extend((i as u16 + 1).to_le_bytes());
+                } else {
+                    println!("cargo:warning=icon asset {} is truncated; skipping icon", ico_path.display());
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                res_entry(&mut res, 14, 1, &group);
+            }
+        } else {
+            println!("cargo:warning=icon asset {} is not a valid .ico file; skipping icon", ico_path.display());
+        }
+    } else {
         println!(
             "cargo:warning=icon asset {} not found; building victory.exe without an embedded icon",
-            ico.display()
+            ico_path.display()
         );
-        return;
     }
-    let Some(rc) = rc_exe() else {
-        println!(
-            "cargo:warning=rc.exe not found (set RC or install Windows Kits); building victory.exe without an embedded icon"
-        );
-        return;
-    };
+    res_entry(&mut res, 16, 1, &version_info(&version));
+
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR set by cargo"));
-    let rc_path = out_dir.join("xiaohu_icon.rc");
     let res_path = out_dir.join("xiaohu_icon.res");
-
-    let ico_abs = std::fs::canonicalize(&ico).unwrap_or_else(|_| ico.clone());
-    let ico_str = ico_abs.to_string_lossy();
-    let ico_clean = ico_str.strip_prefix(r"\\?\").unwrap_or(&ico_str);
-    let ico_escaped = ico_clean.replace('\\', r"\\").replace('"', r#"\""#);
-    let rc_source = format!("1 ICON \"{ico_escaped}\"\r\n");
-
-    let rc_changed = std::fs::read_to_string(&rc_path).ok().as_deref() != Some(rc_source.as_str());
-    if rc_changed {
-        std::fs::write(&rc_path, &rc_source)
-            .unwrap_or_else(|e| panic!("{}: {e}", rc_path.display()));
-    }
-
-    let needs_compile = rc_changed
-        || !res_path.is_file()
-        || modified(&res_path) < modified(&ico)
-        || modified(&res_path) < modified(&rc_path);
-    if needs_compile {
-        let out = Command::new(&rc)
-            .args(["/nologo", "/fo"])
-            .arg(&res_path)
-            .arg(&rc_path)
-            .output()
-            .unwrap_or_else(|e| panic!("rc.exe ({}) did not start: {e}", rc.display()));
-        if !out.status.success() {
-            panic!(
-                "rc.exe failed for {}:\n{}{}",
-                ico.display(),
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
+    shader_sources::write_if_changed(&res_path, &res)
+        .unwrap_or_else(|e| panic!("{}: {e}", res_path.display()));
     println!("cargo:rustc-link-arg-bins={}", res_path.display());
 }
 

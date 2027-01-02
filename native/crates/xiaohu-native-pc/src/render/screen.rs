@@ -48,6 +48,18 @@ const PATIENT: u32 = 20;
 const BUFFERS: u32 = 3;
 /// Lists of a present the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
+/// At most so many pictures one list of the engine's lays (the generated ones and the real one).
+const PASS_PER_LIST: usize = generate::MOST as usize + 1;
+/// Where the window's own queue has its view pairs in [`Pass::views`], apart from the engine's.
+const FRONT_PASS_PAIR: usize = IN_THE_AIR * PASS_PER_LIST;
+/// Where the window's own queue draws its plain (no-interface) copy for Streamline or XeSS.
+const FRONT_PLAIN_PASS_PAIR: usize = FRONT_PASS_PAIR + IN_THE_AIR;
+const PASS_PAIRS: usize = FRONT_PLAIN_PASS_PAIR + IN_THE_AIR;
+
+/// The view pair in [`Pass::views`] for picture `picture` of the engine's list `flight`.
+pub(super) fn pass_pair(flight: usize, picture: usize) -> u32 {
+    (flight * PASS_PER_LIST + picture) as u32
+}
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
@@ -62,6 +74,9 @@ const SHARP_GRADE: &[u8] = include_bytes!("../../shaders/screen_sharp_texel_grad
 /// [`TEXEL`] and [`SHARP`] made with `UI_CRISP=1` ([`ui_crisp`]); empty until compiled by `build.ps1`.
 const TEXEL_CRISP: &[u8] = include_bytes!("../../shaders/screen_texel_crisp.dxil");
 const SHARP_CRISP: &[u8] = include_bytes!("../../shaders/screen_sharp_texel_crisp.dxil");
+/// [`TEXEL`] and [`SHARP`] made with `DEBAND=1` ([`debands`]); used only when `XIAOHU_NATIVE_DEBAND=1`.
+const TEXEL_DEBAND: &[u8] = include_bytes!("../../shaders/screen_texel_deband.dxil");
+const SHARP_DEBAND: &[u8] = include_bytes!("../../shaders/screen_sharp_texel_deband.dxil");
 
 /// Whether all three programs for that are there: a generated picture and a sharpened one have to look as every other.
 fn has_black() -> bool {
@@ -74,6 +89,10 @@ fn has_grade() -> bool {
 
 fn has_crisp() -> bool {
     [TEXEL_CRISP, SHARP_CRISP, moved::TEXEL_CRISP].iter().all(|code| !code.is_empty())
+}
+
+fn has_deband() -> bool {
+    [TEXEL_DEBAND, SHARP_DEBAND].iter().all(|code| !code.is_empty())
 }
 
 /// `XIAOHU_NATIVE_UI_CRISP=1` (off by default): 4-tap area downsampling of the 4K interface plane when downscaled and linear-light HDR UI compositing
@@ -126,6 +145,30 @@ fn keeps_black() -> bool {
         tracing::info!("the present: the shadow lift leaves black black ({name})");
         true
     })
+}
+
+/// `XIAOHU_NATIVE_DEBAND=1` (off by default): uses separate `DEBAND=1` present shaders (ordinary and sharpened) with static `±1`-step
+/// triangular dither on 8- and 10-bit output, keeping black black and white white (`shaders/screen.hlsl`). Falls back to today's shaders
+/// for `MOVED`, `GRADE`, `UI_CRISP`, `KEEPS_BLACK`, full-float targets, frame-generator inputs, captures, and pre-laid resize fallbacks.
+fn debands() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        const NAME: &str = "XIAOHU_NATIVE_DEBAND";
+        if !xiaohu_native_core::switch::on(NAME) {
+            return false;
+        }
+        if !has_deband() {
+            tracing::warn!("the present: {NAME} does nothing: not all of shaders/screen_*texel_deband.dxil were compiled");
+            return false;
+        }
+        tracing::info!("the present: static per-pixel deband dither active on 8- and 10-bit output ({NAME}=1)");
+        true
+    })
+}
+
+/// Whether `format` is an 8- or 10-bit UNORM output that [`debands`] dithers.
+fn deband_format(format: DXGI_FORMAT) -> bool {
+    matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM)
 }
 
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
@@ -510,6 +553,7 @@ impl State {
                 return Err(why);
             }
             self.unchanged = 0;
+            self.generated.drop_ready();
         }
         if let (Some(chain), Some(inside)) = (&self.chain, self.inside) {
             chain.fills(inside);
@@ -528,8 +572,6 @@ impl State {
             && !crate::mod_api::has_present_subscribers()
             && self.generates(&engines, self.shots.wants(frame))?
         {
-            // (Those are made of the picture: it is to be sharp before.)
-            sharpen::last::takes(false);
             self.shown += 1;
             self.covered += u64::from(over.is_some());
             if slow::more() || super::stages::on() || super::defer::on() {
@@ -551,7 +593,7 @@ impl State {
         if gathers || (intels && each > 0) {
             let texel = if shown == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
             let pixels = u64::from(size[0]) * u64::from(size[1]);
-            self.note_like(super::guard::Like { pixels, texel, over: 0, dlss: gathers });
+            self.note_like(super::guard::Like { pixels, texel, over: 0, ready: 0, dlss: gathers });
         }
         let wants_mod_depth = crate::mod_api::wants_depth();
         let inputs = if gathers || each > 0 || wants_mod_depth { generate::take() } else { None };
@@ -571,11 +613,14 @@ impl State {
             let n = self.air.mark(&self.queue)?;
             self.air.before(&front.queue, n)?;
         }
+        let sheet_which = usize::from(self.front.is_some());
+        let mut sheets_done = [self.air.done(), self.front.as_ref().map_or(0, |f| f.air.done())];
         let (air, queue) = match &mut self.front {
             Some(front) => (&mut front.air, &front.queue),
             None => (&mut self.air, &self.queue),
         };
         let n = air.open(&self.device)?;
+        sheets_done[sheet_which] = air.done();
         let flight = &mut air.all[n];
         let list = flight.list.clone();
         // SAFETY: a plain query.
@@ -622,14 +667,17 @@ impl State {
             if let Some((plain, view)) = &plain {
                 let laid = Laid { under: under(), over: None, moved: None, white: chain.white };
                 target(&list, plain, true);
-                self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid, false)?;
+                let plain_pair = if sheet_which == 1 { (FRONT_PLAIN_PASS_PAIR + n) as u32 } else { pass_pair(n, 0) };
+                // (HUD-less copy fed to Streamline or XeSS frame generation: never dither.)
+                self.pass.skip_dither = true;
+                self.pass.draw(&self.device, &list, plain_pair, *view, canvas, picture_is, shown, &laid, false)?;
                 target(&list, plain, false);
                 flight.keeps.push(Box::new(plain.clone()));
             }
             barrier(&list, buffer, Use::Shown, Use::Target);
-            let alone = !gathers && !intels && !self.generated.on() && !allow_neural && !allow_warp;
-            let texel_for_pixel = canvas.picture == picture_is
-                && matches!(format_of_it, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM);
+            // (A frame without generated ones between others with them is as sharp as those.)
+            let alone = !gathers && !intels && (!self.generated.on() || self.generated.sharpens_last()) && !allow_neural && !allow_warp;
+            let texel_for_pixel = texel_for_pixel(canvas, picture_is, format_of_it);
             // (Without a second picture the interface may be in this one: it is not to be sharpened.)
             self.pass.sharp = sharpen::last::takes(alone && texel_for_pixel && !bright && chain.white <= 0.0 && over.is_some());
             // (Nor while Photo Mode is open: `scene/hud.rs`.)
@@ -640,7 +688,17 @@ impl State {
                 moved: None,
                 white: chain.white,
             };
-            self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid, true)?;
+            let pair = if sheet_which == 1 { (FRONT_PASS_PAIR + n) as u32 } else { pass_pair(n, 1) };
+            // (Skip dither whenever the drawn picture goes on into Streamline/XeSS frame generation or into a capture.)
+            let skip_dither = gathers
+                || (intels && each > 0)
+                || self.shots.bare(frame)
+                || self.shots.wants(frame)
+                || crate::mod_api::picture_filmed()
+                || crate::mod_api::has_present_subscribers()
+                || crate::mod_api::picture_changed();
+            self.pass.skip_dither = skip_dither;
+            self.pass.draw(&self.device, &list, pair, *view, canvas, picture_is, shown, &laid, true)?;
             // (The game's own photo is the game's picture: what of ours lies over it comes after.)
             let bare = if self.shots.bare(frame) {
                 barrier(&list, buffer, Use::Target, Use::CopiedFrom);
@@ -652,7 +710,7 @@ impl State {
                 None
             };
             for pane in &panes {
-                let sheet = Sheet::of(&mut self.sheets, &self.device, pane, air.fence.GetCompletedValue());
+                let sheet = Sheet::of(&mut self.sheets, &self.device, pane, sheets_done, sheet_which);
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white));
                 // (The picture is shown without it, then.)
                 if let Err(why) = laid {
@@ -730,10 +788,11 @@ impl State {
             }
             Err(why) => {
                 crate::mod_api::on_retired(frame, false);
+                self.sheets.iter_mut().filter(|s| s.until[sheet_which] == u64::MAX).for_each(|s| s.until[sheet_which] = air.n);
                 return Err(why);
             }
         }
-        self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = air.n);
+        self.sheets.iter_mut().filter(|s| s.until[sheet_which] == u64::MAX).for_each(|s| s.until[sheet_which] = air.n);
         if let Some((bytes, footprint)) = read {
             let white = chain.white;
             let pending = PendingShot { fence: air.fence.clone(), until: air.n, bytes, size, format: shown, pitch: footprint.RowPitch as usize, white };
@@ -879,10 +938,11 @@ impl State {
         self.settle()?;
         self.let_go();
         // (Numbers of the other queue's.)
-        self.sheets.iter_mut().for_each(|s| s.until = 0);
+        self.sheets.iter_mut().for_each(|s| s.until = [0; 2]);
         self.generated.anew();
         if wanted != self.front.is_some() {
-            self.front = if wanted { Some(Front::new(&self.device)?) } else { None };
+            let rank = if generated::ready_mode() == generated::ReadyMode::Plain { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL } else { D3D12_COMMAND_QUEUE_PRIORITY_HIGH };
+            self.front = if wanted { Some(Front::new(&self.device, rank)?) } else { None };
         }
         reflex::generates(wanted);
         Ok(())
@@ -959,6 +1019,7 @@ enum Use {
     Shown,
     Target,
     CopiedFrom,
+    CopiedInto,
 }
 
 impl Use {
@@ -967,6 +1028,7 @@ impl Use {
             Use::Shown => (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_LAYOUT_PRESENT),
             Use::Target => (D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
             Use::CopiedFrom => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+            Use::CopiedInto => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_DEST),
         }
     }
 }
@@ -1002,6 +1064,40 @@ unsafe fn turn(list: &ID3D12GraphicsCommandList7, buffer: &ID3D12Resource, (sync
     }];
     // SAFETY: the caller's.
     unsafe { list.Barrier(&group) };
+}
+
+/// Copies a finished picture (`source`, at home) into the window's `buffer`, leaving both as they were.
+///
+/// # Safety
+/// An open list; both textures have the same size and format and live until it has run.
+unsafe fn copy_into(list: &ID3D12GraphicsCommandList7, source: &ID3D12Resource, buffer: &ID3D12Resource) {
+    let barrier = |r: &ID3D12Resource, (sync, access, layout): How, (next, wants, then): How| D3D12_TEXTURE_BARRIER {
+        SyncBefore: sync,
+        SyncAfter: next,
+        AccessBefore: access,
+        AccessAfter: wants,
+        LayoutBefore: layout,
+        LayoutAfter: then,
+        // SAFETY: a borrowed pointer the barrier never releases.
+        pResource: unsafe { std::mem::transmute_copy(r) },
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    };
+    let home = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+    let shown = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_PRESENT);
+    let before = [barrier(source, home, Use::CopiedFrom.api()), barrier(buffer, shown, Use::CopiedInto.api())];
+    let after = [barrier(source, Use::CopiedFrom.api(), home), barrier(buffer, Use::CopiedInto.api(), Use::Shown.api())];
+    let group = |b: &[D3D12_TEXTURE_BARRIER; 2]| [D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: 2,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: b.as_ptr() },
+    }];
+    // SAFETY: the caller's.
+    unsafe {
+        list.Barrier(&group(&before));
+        list.CopyResource(buffer, source);
+        list.Barrier(&group(&after));
+    }
 }
 
 /// Records a copy of `buffer`, which is to be copied from, into memory of the processor's.
@@ -1073,17 +1169,22 @@ struct Sheet {
     at: *mut u32,
     texels: usize,
     has: Arc<Pane>,
-    /// The present that read it last ([`Air`]); [`u64::MAX`]: the one that is made now.
-    until: u64,
+    /// The last list of each queue (`[0]` the engine's, `[1]` the window's) that read it; [`u64::MAX`]: the one that is made now.
+    until: [u64; 2],
 }
 
 // SAFETY: `at` is the buffer's own memory, which anybody may write who has the sheet.
 unsafe impl Send for Sheet {}
 
 impl Sheet {
-    /// Where the card finds `pane`; the card is through with every present up to `done`. A sheet has a panel for as long as that is shown; then
-    /// another gets it.
-    fn of(all: &mut Vec<Sheet>, device: &ID3D12Device, pane: &Arc<Pane>, done: u64) -> Result<u64, String> {
+    /// Whether both queues are through with the sheet.
+    fn is_free(until: [u64; 2], done: [u64; 2]) -> bool {
+        until[0] <= done[0] && until[1] <= done[1]
+    }
+
+    /// Where the card finds `pane`; each queue is through up to `done`, and `which` (`0` engine, `1` window) reads it now. A sheet has a panel for as
+    /// long as that is shown; then another gets it.
+    fn of(all: &mut Vec<Sheet>, device: &ID3D12Device, pane: &Arc<Pane>, done: [u64; 2], which: usize) -> Result<u64, String> {
         // (The card reads as many as the size says, whether they are there or not.)
         if pane.texels.len() != pane.size.iter().map(|&n| n as usize).product::<usize>() {
             return Err(format!("{} texels for {:?}", pane.texels.len(), pane.size));
@@ -1092,12 +1193,12 @@ impl Sheet {
             Some(i) => i,
             None => {
                 let texels = pane.texels.len();
-                let free = all.iter().position(|s| s.until <= done && s.texels >= texels);
+                let free = all.iter().position(|s| Self::is_free(s.until, done) && s.texels >= texels);
                 let i = match free {
                     Some(i) => i,
                     None => {
                         // (One that is too small is of no use any more.)
-                        all.retain(|s| s.until > done);
+                        all.retain(|s| !Self::is_free(s.until, done));
                         all.push(Sheet::new(device, texels, pane.clone())?);
                         all.len() - 1
                     }
@@ -1108,7 +1209,7 @@ impl Sheet {
                 i
             }
         };
-        all[i].until = u64::MAX;
+        all[i].until[which] = u64::MAX;
         // SAFETY: a plain question.
         Ok(unsafe { all[i].buffer.GetGPUVirtualAddress() })
     }
@@ -1133,7 +1234,7 @@ impl Sheet {
                 .map_err(err("memory for a panel"))?;
             let buffer = buffer.ok_or("no memory for a panel")?;
             buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at)).map_err(err("memory for a panel"))?;
-            Ok(Sheet { buffer, at: at.cast(), texels, has, until: 0 })
+            Ok(Sheet { buffer, at: at.cast(), texels, has, until: [0; 2] })
         }
     }
 }
@@ -1161,8 +1262,8 @@ struct Front {
 }
 
 impl Front {
-    fn new(device: &ID3D12Device) -> Result<Front, String> {
-        let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
+    fn new(device: &ID3D12Device, priority: D3D12_COMMAND_QUEUE_PRIORITY) -> Result<Front, String> {
+        let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: priority.0, ..Default::default() };
         // SAFETY: a plain creation.
         let queue = unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for the window"))?;
         Ok(Front { queue, air: Air::new(device)? })
@@ -1590,6 +1691,11 @@ impl Chain {
     }
 }
 
+/// Whether the picture is shown as large as it is, in one of the formats that the sharpening in the last draw is made for.
+fn texel_for_pixel(canvas: Canvas, picture: [u32; 2], format: DXGI_FORMAT) -> bool {
+    canvas.picture == picture && matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM)
+}
+
 pub(super) fn on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
@@ -1653,6 +1759,7 @@ fn flags(tears: bool) -> DXGI_SWAP_CHAIN_FLAG {
 // ---------------------------------------------------------------------------
 
 /// A picture of the engine's.
+#[derive(Clone, Copy)]
 struct Part<'a> {
     texture: &'a ID3D12Resource,
     format: DXGI_FORMAT,
@@ -1684,12 +1791,18 @@ struct Pass {
     sharp: f32,
     /// The pipelines for that, by the window's format.
     sharper: Vec<(DXGI_FORMAT, ID3D12PipelineState)>,
+    /// Pipelines for `DEBAND=1` (ordinary `false`, sharpened `true`), created only when [`debands`] is active.
+    deband_made: Vec<((DXGI_FORMAT, bool), ID3D12PipelineState)>,
     /// See [`keeps_black`]. (Before the first draw: the pipelines are made by it.)
     black: bool,
     /// See [`grades_picture`]. (Before the first draw: adds 4 live grading root constants.)
     grade: bool,
     /// See [`ui_crisp`]. (Before the first draw: 4-tap UI downsample and linear HDR UI blend.)
     crisp: bool,
+    /// See [`debands`].
+    deband: bool,
+    /// Skips dither for the next draw alone (frame-generator inputs, captures, and `FG_READY` resize fallbacks).
+    skip_dither: bool,
 }
 
 /// `numbers` at `b0`, a buffer at `t0`, and the views of the heap; `seen`: by which programs.
@@ -1774,7 +1887,7 @@ impl Pass {
         unsafe {
             let heap = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 2 * IN_THE_AIR as u32,
+                NumDescriptors: 2 * PASS_PAIRS as u32,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             };
@@ -1788,9 +1901,12 @@ impl Pass {
                 wanted: Wanted::now,
                 sharp: 0.0,
                 sharper: Vec::new(),
+                deband_made: Vec::new(),
                 black: !grade && !crisp && keeps_black(),
                 grade,
                 crisp,
+                deband: debands(),
+                skip_dither: false,
             })
         }
     }
@@ -1813,6 +1929,17 @@ impl Pass {
         let sharp_ps = if self.grade { SHARP_GRADE } else if self.crisp { SHARP_CRISP } else if self.black { SHARP_BLACK } else { SHARP };
         let made = pipeline(device, &self.signature, format, CORNER, sharp_ps, false)?;
         self.sharper.push((format, made.clone()));
+        Ok(made)
+    }
+
+    /// As [`Self::pipeline`] / [`Self::sharper`] for `DEBAND=1` (ordinary `sharp == false`, sharpened `sharp == true`).
+    fn deband_pipeline(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, sharp: bool) -> Result<ID3D12PipelineState, String> {
+        if let Some((_, p)) = self.deband_made.iter().find(|(of, _)| *of == (format, sharp)) {
+            return Ok(p.clone());
+        }
+        let ps = if sharp { SHARP_DEBAND } else { TEXEL_DEBAND };
+        let made = pipeline(device, &self.signature, format, CORNER, ps, false)?;
+        self.deband_made.push(((format, sharp), made.clone()));
         Ok(made)
     }
 
@@ -1865,10 +1992,28 @@ impl Pass {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
-        let mut pipeline = self.pipeline(device, format, false)?;
+        const TEN_BITS: u32 = 8;
+        let skip_dither = std::mem::take(&mut self.skip_dither);
         let mut sharp = std::mem::take(&mut self.sharp);
+        let use_deband = self.deband
+            && !skip_dither
+            && !self.grade
+            && !self.crisp
+            && !self.black
+            && laid.moved.is_none()
+            && deband_format(format);
+        let mut pipeline = if use_deband {
+            self.deband_pipeline(device, format, false)?
+        } else {
+            self.pipeline(device, format, false)?
+        };
         if sharp > 0.0 {
-            match self.sharper(device, format) {
+            let sharper = if use_deband {
+                self.deband_pipeline(device, format, true)
+            } else {
+                self.sharper(device, format)
+            };
+            match sharper {
                 Ok(sharper) => pipeline = sharper,
                 Err(why) => {
                     // (The frame is shown all the same.)
@@ -1887,7 +2032,7 @@ impl Pass {
                 self.moved.as_mut().map(|pass| pass.pipelines(device, format, black, grade, crisp)).transpose()?
             }
         };
-        let slot = 2 * (n % IN_THE_AIR as u32);
+        let slot = 2 * (n % PASS_PAIRS as u32);
         // SAFETY: the caller's; the slots are this list's alone.
         unsafe {
             let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
@@ -1910,6 +2055,9 @@ impl Pass {
             }
             if let Some(over) = &laid.over {
                 what |= COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 };
+            }
+            if use_deband && format == DXGI_FORMAT_R10G10B10A2_UNORM {
+                what |= TEN_BITS;
             }
             let wanted = (self.wanted)();
             let size = canvas.picture;

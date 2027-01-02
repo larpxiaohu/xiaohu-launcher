@@ -221,7 +221,7 @@ pub(super) unsafe fn install(base: usize) {
     if !FEW_AWAKE.wanted() {
         return;
     }
-    let processors = xiaohu_native_core::processors::usable();
+    let processors = xiaohu_native_core::few::counted();
     let asked = std::env::var(MOST).ok();
     let said = asked.as_deref().and_then(|n| n.trim().parse::<i32>().ok()).filter(|n| (EACH..ALL).contains(n));
     if let (Some(asked), None) = (&asked, said) {

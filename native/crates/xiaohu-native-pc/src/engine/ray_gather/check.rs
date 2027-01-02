@@ -89,7 +89,7 @@ pub(super) extern "system" fn walks(scene: usize, b: usize, c: usize, d: usize) 
     // SAFETY: the look reads what the engine's walk is about to read, on the thread that is about to run it.
     let m = unsafe { Process::new() };
     LOOKS.with_borrow_mut(|looks| {
-        let world = place::world(&m);
+        let world = place::world(&m, f32::INFINITY);
         look_all(&m, &Asked, &world, scene as u64, BLOCK, looks, |_, _, _| {});
         let mut check = Check::new(looks, scene as u64, &world);
         CHECK.set(&raw mut check as usize);

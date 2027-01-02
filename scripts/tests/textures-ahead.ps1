@@ -1021,6 +1021,41 @@ if ([IO.File]::Exists($guiPath)) {
     Say ($pkStart.Extent.Text -match 'if \(-not \$Confirmed\) \{[\s\S]{0,300}\$besideStart -ge 256MB[\s\S]{0,60}''kind''' -and $guiSrcRaw -match 'x:Name="TxKindBox"[^>]+Visibility="Collapsed"' -and $script:TexturesAheadPackedAllGB -ge 0) 'nothing is made anew in the other kind without a question, and the row is hidden by itself'
 }
 
+# True on-disk bytes for prepared textures (orphan part-*.bin, unsealed tails, world, packed; excludes stop, asked.bin, and archives notes kept by --delete)
+$dkDir = Join-Path ([IO.Path]::GetTempPath()) ('tx-disk-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+try {
+    foreach ($sub in '', 'packed', 'world', 'archives') {
+        [void][IO.Directory]::CreateDirectory($(if ($sub) { Join-Path $dkDir $sub } else { $dkDir }))
+    }
+    [IO.File]::WriteAllBytes((Join-Path $dkDir 'part-000.bin'), (New-Object byte[] 4096))
+    [IO.File]::WriteAllBytes((Join-Path $dkDir 'part-001.bin'), (New-Object byte[] 3000))
+    [IO.File]::WriteAllBytes((Join-Path $dkDir 'stop'), (New-Object byte[] 123))
+    [IO.File]::WriteAllBytes((Join-Path $dkDir 'asked.bin'), (New-Object byte[] 256))
+    [IO.File]::WriteAllBytes((Join-Path $dkDir 'packed\part-000.bin'), (New-Object byte[] 1000))
+    [IO.File]::WriteAllBytes((Join-Path $dkDir 'world\part-000.bin'), (New-Object byte[] 2000))
+    [IO.File]::WriteAllBytes((Join-Path $dkDir 'archives\asked-rpf.bin'), (New-Object byte[] 500))
+    $dkLoc = Get-TexturesAheadLocalInfo -Folder $dkDir -DriveFreeBytes { 80GB }
+    Say ($dkLoc.Bytes -eq 7096 -and $dkLoc.Beside -eq 1000 -and $dkLoc.DiskBytes -eq 10096 -and $dkLoc.HasData) 'Get-TexturesAheadLocalInfo counts orphan parts, packed and world in DiskBytes while excluding stop, asked.bin and archives'
+    Say ((Get-TexturesAheadShownBytes -StateBytes 4096 -LocalInfo $dkLoc) -eq 10096 -and (Get-TexturesAheadShownBytes -StateBytes 0 -LocalInfo $dkLoc) -eq 10096 -and (Get-TexturesAheadShownBytes -StateBytes 20000 -LocalInfo $dkLoc) -eq 20000 -and (Get-TexturesAheadShownBytes -StateBytes 4096 -LocalInfo @{ Bytes = 2000; Beside = 3000 }) -eq 5000 -and (Get-TexturesAheadShownBytes -StateBytes 4096 -LocalInfo $null) -eq 4096) 'Get-TexturesAheadShownBytes never under-reports actual on-disk bytes behind sealed index totals'
+    [IO.Directory]::Delete($dkDir, $true)
+    [void][IO.Directory]::CreateDirectory((Join-Path $dkDir 'world'))
+    [IO.File]::WriteAllBytes((Join-Path $dkDir 'world\part-000.bin'), (New-Object byte[] 2000))
+    $dkWorldOnly = Get-TexturesAheadLocalInfo -Folder $dkDir -DriveFreeBytes { 80GB }
+    Say ($dkWorldOnly.Bytes -eq 0 -and $dkWorldOnly.DiskBytes -eq 2000 -and $dkWorldOnly.HasData) 'Get-TexturesAheadLocalInfo sets HasData when only world subfolder files exist'
+    [IO.Directory]::Delete($dkDir, $true)
+    [void][IO.Directory]::CreateDirectory((Join-Path $dkDir 'archives'))
+    [IO.File]::WriteAllBytes((Join-Path $dkDir 'asked.bin'), (New-Object byte[] 256))
+    [IO.File]::WriteAllBytes((Join-Path $dkDir 'archives\asked-rpf.bin'), (New-Object byte[] 500))
+    $dkNotesOnly = Get-TexturesAheadLocalInfo -Folder $dkDir -DriveFreeBytes { 80GB }
+    Say ($dkNotesOnly.Bytes -eq 0 -and $dkNotesOnly.DiskBytes -eq 0 -and -not $dkNotesOnly.HasData) 'Get-TexturesAheadLocalInfo keeps HasData false when only notes preserved by --delete remain'
+} finally {
+    try { if ([IO.Directory]::Exists($dkDir)) { [IO.Directory]::Delete($dkDir, $true) } } catch { }
+}
+if ([IO.File]::Exists($guiPath)) {
+    $showTxDiskAst = $guiAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-TexturesAhead' }, $true)
+    Say ($showTxDiskAst.Extent.Text -match 'Get-TexturesAheadShownBytes' -and $showTxDiskAst.Extent.Text -match '\$local\.HasData') 'Show-TexturesAhead displays true on-disk size via Get-TexturesAheadShownBytes and keeps Delete enabled for orphan data'
+}
+
 if ($bad -gt 0) { Write-Host "$bad FAILED"; exit 1 }
 Write-Host "textures-ahead: all ok (PowerShell $($PSVersionTable.PSVersion))"
 exit 0

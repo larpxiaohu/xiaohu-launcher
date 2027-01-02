@@ -266,6 +266,10 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
 }
 
 #include "light_nearby.hlsli"
+// With XIAOHU_NATIVE_YOUNG_LIGHT: a program that stands in for this one (`render/young_light.rs`). The pack's is made without.
+#ifdef XIAOHU_NATIVE_YOUNG_LIGHT
+#include "light_young.hlsli"
+#endif
 
 [WaveSize(32)]
 [numthreads(8, 4, 1)]
@@ -358,6 +362,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
         mad(cam24.y, ndc.x, mad(cam24.z, ndc.y, cam24.w)),
         mad(cam40.x, ndc.x, mad(cam40.y, ndc.y, cam40.z)));
     float3 pos = rayDir * linearZ;
+#ifdef XIAOHU_NATIVE_YOUNG_LIGHT
+    // What the way to a point is more by, one further to the right and one further down.
+    const float3 rayRight = (2.0f * screenParams.z) * float3(cam8.z, cam24.y, cam40.x);
+    const float3 rayDown = (-2.0f * screenParams.w) * float3(cam8.w, cam24.z, cam40.y);
+#endif
 
     // This frame's light of the point, and what its gathering says of it: its own, or that of the four beside it.
     const bool leftOut = HALVES && ((pix.x + pix.y) & 1u) != 0u;
@@ -587,12 +596,30 @@ void main(uint3 dtid : SV_DispatchThreadID)
             // Perceptually compressed HDR temporal blend for diffuse GI.
             float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
             float3 curComp  = select(curDiff  > 1.0f, sqrt(curDiff),  curDiff);
+#ifdef XIAOHU_NATIVE_YOUNG_LIGHT
+            [branch]
+            if (surfaceClass != LEAVES && lightFrames <= YOUNG)
+            {
+                curComp = light_young(int2(pix), leftOut ? int2(1, 0) : int2(0, 0), int2(maxCoord), someTilesOut, surfaceClass, N, pos, linearZ, rayDir, rayRight,
+                    rayDown, cam8.xy, curComp, expCur.x, lightFrames, true);
+            }
+#endif
             float3 blended  = lerp(curComp, prevComp, lightFactor);
             diffOut = select(blended > 1.0f, blended * blended, blended);
         }
     }
     if ((enableReproj != 0u) & !lightFound)
     {
+#ifdef XIAOHU_NATIVE_YOUNG_LIGHT
+        // (What came into the picture at its edge takes the nine: in a turn that is a great deal, and nobody looks there.)
+        [branch]
+        if (surfaceClass != LEAVES)
+        {
+            diffOut = light_released(light_young(int2(pix), leftOut ? int2(1, 0) : int2(0, 0), int2(maxCoord), someTilesOut, surfaceClass, N, pos, linearZ, rayDir,
+                rayRight, rayDown, cam8.xy, light_pressed(curDiff), expCur.x, 1, reprojInBounds));
+        }
+        else
+#endif
         diffOut = light_released(light_round(int2(pix), leftOut ? int2(1, 0) : int2(0, 0), int2(maxCoord), surfaceClass, linearZ, cam8.xy, light_pressed(curDiff), expCur.x));
     }
 

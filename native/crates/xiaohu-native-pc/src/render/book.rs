@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Release};
 
 /// So many places has a book, as a power of two: some three times the programs of a whole frame, for each has one place alone.
 const BITS: u32 = 12;
+/// Sets in [`KeyBook`] as a power of two (2-way LRU: 2,048 graphics pipeline keys per graphics recorder, 128 KiB).
+const KEY_BITS: u32 = 10;
 /// Bytes of a line of the processor's cache.
 const LINE: usize = 64;
 
@@ -218,6 +220,124 @@ impl<P> Book<P> {
     }
 }
 
+/// Folds the 32-byte graphics pipeline lookup key into a [`KeyBook`] set index.
+#[inline]
+fn key_place(key: &[u64; 4]) -> usize {
+    const M1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const M2: u64 = 0x1319_8a2e_0370_7345;
+    let a = u128::from(key[0] ^ key[2]) * u128::from(M1);
+    let b = u128::from(key[1] ^ key[3]) * u128::from(M2);
+    let h = (a as u64 ^ (a >> 64) as u64) ^ (b as u64 ^ (b >> 64) as u64);
+    (h.wrapping_mul(M1) >> (u64::BITS - KEY_BITS)) as usize
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KeyEntry {
+    key: [u64; 4],
+    /// Engine pipeline record (`object`, 0 when empty) and its finalized API object (`object + 0x38`).
+    object: usize,
+    pso: usize,
+}
+
+/// One 2-way LRU set of [`KeyBook`]: `way0` and `victim` share cache line 0; `way1` sits cleanly on cache line 1.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Default)]
+struct KeySet {
+    way0: KeyEntry,
+    victim: u8,
+    _pad: [u8; 15],
+    way1: KeyEntry,
+}
+
+const _: () = assert!(size_of::<KeySet>() == 2 * LINE);
+const _: () = assert!(std::mem::offset_of!(KeySet, way1) == LINE);
+
+/// Graphics pipeline records cached per recorder by their 32-byte engine lookup key (`XIAOHU_NATIVE_PC_PIPELINE_KEYS`),
+/// bypassing the title's globally locked hash-table lookup (`+0xB5_A5D0`) on repeated keys.
+pub(super) struct KeyBook {
+    described: u64,
+    sets: Box<[KeySet]>,
+    held: usize,
+}
+
+impl KeyBook {
+    pub(super) fn new() -> KeyBook {
+        KeyBook { described: described(), sets: vec![KeySet::default(); 1 << KEY_BITS].into(), held: 0 }
+    }
+
+    /// Clears all cached keys whenever the engine has created or freed a pipeline ([`described`]).
+    #[inline]
+    pub(super) fn stands(&mut self, now: u64) -> bool {
+        if self.described == now {
+            return true;
+        }
+        self.described = now;
+        self.forgets();
+        false
+    }
+
+    #[cold]
+    fn forgets(&mut self) {
+        if self.held != 0 {
+            self.held = 0;
+            self.sets.iter_mut().for_each(|set| {
+                set.way0.object = 0;
+                set.way1.object = 0;
+                set.victim = 0;
+            });
+        }
+    }
+
+    /// Returns `(object, pso)` for `key` if present.
+    #[inline]
+    pub(super) fn get(&mut self, key: &[u64; 4]) -> Option<(usize, usize)> {
+        let set = &mut self.sets[key_place(key)];
+        if set.way0.object != 0 && set.way0.key == *key {
+            if set.victim != 1 {
+                set.victim = 1;
+            }
+            return Some((set.way0.object, set.way0.pso));
+        }
+        if set.way1.object != 0 && set.way1.key == *key {
+            if set.victim != 0 {
+                set.victim = 0;
+            }
+            return Some((set.way1.object, set.way1.pso));
+        }
+        None
+    }
+
+    /// Inserts a finalized `(object, pso)` pair for `key`.
+    #[inline]
+    pub(super) fn put(&mut self, key: [u64; 4], object: usize, pso: usize) {
+        if object == 0 || pso == 0 {
+            return;
+        }
+        let set = &mut self.sets[key_place(&key)];
+        if set.way0.object == 0 || set.way0.key == key {
+            self.held += usize::from(set.way0.object == 0);
+            set.way0 = KeyEntry { key, object, pso };
+            set.victim = 1;
+        } else if set.way1.object == 0 || set.way1.key == key {
+            self.held += usize::from(set.way1.object == 0);
+            set.way1 = KeyEntry { key, object, pso };
+            set.victim = 0;
+        } else if set.victim == 0 {
+            set.way0 = KeyEntry { key, object, pso };
+            set.victim = 1;
+        } else {
+            set.way1 = KeyEntry { key, object, pso };
+            set.victim = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn holds(&self) -> usize {
+        self.held
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -303,5 +423,53 @@ mod tests {
         let before = described();
         one_more();
         assert!(described() > before);
+    }
+
+    #[test]
+    fn key_book_caches_evicts_lru_and_invalidates_on_described() {
+        let mut kb = KeyBook::new();
+        let epoch = kb.described;
+        assert!(kb.stands(epoch));
+        // Null record or null PSO must never be cached; zero key with non-zero pair is allowed.
+        kb.put([0; 4], 0, 0x10);
+        kb.put([0; 4], 0x20, 0);
+        assert_eq!((kb.holds(), kb.get(&[0; 4])), (0, None));
+        kb.put([0; 4], 0x20, 0x10);
+        assert_eq!((kb.holds(), kb.get(&[0; 4])), (1, Some((0x20, 0x10))));
+        // Updating an existing key in place does not double-count `holds`.
+        kb.put([0; 4], 0x24, 0x14);
+        assert_eq!((kb.holds(), kb.get(&[0; 4])), (1, Some((0x24, 0x14))));
+
+        // Find three distinct keys mapping to the same 2-way set and verify LRU eviction.
+        let k0 = [0x1000_0000u64, 0, 0x0004_0102_0003_0001, 0x0000_0000_0000_001c];
+        let target = key_place(&k0);
+        let mut colliding = (1u64..).map(|n| [k0[0] + n * 256, k0[1], k0[2], k0[3]]).filter(|k| key_place(k) == target);
+        let (k1, k2) = (colliding.next().unwrap(), colliding.next().unwrap());
+        kb.put(k0, 0x100, 0x101);
+        kb.put(k1, 0x200, 0x201);
+        // Touch k0 so k1 becomes the LRU victim; inserting k2 must evict k1 and keep k0.
+        assert_eq!(kb.get(&k0), Some((0x100, 0x101)));
+        kb.put(k2, 0x300, 0x301);
+        assert_eq!((kb.get(&k0), kb.get(&k1), kb.get(&k2)), (Some((0x100, 0x101)), None, Some((0x300, 0x301))));
+
+        // Pipeline description epoch change invalidates all cached keys.
+        assert!(kb.stands(epoch) && kb.holds() > 0);
+        assert!(!kb.stands(epoch + 1) && kb.holds() == 0);
+        assert_eq!((kb.get(&k0), kb.get(&k2), kb.get(&[0; 4])), (None, None, None));
+    }
+
+    #[test]
+    fn key_place_spreads_keys_varying_in_each_word() {
+        let count = 1usize << KEY_BITS;
+        for word in 0..4 {
+            let mut seen = vec![false; count];
+            for i in 0..count as u64 {
+                let mut k: [u64; 4] = [0x1_6800_0000, 0x2_4000_0000, 0x0004_0102_0003_0001, 0x001c_0000_0000_001c];
+                k[word] = k[word].wrapping_add(i.wrapping_mul(if word < 2 { 256 } else { 1 }));
+                seen[key_place(&k)] = true;
+            }
+            let used = seen.into_iter().filter(|&b| b).count();
+            assert!(used > count / 2, "word {word}: only {used}/{count} sets reached");
+        }
     }
 }

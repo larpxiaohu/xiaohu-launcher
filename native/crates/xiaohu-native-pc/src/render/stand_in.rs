@@ -4,7 +4,7 @@
 //! Which registers those are, the pack's maker chooses. A program here says which it was written for ([`Wants`]); that is compared with the plan of the
 //! pipeline it stands in for before it is made, and with any other it is not made ([`fits`]). It is made on a thread of its own when the first list asks.
 use std::sync::atomic::{AtomicBool, Ordering::*};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -38,6 +38,12 @@ pub(super) fn fits(plan: &Plan, wants: &Wants) -> Result<(), String> {
     same("its raw buffers", stage.raw_srvs.iter().map(|s| (s.slot, s.entry)).collect(), wants.raw)?;
     same("what it reads", views(&stage.srvs), wants.read)?;
     same("what it writes", views(&stage.uavs), wants.written)?;
+    if !stage.root_cbvs.is_empty() || !stage.root_srvs.is_empty() || !stage.root_uavs.is_empty() {
+        return Err("it has root descriptors the stand-in was not written for".into());
+    }
+    if !stage.structures.is_empty() || stage.pool.is_some() || !stage.samplers.is_empty() {
+        return Err("it has structures or sampler tables the stand-in was not written for".into());
+    }
     let word = |at: u32, is: &dyn Fn(&Source) -> bool| stage.words.as_ref().is_some_and(|words| words.from.iter().any(|(n, from)| *n == at && is(from)));
     if !word(wants.shifts, &|from| *from == Source::RawShifts) {
         return Err(format!("its word {} is not where its raw buffers begin", wants.shifts));
@@ -48,15 +54,25 @@ pub(super) fn fits(plan: &Plan, wants: &Wants) -> Result<(), String> {
     Ok(())
 }
 
+struct Ready {
+    state: ID3D12PipelineState,
+    /// Serializes the first `SetPipelineState` across recording threads (as `pipelines.rs` `Made::set`).
+    used: OnceLock<()>,
+}
+
 enum Twin {
     No,
     /// For the root signature at this address one is being made, or cannot be.
     Not(usize),
     /// (The signature is held, so that no other can have its address.)
-    Made(ID3D12RootSignature, ID3D12PipelineState),
+    Made(ID3D12RootSignature, Arc<Ready>),
 }
 
-struct Held(Twin);
+struct Held {
+    now: Twin,
+    /// Retired states stay alive so in-flight GPU command lists never reference a dropped PSO.
+    retired: Vec<(ID3D12RootSignature, Arc<Ready>)>,
+}
 // SAFETY: D3D12's objects are free-threaded.
 unsafe impl Send for Held {}
 
@@ -77,7 +93,7 @@ pub(super) struct StandIn {
 
 impl StandIn {
     pub(super) const fn new(what: &'static str, program: &'static [u8], wants: Wants) -> StandIn {
-        StandIn { what, program, wants, twin: Mutex::new(Held(Twin::No)), there: AtomicBool::new(false), refused: AtomicBool::new(false) }
+        StandIn { what, program, wants, twin: Mutex::new(Held { now: Twin::No, retired: Vec::new() }), there: AtomicBool::new(false), refused: AtomicBool::new(false) }
     }
 
     /// Whether it was written for a pipeline with this plan.
@@ -103,18 +119,20 @@ impl StandIn {
         }
     }
 
-    /// Ours for the pipeline `made`, if it is there. Who asks first has it made.
-    pub(super) fn of(&'static self, device: &ID3D12Device, made: &Made) -> Option<ID3D12PipelineState> {
+    fn ready(&'static self, device: &ID3D12Device, made: &Made) -> Option<Arc<Ready>> {
         let signature = made.signature.as_ref()?;
         let at = signature.as_raw() as usize;
         let mut twin = self.twin.lock().unwrap_or_else(PoisonError::into_inner);
-        match &twin.0 {
-            Twin::Made(of, state) if of.as_raw() as usize == at => return Some(state.clone()),
+        match &twin.now {
+            Twin::Made(of, ready) if of.as_raw() as usize == at => return Some(Arc::clone(ready)),
             Twin::Not(of) if *of == at => return None,
             _ => {}
         }
         self.there.store(false, Release);
-        twin.0 = Twin::Not(at);
+        let prev = std::mem::replace(&mut twin.now, Twin::Not(at));
+        if let Twin::Made(of, ready) = prev {
+            twin.retired.push((of, ready));
+        }
         if let Err(why) = fits(&made.plan, &self.wants) {
             self.refuse(&why);
             return None;
@@ -124,6 +142,30 @@ impl StandIn {
             self.refuse(&format!("no thread to make it: {e}"));
         }
         None
+    }
+
+    /// Ours for the pipeline `made`, if it is there. Who asks first has it made.
+    pub(super) fn of(&'static self, device: &ID3D12Device, made: &Made) -> Option<ID3D12PipelineState> {
+        self.ready(device, made).map(|ready| ready.state.clone())
+    }
+
+    /// Sets ours in `list`, serializing the first `SetPipelineState` across recording threads.
+    ///
+    /// # Safety
+    /// `list` is open with `made`'s root signature bound.
+    pub(super) unsafe fn set(&'static self, device: &ID3D12Device, made: &Made, list: &ID3D12GraphicsCommandList) -> bool {
+        let Some(ready) = self.ready(device, made) else { return false };
+        let mut first = false;
+        ready.used.get_or_init(|| {
+            first = true;
+            // SAFETY: caller's contract; `ready` is kept alive in `self.twin`.
+            unsafe { list.SetPipelineState(&ready.state) };
+        });
+        if !first {
+            // SAFETY: as above.
+            unsafe { list.SetPipelineState(&ready.state) };
+        }
+        true
     }
 }
 
@@ -142,7 +184,12 @@ fn make(order: Order) {
     };
     match made {
         Ok(state) => {
-            of.twin.lock().unwrap_or_else(PoisonError::into_inner).0 = Twin::Made(signature, state);
+            let ready = Arc::new(Ready { state, used: OnceLock::new() });
+            let mut twin = of.twin.lock().unwrap_or_else(PoisonError::into_inner);
+            let prev = std::mem::replace(&mut twin.now, Twin::Made(signature, ready));
+            if let Twin::Made(old_sig, old_ready) = prev {
+                twin.retired.push((old_sig, old_ready));
+            }
             of.there.store(true, Release);
             tracing::info!("{}: our program is there", of.what);
         }

@@ -54,7 +54,7 @@ extern "system" fn level(distance: f32, thresholds: *const f32, count: u32, scal
 /// (Found by aqu1nex, Nerr and sov87: NOTICE#04, NOTICE#25; GPL-3.0.)
 mod reflections {
     pub(super) const TABLE: usize = 0x06B4_D760;
-    const QUALITY: usize = 0x100;
+    pub(super) const QUALITY: usize = 0x100;
     pub(super) const KINDS: [usize; 3] = [0x80, 0x90, 0xA0];
     pub(super) const MIDDLE: usize = TABLE + QUALITY;
     pub(super) const FINEST: usize = TABLE + 3 * QUALITY;
@@ -121,8 +121,15 @@ unsafe fn cells(base: usize) -> Result<(), String> {
 /// 2960x1664 and 129,600 at 3840x2160. The rays of all past 65,536 went to the first ones again, and the lower part of the picture had no light but
 /// that of lamps: from row 1417 of 1664, from row 1092 of 2160. So there they are 16 pixels apart ([`probes::apart`]): the size of the tiles the
 /// engine looks for a probe's place in, and at 3840x2160 as many to the picture as at 1920x1080.
+///
+/// **Closer probes at medium and high** (the part `probes_16`, `XIAOHU_NATIVE_GI_PROBES_16=1`; off by itself until pictures and the card's clock have spoken).
+/// Players praise what the finest quality does to shade: under cars, at furniture, in corners. What does it is its probes, 8 pixels apart and not 32; high has
+/// the very same ones as medium and differs in reflections alone. But the finest has four times the places medium has. So here medium and high have them 16
+/// pixels apart, one at a place and not up to four behind one another: as many places as before, four times as close. More rays go out, for more of the places
+/// are in use. It counts from the next time the engine lays its buffers out (a start, another size of the picture, another quality).
 mod probes {
     use super::*;
+    use crate::engine::parts::PROBES_16;
 
     pub(super) const LIMIT_READ: usize = 0x01EE_803F;
     // mov r15d, [rip + ..]
@@ -137,6 +144,10 @@ mod probes {
     /// The finest quality's own numbers: how many pixels apart the probes are, and how many lie at one place, one behind the other.
     pub(super) const HOW_FAR: usize = reflections::FINEST;
     pub(super) const OWN: [u32; 2] = [8, 1];
+    /// The same of medium and of high, as the engine has them and with [`PROBES_16`].
+    pub(super) const MIDDLES: [usize; 2] = [reflections::MIDDLE, reflections::MIDDLE + reflections::QUALITY];
+    pub(super) const THEIRS: [u32; 2] = [32, 4];
+    pub(super) const CLOSER: [u32; 2] = [16, 1];
     /// So many can be told apart.
     const MOST: u64 = 1 << 16;
 
@@ -150,6 +161,11 @@ mod probes {
         [own, 16, 32].into_iter().find(|&by| by >= own && all(by) <= MOST).unwrap_or(32)
     }
 
+    /// What medium and high get for a picture with these sides. (Where a ray could not name all of the closer ones they stay as they are.)
+    pub(super) fn middle(closer: bool, sides: [u32; 2]) -> [u32; 2] {
+        if closer && apart(CLOSER, sides) == CLOSER[0] { CLOSER } else { THEIRS }
+    }
+
     extern "system" fn made(reset: usize) {
         let base = BASE.load(Acquire);
         // SAFETY: the engine's functions with the pointer it gave, as it calls them itself first thing; its own number, on a page it writes to, which
@@ -161,6 +177,16 @@ mod probes {
         let by = apart(OWN, sides);
         if far.swap(by, Relaxed) != by {
             tracing::info!("the engine: at the finest quality the light's probes are {by} pixels apart now, for a picture of {} by {}", sides[0], sides[1]);
+        }
+        if PROBES_16.is_in_place() {
+            let now = middle(PROBES_16.works(), sides);
+            for row in MIDDLES {
+                for (n, value) in now.into_iter().enumerate() {
+                    // SAFETY: as above; `install` has found the engine's own numbers there.
+                    unsafe { &*((base + row + n * 4) as *const AtomicU32) }.store(value, Relaxed);
+                }
+            }
+            tracing::info!("the engine: at medium and high the light's probes are {} pixels apart, {} at a place, for a picture of {} by {}", now[0], now[1], sides[0], sides[1]);
         }
         // SAFETY: the function whose place this took, with its own argument.
         unsafe { std::mem::transmute::<usize, extern "system" fn(usize)>(ENGINES.load(Acquire))(reset) }
@@ -178,7 +204,17 @@ mod probes {
                 return Err(format!("the engine: {WHAT} at +{HOW_FAR:#x} is another: {there:?}"));
             }
             BASE.store(base, Release);
-            super::super::before(base, &SETUP, made as *const () as usize, &ENGINES, WHAT)
+            super::super::before(base, &SETUP, made as *const () as usize, &ENGINES, WHAT)?;
+            if PROBES_16.wanted() {
+                if !crate::render::finds_with_rays() {
+                    PROBES_16.is_not("ray tracing is off, and there our own estimate writes over this light");
+                } else if MIDDLES.iter().any(|&row| ((base + row) as *const [u32; 2]).read_unaligned() != THEIRS) {
+                    PROBES_16.is_not("the engine's own numbers for medium and high are others");
+                } else {
+                    PROBES_16.is_there("at medium and high the light's probes are 16 pixels apart, one at a place");
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -430,6 +466,21 @@ mod tests {
         image[row(3, 0x90)] ^= 1;
         // SAFETY: as above.
         assert!(unsafe { reflections(base) }.is_err());
+    }
+
+    #[test]
+    fn closer_probes_need_no_more_places_than_the_engine_has() {
+        use probes::*;
+        let places = |[by, deep]: [u32; 2], sides: [u32; 2]| sides.iter().map(|side| side.div_ceil(by)).product::<u32>() * deep;
+        for sides in [[1112, 624], [1280, 720], [1488, 832], [1704, 960], [2560, 1440], [3840, 2160]] {
+            assert_eq!((middle(true, sides), middle(false, sides)), (CLOSER, THEIRS), "{sides:?}");
+            assert!(places(CLOSER, sides) <= places(THEIRS, sides), "{sides:?}");
+        }
+        // A ray names its probe with 16 bits.
+        assert_eq!(middle(true, [7680, 4320]), THEIRS);
+        // The rows of the two in the middle: between the coarsest and the finest.
+        assert_eq!(MIDDLES, [reflections::TABLE + 0x100, reflections::TABLE + 0x200]);
+        assert_eq!(HOW_FAR, reflections::TABLE + 0x300);
     }
 
     #[test]

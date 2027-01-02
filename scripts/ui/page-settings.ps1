@@ -987,12 +987,17 @@ function Test-NuSettingsSixtyRays([switch]$Shut) {
     return [bool](-not $Shut -or $x.Here.Plan.Radeon)
 }
 
+# What stands beside 3x and more of frame generation (Get-FgManySaid); '' for every other row and choice.
+function Get-NuSettingsMany($Item) { if ($Item -and $Item.PSObject.Properties['Many']) { return [string]$Item.Many }; return '' }
+
 # The word under a row on what the program makes of it: what "60 fps" does to it, else today's own (Get-NativeRowNote)
 # where it has one.
 function Get-NuSettingsNote($Rec) {
     if ($Rec.Kind -ne 'row') { return '' }
+    $many = Get-NuSettingsMany $Rec.Item
     $sixty = Get-NuSettingsSixtyRow ([string]$Rec.Id)
-    if ($sixty) { return $sixty }
+    if ($sixty) { return "$sixty $many".Trim() }
+    if ($many) { return $many }
     if ($Rec.Verdict -eq 'B') { return (Get-NuSettingsWord $(if ($Rec.How -eq 'always') { 'set.always' } else { 'set.byitself' })) }
     if ($Rec.Verdict -ne 'G') { return '' }
     $table = $script:NuSettingsState.Table
@@ -1007,6 +1012,8 @@ function Set-NuSettingsNote($Text, $Rec, [bool]$Open = $true) {
     $say = [string](Get-NuSettingsNote $Rec)
     if (-not $Open -and $say -ceq (Get-NuSettingsWord 'set.byitself')) { $say = '' }
     if ($Text.Text -cne $say) { $Text.Text = $say }
+    # (Two sentences that are to be read, also folded up.)
+    $Text.TextWrapping = if ($Open -or (Get-NuSettingsMany $Rec.Item)) { 'Wrap' } else { 'NoWrap' }
     $want = if ($say) { 'Visible' } else { 'Collapsed' }
     if ("$($Text.Visibility)" -ne $want) { $Text.Visibility = $want }
 }
@@ -1371,7 +1378,7 @@ function Update-NuSettings {
     $places = if ($f.Places) { $f.Places } elseif (Test-NuSettingsFn 'Get-NuPlaces') { Get-NuPlaces } else { $null }
     $placesStamp = if ($places) { "$($places.Shaders.Line)/$($places.Shaders.CanChange)/$($places.World.Line)/$($places.World.CanChange)" } else { '' }
     $xStamp = if ($x) { "$($x.State)/$($x.Button)/$([bool]$st.Xess)" } else { "-/$([bool]$st.Xess)" }
-    $stamp = "$($script:NuLang)|$($script:NuSmall)|$($st.View)|$($f.Ready)|$($f.ReadOnly)|$($f.Wish)|$($f.CanWish)|$($f.RaysOn)|$($f.FgOn)|$($f.Pad)|$($f.Drive)|$($f.Folder)|$($f.Found)|$($f.Before)|$placesStamp|$xStamp|$modelStamp"
+    $stamp = "$($script:NuLang)|$($script:NuSmall)|$($st.View)|$($f.Ready)|$($f.ReadOnly)|$($f.Wish)|$($f.CanWish)|$($f.RaysOn)|$($f.FgOn)|$(Get-NuSettingsMany $f.Fg)|$($f.Pad)|$($f.Drive)|$($f.Folder)|$($f.Found)|$($f.Before)|$placesStamp|$xStamp|$modelStamp"
     if ($stamp -ne $st.Shown) {
         $st.Shown = $stamp
         $st.Painted = [int]$st.Painted + 1
@@ -1388,6 +1395,8 @@ function Update-NuSettings {
             # The two switches.
             # (While "60 fps" keeps the rays off the switch shows off, whatever the file says, and the line under it says why.)
             $nu.NuSettingsRaysLine.Text = if ($sixtyRays) { $sixtyRays } else { Get-NuText 'set.row.rays.line' }
+            $many = if ($f.FgOn) { Get-NuSettingsMany $f.Fg } else { '' }
+            $nu.NuSettingsFgLine.Text = if ($many) { $many } else { Get-NuText 'set.row.fg.line' }
             foreach ($pair in @(@('Rays', $f.Rays, ($f.RaysOn -and -not $sixtyOff)), @('Fg', $f.Fg, $f.FgOn))) {
                 $sw = $nu["NuSettings$($pair[0])Switch"]
                 $sw.IsChecked = [bool]$pair[2]
@@ -1453,7 +1462,8 @@ function Get-NuSettingsShots {
         @{ Name = 'rows'; Set = { $script:NuSettingsState.Open = @{}; Set-NuSettingsDrawn; Show-NuSettingsView 'rows' } },
         @{ Name = 'advanced'; Set = { Set-NuSettingsDrawn; Show-NuSettingsView 'all' '' 'top' } },
         @{ Name = 'advanced-open'; Set = { Set-NuSettingsDrawn; Show-NuSettingsView 'all' '' 'top'; foreach ($r in @($script:NuSettingsState.Rows | Select-Object -First 1)) { Set-NuSettingsOpen $r $true } } },
-        @{ Name = 'advanced-search'; Set = { $script:NuSettingsState.Open = @{}; Set-NuSettingsDrawn; Show-NuSettingsView 'all' 'scale' '' } }
+        @{ Name = 'advanced-search'; Set = { $script:NuSettingsState.Open = @{}; Set-NuSettingsDrawn; Show-NuSettingsView 'all' 'scale' '' } },
+        @{ Name = 'advanced-frames'; Set = { $script:NuSettingsState.Open = @{}; Set-NuSettingsDrawn; Show-NuSettingsView 'all' 'frame gen' '' } }
     )
 }
 
@@ -1582,7 +1592,15 @@ function Test-NuSettings([scriptblock]$check) {
             function Invoke-F1SettingChange($Item, [string]$ChoiceId) { $sxTold.Changes += "$($Item.Id)=$ChoiceId" }
             $wasId = [string]$byId['ray_tracing'].CurrentId
             $byId['ray_tracing'].CurrentId = 'on'
-            $see = { param($X) $st.Facts = & $facts $true; $st.Facts.RaysOn = $true; $st.Facts.Sixty = $X; $st.Dirty = $true; Update-NuSettings; "$([bool]$nu.NuSettingsRaysSwitch.IsChecked)/$($nu.NuSettingsRaysSwitch.IsEnabled)/$(if ($nu.NuSettingsRaysLine.Text -ceq (Get-NuText 'set.row.rays.line')) { 'plain' } else { $nu.NuSettingsRaysLine.Text })" }
+            # 3x and more of frame generation: said on the first page and beside the row of Advanced, all of it also folded up; nothing at 2x.
+        $fmSee = foreach ($say in 'They can come unevenly. Choose 2x.', '') {
+            $fmIt = (@($model.AllItems | Where-Object { $_.Id -eq 'frame_generation' })[0]) | Select-Object -Property *; $fmIt | Add-Member -NotePropertyName Many -NotePropertyValue $say -Force
+            $st.Facts = & $facts $true; $st.Facts.Fg = $fmIt; $st.Facts.FgOn = $true; $st.Dirty = $true; Update-NuSettings
+            $fmText = New-NuSettingsText '' 'NuMuted'; Set-NuSettingsNote $fmText @{ Kind = 'row'; Id = 'frame_generation'; Item = $fmIt; Verdict = 'S' } $false
+            "$($nu.NuSettingsFgLine.Text -ceq $(if ($say) { $say } else { Get-NuText 'set.row.fg.line' }))/$($fmText.Text -ceq $say)/$($fmText.TextWrapping)/$($fmText.Visibility)"
+        }
+        & $check (($fmSee -join ' ') -ceq 'True/True/Wrap/Visible True/True/NoWrap/Collapsed') "page Settings: beside 3x and more of frame generation stands what it is like, at 2x nothing ($($fmSee -join ' '))"
+        $see = { param($X) $st.Facts = & $facts $true; $st.Facts.RaysOn = $true; $st.Facts.Sixty = $X; $st.Dirty = $true; Update-NuSettings; "$([bool]$nu.NuSettingsRaysSwitch.IsChecked)/$($nu.NuSettingsRaysSwitch.IsEnabled)/$(if ($nu.NuSettingsRaysLine.Text -ceq (Get-NuText 'set.row.rays.line')) { 'plain' } else { $nu.NuSettingsRaysLine.Text })" }
             try {
                 $sxSaid = @((& $see $null), (& $see (& $plan $false @() $false)), (& $see (& $plan $true @() $true)), (& $see (& $plan $true @('rays') $false)), (& $see (& $plan $true @() $false)))
                 $nu.NuSettingsRaysSwitch.IsChecked = $true; & $click $nu.NuSettingsRaysSwitch
@@ -1725,6 +1743,27 @@ function Test-NuSettingsSaves([scriptblock]$check) {
         $read = New-F1SettingsModel $script:F1Schema (Read-SettingsFile $path) (Read-LocaleCatalog $repo 'en') @{} -Engine "$($script:Engine)"
         $lost = @($want.Keys | Where-Object { [string]$read.ItemsById[$_].CurrentId -ine $want[$_] } | ForEach-Object { "$_ is $($read.ItemsById[$_].CurrentId), not $($want[$_])" })
         & $check ($a -and $b -and $c -and $d -and $e -and $want.Count -eq 4 -and -not $lost.Count) "page Settings: two sliders, a switch, a list and the first slider again, changed one after another, are all in the file ($($log -join '; ')$(if ($lost.Count) { '; LOST: ' + ($lost -join ', ') }))"
+        # One answer for one press: with it and without it a change writes the same files and says the same. (XIAOHU_TEST_ALL_ROWS=1: every row there is.)
+        $iniAt = Join-Path $script:SettingsDir $IniName
+        $begin = @($path, $iniAt | ForEach-Object { if ([IO.File]::Exists($_)) { , [IO.File]::ReadAllBytes($_) } else { , $null } })
+        $put = { foreach ($i in 0, 1) { $at = @($path, $iniAt)[$i]; if ($null -eq $begin[$i]) { [IO.File]::Delete($at) } else { [IO.File]::WriteAllBytes($at, $begin[$i]) } } }
+        $rows = @(if ($env:XIAOHU_TEST_ALL_ROWS -eq '1') { $script:F1Model.ItemsById.Keys } else { 'fps60', 'extra_fps', 'ray_tracing', 'frame_generation', 'upscaler', 'upscaler_mode', 'texture_detail', 'resolution', 'reflex', 'ram_profile', 'vsync', 'language' } )
+        $differ = @(); $pressed = 0; $wasEngine = $script:Engine
+        try {
+            $script:Engine = 'native'   # (Native asks for more, and it is what is played)
+            foreach ($id in @($rows | Where-Object { $script:F1Model.ItemsById.ContainsKey($_) })) {
+                $came = foreach ($off in $false, $true) {
+                    & $put; $script:SetStamp = ''; Update-SettingsUi
+                    $it = $script:F1Model.ItemsById[$id]; $to = @($it.Choices | Where-Object { [string]$_.Id -ine [string]$it.CurrentId })[-1]
+                    if (-not $to) { continue }
+                    $script:OneAnswerOff = $off; $pressed++
+                    try { Invoke-F1SettingChange $it ([string]$to.Id) } finally { $script:OneAnswerOff = $false }
+                    (@(foreach ($at in $path, $iniAt) { if ([IO.File]::Exists($at)) { [IO.File]::ReadAllText($at) } else { 'none' } }) + @($ui.PlayNote.Text, $ui.PlaySummary.Text, $ui.ScaleHeld.Text, "$($ui.ScaleHeld.Visibility)", $ui.SetStatus.Text, "$($script:F1Model.ItemsById[$id].CurrentId)")) -join "`n--`n"
+                }
+                if (@($came).Count -eq 2 -and $came[0] -cne $came[1]) { $differ += $id }
+            }
+        } finally { $script:Engine = $wasEngine; & $put; $script:SetStamp = ''; Update-SettingsUi }
+        & $check ($pressed -ge 10 -and -not $differ.Count -and $null -eq $script:OneAnswer) "page Settings: what one press asks once leads to the same files and the same words as asking each time ($pressed presses$(if ($differ.Count) { '; other: ' + ($differ -join ', ') }))"
         # The same pattern elsewhere: what a control of today's keeps of its own is still there after the rows were drawn again.
         $torn = @($st.Rows | Where-Object { $_.Kind -eq 'slider' -and -not ($_.Control.Tag -is [hashtable] -and $_.Control.Tag.Rest -and $_.Control.Tag.Text) } | ForEach-Object { [string]$_.Rec.Id })
         & $check (-not $torn.Count -and @($st.Rows | Where-Object { $_.Kind -eq 'slider' }).Count -ge 2) "page Settings: every slider keeps what it saves with ($($torn -join ' '))"

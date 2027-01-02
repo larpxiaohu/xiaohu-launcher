@@ -41,6 +41,16 @@ pub(super) enum Step {
     Up,
 }
 
+pub(super) fn step_of(pixel: u64) -> Option<Step> {
+    of(pixel)
+}
+
+/// Whether a `Step::Copies` draw into `(target, size)` in `frame` belongs to the radar-only backdrop blur
+/// (`laid::draws_radar()`, 16:9, radar alone in corner for `CALM` frames, non-whole-refresh check bypassed for speed resting).
+pub(super) fn is_radar_only_copy(target: u32, size: [u32; 2], frame: u64) -> bool {
+    laid::draws_radar() && watch().radar_only_copy(target, size, frame)
+}
+
 fn of(pixel: u64) -> Option<Step> {
     match pixel {
         COPIES => Some(Step::Copies),
@@ -81,6 +91,12 @@ fn watch() -> MutexGuard<'static, Watch> {
 impl Watch {
     const fn new() -> Watch {
         Watch { picture: None, steps: None, smallest: [0; 2], frame: 0, shown: 0, place: [0; 16], before: [0; 16], calm: 0, anew: [0; 4] }
+    }
+
+    /// Whether `target` is the confirmed radar-only backdrop texture ready for speed-gated resting in `frame`.
+    fn radar_only_copy(&self, target: u32, size: [u32; 2], frame: u64) -> bool {
+        let alone = self.calm >= CALM && self.shown <= 1 && self.place == self.before;
+        alone && frame.abs_diff(self.frame) <= 2 && !frame.is_multiple_of(WHOLE) && is_wide(size) && !self.smallest.contains(&0) && self.picture == Some(target)
     }
 
     /// Where a step has to draw into a target of this size (left, top, right, bottom). `None`: everywhere. Changes nothing: a draw may ask twice.

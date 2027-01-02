@@ -17,7 +17,10 @@ function New-Dll([string]$path, [string]$product, [string]$title) {
     $n = 'T' + [guid]::NewGuid().ToString('N')
     # (Made elsewhere: Add-Type takes [ ] in a path for a pattern.)
     $made = Join-Path $root "$n.dll"
-    Add-Type -OutputAssembly $made -OutputType Library -TypeDefinition "[assembly: System.Reflection.AssemblyProduct(`"$product`")] [assembly: System.Reflection.AssemblyTitle(`"$title`")] public class $n { }"
+    $code = "[assembly: System.Reflection.AssemblyProduct(`"$product`")] [assembly: System.Reflection.AssemblyTitle(`"$title`")] public class $n { }"
+    # (PowerShell 7's Add-Type writes no version words into the file, which are what is looked at here: Windows' own compiler does.)
+    if ($PSVersionTable.PSVersion.Major -lt 6) { Add-Type -OutputAssembly $made -OutputType Library -TypeDefinition $code }
+    else { [IO.File]::WriteAllText("$made.cs", $code); $null = & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:library "/out:$made" "$made.cs"; [IO.File]::Delete("$made.cs") }
     [IO.File]::Copy($made, $path, $true); [IO.File]::Delete($made)
 }
 function Keys($s) { @($s.Subs | ForEach-Object { $_.Key }) -join ' ' }
@@ -129,7 +132,7 @@ try {
                 elseif ($l.BaseName -eq 'en' -and $t -cne $amdnrEnglish[$k]) { "en:$k differs" }
             }
         })
-    Check ($locales.Count -eq 11 -and $missing.Count -eq 0) "every text in $($locales.Count) languages $($missing -join ' ')"
+    Check ($locales.Count -eq 12 -and $missing.Count -eq 0) "every text in $($locales.Count) languages $($missing -join ' ')"
     Check (@($amdnrEnglish.Keys | Where-Object { -not $source.Contains("'$_'") }).Count -eq 0) 'no text without a use'
 
     # The program looks in the same folder and says the words read here.

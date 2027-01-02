@@ -35,6 +35,7 @@ use super::porter;
 use super::recorder::{Lists, Open};
 use super::slow::{self, On};
 use crate::d3d::err;
+use crate::engine::faces;
 
 /// The engine's queues: the one for graphics, four for dispatches alone.
 pub(crate) const QUEUES: usize = 5;
@@ -60,16 +61,24 @@ thread_local! {
     static TEST_HOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `XIAOHU_NATIVE_PC_WAITS_SPARED=1` (off until it is measured): a queue is not told to wait for a word whose value it is behind already, because the word says it by
+/// `XIAOHU_NATIVE_PC_WAITS_SPARED=1` (the part `waits_spared`; off until it is measured): a queue is not told to wait for a word whose value it is behind already, because the word says it by
 /// now, or because the same queue wrote it or waited for it before. Each such wait costs a call and cuts the lists around it apart.
 /// (Whose idea it is: CREDITS.md. Of its four cases these are the three that need no reckoning of what other queues are behind.)
 fn spares_waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(test)]
     if TEST_SPARES.get() {
         return true;
     }
-    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_WAITS_SPARED"))
+    crate::engine::parts::WAITS_SPARED.on()
+}
+
+/// Whether `Signal::behind` is kept up to date (including during held-off turns of `waits_spared`, so the first frame of an on-turn is accurate).
+fn tracks_behind() -> bool {
+    #[cfg(test)]
+    if TEST_SPARES.get() {
+        return true;
+    }
+    crate::engine::parts::WAITS_SPARED.is_asked_for()
 }
 
 /// Whether a word written for another queue or the end of a batch is held back until a list that went on over an earlier place has run (`XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=3`).
@@ -310,7 +319,7 @@ impl Submission {
     /// `graphics`: the card's queue that runs the engine's graphics queue. Those for its compute queues are made here.
     pub(crate) fn new(device: &ID3D12Device, graphics: ID3D12CommandQueue, mapper: Arc<Mapper>) -> Result<Submission, String> {
         let retry = Self::retries_queue();
-        let high = std::cell::Cell::new(crate::engine::threads_async::kept());
+        let high = std::cell::Cell::new(crate::engine::threads_async::kept() && crate::engine::threads_async::goes_first());
         let card = |queue: ID3D12CommandQueue, kind| -> Result<Card, String> {
             // SAFETY: a plain creation.
             let done: ID3D12Fence = if retry {
@@ -421,6 +430,11 @@ impl Submission {
                     }
                 }
                 Order::Wait { address, value } => {
+                    // (Only what sets the faces' network going lets a queue wait for it: a wait without its signal would stand for ever.)
+                    if !faces::waits(which == 0, address, value) {
+                        labels::went("waits for nobody", which, address, value);
+                        continue;
+                    }
                     // (Asked in front of the flush: without a wait the lists on both sides of it go out in one call.)
                     if spares_waits() && self.signals.is_behind(which, address, value) {
                         labels::went("is behind", which, address, value);
@@ -448,8 +462,13 @@ impl Submission {
                     labels::went("waits", which, address, value);
                     self.signals.wait(&card.queue, address, value);
                     self.signals.comes_behind(which, address, value);
+                    if faces::stands(address) {
+                        // SAFETY: ours. (The thread that follows the queues looks after it from now on.)
+                        let _ = unsafe { SetEvent(self.signals.wake.0) };
+                    }
                 }
                 Order::Write { address, value } => {
+                    faces::gives(address, value);
                     if holds_signals()
                         && let Some((_, change)) = g.over
                     {
@@ -503,6 +522,16 @@ impl Submission {
         }
     }
 
+    /// Lets a queue go on that waited too long for the faces' network ([`faces::overdue`]). `true`: somebody has to look again.
+    fn lets_faces_go(&self) -> bool {
+        let (late, more) = faces::overdue(|address| self.signals.there(address));
+        for (address, value) in late {
+            labels::went("lets go", 0, address, value);
+            self.signals.told(address, value, &self.mapper);
+        }
+        more
+    }
+
     /// Lets go what was held back for as long as [`HELD`]: somebody may be waiting for just that before the list can be handed over. `true`: something is held still.
     fn lets_go(&self) -> bool {
         if !self.any_held.swap(false, Acquire) {
@@ -526,8 +555,11 @@ impl Submission {
                 more = true;
                 continue;
             }
-            g.over = None;
-            super::hooks::lists_part_again("what was held back for half a second", None);
+            let change = g.over.take().and_then(|(_, change)| change);
+            if let Some([from, to]) = change {
+                tracing::warn!("PC renderer: what was held back for half a second behind kind {from:#x} to {to:#x} was let go");
+            }
+            super::hooks::lists_part_again("what was held back for half a second", change);
             self.release_held(which, &mut g, false);
         }
         if more {
@@ -785,6 +817,7 @@ impl Submission {
                 continue;
             }
             let held = self.lets_go();
+            let network = self.lets_faces_go();
             let next = done.map(|d| d + 1);
             // SAFETY: fences and an event that live as long as `self`; as many values as fences. (It is set at once if one is there by now.)
             let asked = unsafe {
@@ -796,7 +829,13 @@ impl Submission {
                     self.signals.wake.0,
                 )
             };
-            let limit = if asked.is_err() || held || self.signals.any_late() { LOOK } else { INFINITE };
+            let limit = if asked.is_err() || held || self.signals.any_late() {
+                LOOK
+            } else if network {
+                faces::LOOK
+            } else {
+                INFINITE
+            };
             // SAFETY: as above.
             unsafe { WaitForSingleObject(self.signals.wake.0, limit) };
         }
@@ -1206,6 +1245,12 @@ impl Signals {
         }
     }
 
+    /// What the card has come to with a word (0: nobody gave it or waited for it yet).
+    fn there(&self, address: u64) -> u64 {
+        // SAFETY: a plain query. (Of a device that is gone it says all ones.)
+        lock(&self.all).get(&address).map_or(0, |s| unsafe { s.fence.GetCompletedValue() })
+    }
+
     /// Whether what queue `which` is given from here on runs behind `value` of the word without a wait, too.
     fn is_behind(&self, which: usize, address: u64, value: u64) -> bool {
         let all = lock(&self.all);
@@ -1219,7 +1264,7 @@ impl Signals {
 
     /// Queue `which` wrote the word or was told to wait for it.
     fn comes_behind(&self, which: usize, address: u64, value: u64) {
-        if spares_waits()
+        if tracks_behind()
             && let Some(s) = lock(&self.all).get_mut(&address)
         {
             s.behind[which] = s.behind[which].max(value);
@@ -1291,7 +1336,7 @@ impl Signals {
             n(&self.strange),
             n(&self.fell),
             n(&self.gone),
-            if spares_waits() { format!("; {} waits spared", n(&self.spared)) } else { String::new() },
+            if tracks_behind() || n(&self.spared) != 0 { format!("; {} waits spared", n(&self.spared)) } else { String::new() },
         )
     }
 }

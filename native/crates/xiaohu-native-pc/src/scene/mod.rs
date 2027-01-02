@@ -55,6 +55,7 @@ use go::{CAMERA_M, Go, Height, Stop};
 #[allow(unused_imports)]
 pub(crate) use go::MIDDLE as PLAYER_MIDDLE;
 use hold::Hold;
+pub(crate) use world::{KIND, KIND_COUNT, KINDS, KINDS_NOW};
 use world::{World, camera_away};
 
 /// A shot not written in this long loses the run: the presenter stopped
@@ -85,6 +86,10 @@ enum Step {
     Go(Stop),
     Clock(u32, u32),
     Weather(String),
+    /// A weather that is set as the title's scripts do, and left as by a mission (`true`) or a script in free roam. (To try `engine/weather.rs`.)
+    Stuck(String, bool),
+    /// One that comes in over so many seconds and is not "for good", as missions bring theirs.
+    Slowly(String, f32),
     Wait(u128),
     Ready(u128),
     Shot(String),
@@ -162,6 +167,16 @@ fn joaat(name: &str) -> u32 {
     n = n.wrapping_add(n << 3);
     n ^= n >> 11;
     n.wrapping_add(n << 15)
+}
+
+/// The name of a weather by its number, if it is one the photo mode goes through. (For the log, `engine/weather_told.rs`.)
+pub(crate) fn weather_name(number: u32) -> Option<&'static str> {
+    photo::WEATHERS.into_iter().find(|name| joaat(name) == number)
+}
+
+#[cfg(test)]
+pub(crate) fn weather_number(name: &str) -> u32 {
+    joaat(name)
 }
 
 /// Of the times of frames, the oldest first, those of the last `ms`.
@@ -244,6 +259,23 @@ fn step(words: &[&str]) -> Result<Step, String> {
                 return Err(format!("weather `{name}` is not a 32-bit hash"));
             }
             Ok(Step::Weather(name))
+        }
+        "stuck" => {
+            let usage = || "stuck NAME mission|free".to_owned();
+            let [name, by] = rest else { return Err(usage()) };
+            if weather_hash(name).is_none() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || !["mission", "free"].contains(by) {
+                return Err(usage());
+            }
+            Ok(Step::Stuck(name.to_ascii_lowercase(), *by == "mission"))
+        }
+        "slowly" => {
+            let usage = || "slowly NAME SECONDS".to_owned();
+            let [name, seconds] = rest else { return Err(usage()) };
+            let seconds = number(seconds, "seconds").ok().filter(|s| (1.0..=600.0).contains(s)).ok_or_else(usage)?;
+            if weather_hash(name).is_none() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(usage());
+            }
+            Ok(Step::Slowly(name.to_ascii_lowercase(), seconds))
         }
         "benchmark" => {
             let name = one("NAME")?;
@@ -346,7 +378,7 @@ fn step(words: &[&str]) -> Result<Step, String> {
             [word, "off"] => Ok(Step::Part((*word).into(), false)),
             _ => Err("`part` takes WORD on or off, as in XIAOHU_NATIVE_PC_PARTS".into()),
         },
-        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wanted, invincible, wait, ready, shot, measure, camera, glide, freeze, empty, player, key, set, part or benchmark")),
+        _ => Err(format!("`{verb}` is not a step: go, clock, weather, stuck, slowly, wanted, invincible, wait, ready, shot, measure, camera, glide, freeze, empty, player, key, set, part or benchmark")),
     }
 }
 
@@ -712,6 +744,15 @@ impl Scene {
                             if let Some(report) = &mut self.report {
                                 report.conditions.weather = Some(name);
                             }
+                        }
+                        Step::Stuck(name, by_a_mission) => {
+                            world.set_weather(weather_hash(&name).unwrap_or_default());
+                            crate::engine::weather::as_if_left(by_a_mission);
+                            tracing::info!("scene: weather {name}, left as by a {}, {}", if by_a_mission { "mission" } else { "script in free roam" }, stamp(frame));
+                        }
+                        Step::Slowly(name, seconds) => {
+                            world.bring_weather(weather_hash(&name).unwrap_or_default(), seconds);
+                            tracing::info!("scene: weather {name} comes over {seconds} s, not for good, {}", stamp(frame));
                         }
                         Step::Wait(ms) => self.doing = Doing::Wait { until_ms: now + ms },
                         Step::Measure(name, ms) => {
@@ -1127,6 +1168,14 @@ mod tests {
         assert_eq!(parse("measure city 10").unwrap(), [Step::Measure("city".into(), 10_000)]);
         assert!(parse("measure city").is_err() && parse("measure city 600").is_err() && parse("decide").is_err());
         assert_eq!(run("wait 1\nmeasure a 2\nclock 6:00", 1, false).0, End::Done);
+    }
+
+    #[test]
+    fn a_stuck_weather_says_who_left_it() {
+        assert_eq!(parse("stuck OvercastDark mission\nslowly thunderstorm 20").unwrap(), [Step::Stuck("overcastdark".into(), true), Step::Slowly("thunderstorm".into(), 20.0)]);
+        for wrong in ["stuck overcastdark", "stuck overcastdark save", "stuck over-cast free", "stuck overcastdark free now", "slowly rain", "slowly rain 0", "slowly rain soon"] {
+            assert!(parse(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

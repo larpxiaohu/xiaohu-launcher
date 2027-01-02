@@ -89,7 +89,7 @@ const SETTLES: f32 = 3.0;
 const STOPS: u32 = 3;
 const SHOW_TICKS: u32 = 600;
 /// The weathers the keys go through, those of them the title has.
-const WEATHERS: [&str; 12] = ["sunny", "clear", "cloudy", "overcast", "overcastdark", "drizzle", "shower", "rain", "heavyrain", "thunderstorm", "fog", "foggy"];
+pub(super) const WEATHERS: [&str; 12] = ["sunny", "clear", "cloudy", "overcast", "overcastdark", "drizzle", "shower", "rain", "heavyrain", "thunderstorm", "fog", "foggy"];
 
 /// Why it does not open, or why it closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

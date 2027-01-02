@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::Location;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use xiaohu_native_formats::texture::Layout;
@@ -43,6 +43,7 @@ use super::files_census as census;
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::handles::{self, Content, CpuImage, HANDLE, Kind, Loaded, Range};
 use super::host_cache;
+use super::host_rule::{self, Rule};
 use super::lend::Ranks;
 use super::pipelines::AtWork;
 use super::promise;
@@ -62,6 +63,8 @@ const PLENTY: u64 = 12 << 30;
 const TIGHT_CARD: u64 = 9 << 30;
 /// Maximum bytes of cold unshown textures kept on a tight card budget when [`kept_tight`] is on.
 const KEPT_TIGHT: u64 = 256 << 20;
+/// With so much left for textures nobody shows, holes for the compaction need no room of their own any more ([`taken_most`]).
+const TAKEN_ROOMY: u64 = 512 << 20;
 /// Dynamic room-based cold-texture cache parameters (`XIAOHU_NATIVE_KEPT_BY_ROOM=1`, off by default).
 const KEPT_CAP_TRIM: u64 = 320 << 20;
 const KEPT_CAP_LARGE: u64 = 1536 << 20;
@@ -266,6 +269,29 @@ fn coarser_from_card() -> bool {
     crate::engine::parts::COARSER_FROM_CARD.on()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Per-thread override for [`found_direct`] in unit tests (`None`: follow the switch).
+    static FOUND_DIRECT_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `XIAOHU_NATIVE_PC_FOUND_DIRECT=1` (off by itself; `found_direct` among the parts that take turns): a handle answered from a texture that already
+/// finished uploading to the card is shown at once without queuing an empty copy-queue list ([`Files::complete`]).
+fn found_direct() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FOUND_DIRECT_IN_TEST.get() {
+        return on;
+    }
+    crate::engine::parts::FOUND_DIRECT.on()
+}
+
+/// Whether a `found` cache hit may be published directly without sending an empty job through the copy queue:
+/// the switch is on, this change hit the store, no earlier change for the same handle is still in flight on the copy queue,
+/// the cached texture has already landed on the card without failing, and no artificial upload delay (`late_files`) is configured.
+fn can_publish_found_direct(on: bool, found: bool, flying: u32, landed: bool, failed: bool, late_delay: bool) -> bool {
+    on && found && flying == 0 && landed && !failed && !late_delay
+}
+
 /// Whether a set from `first` on, of a texture with so many levels and slices, can be copied whole from another: it has a level to copy, and `common` finds
 /// every level of every slice in both ([`Card::common`]). (Whoever is answered so reads nothing: what is not all there must be read.)
 fn copies_whole(first: u32, mips: u32, slices: u32, common: impl Fn(u32, u32) -> bool) -> bool {
@@ -298,6 +324,22 @@ fn trim_limit_for(budget: u64, used: u64, heaps: u64, spare: u64, kept: u64, eas
     // (Two may ask for room: a card Windows moves things out of, and pictures that wait to be generated again. The one that asks for more has it.)
     let need = reserve_for(budget, fg_room).saturating_add(eased).saturating_add(slack).max(want.saturating_add(holes));
     budget.saturating_sub(need).saturating_sub(others).saturating_sub(beside)
+}
+
+/// `XIAOHU_NATIVE_FG_ROOM_TAKEN=1` (off by itself: no run has shown it yet): with "Keep room for frame generation" an eighth of the heaps stays free besides
+/// the card's last gigabyte, so that room is there when frame generation takes its memory. Once it has taken it, textures nobody shows may have that
+/// eighth again, as without the row ([`taken_most`]). (281 MiB on a player's RTX 4060, all the while they played.)
+fn fg_room_taken() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_FG_ROOM_TAKEN"))
+}
+
+/// What textures nobody shows may have once frame generation has its memory: `with` is the limit that leaves room for holes, `without` the one that does
+/// not. From [`TAKEN_ROOMY`] and the holes on it is `without`, up to [`TAKEN_ROOMY`] it is `with`, for on a full card the holes wake the compaction;
+/// in between it goes from one to the other without a step.
+fn taken_most(with: u64, without: u64) -> u64 {
+    let holes = without.saturating_sub(with);
+    without - holes.min((TAKEN_ROOMY + holes).saturating_sub(without))
 }
 
 #[cfg(test)]
@@ -504,7 +546,7 @@ fn host_ttl_secs_for(longer: bool, careful: bool) -> u64 {
 }
 
 fn host_ttl_secs() -> u64 {
-    let longer = longer_host_ttl();
+    let longer = longer_host_ttl() || host_rule::on();
     host_ttl_secs_for(longer, longer && crate::system::ram::is_careful())
 }
 
@@ -539,6 +581,8 @@ struct HostCache {
     resident_bytes: u64,
     resident_peak: u64,
     started: Instant,
+    /// What leaves the card for its own room alone ([`host_rule`]; `None`: switched off).
+    rule: Option<Rule>,
 }
 
 struct HostEntry {
@@ -576,6 +620,7 @@ impl Default for HostCache {
             resident_bytes: 0,
             resident_peak: 0,
             started: Instant::now(),
+            rule: None,
         }
     }
 }
@@ -618,6 +663,9 @@ impl HostCache {
 
     /// A snapshot that expired by TTL was asked for again.
     fn missed(&mut self, name: Name, key: &Key) {
+        if let Some(rule) = &mut self.rule {
+            rule.is_read(name);
+        }
         if self.expired_keys.remove(&(name, *key)) {
             self.expired_asked += 1;
             self.publish();
@@ -825,7 +873,7 @@ impl HostCache {
             self.pending_peak >> 20,
             self.resident_bytes >> 20,
             self.resident_peak >> 20
-        )
+        ) + &self.rule.as_ref().map(Rule::line).unwrap_or_default()
     }
 }
 
@@ -847,7 +895,7 @@ struct Store {
 }
 
 impl Store {
-    fn find(&mut self, name: Name, key: &Key) -> Option<Arc<Tex>> {
+    fn find_with_promote(&mut self, name: Name, key: &Key) -> Option<(Arc<Tex>, bool)> {
         if let Some(tex) = self.named.get(&name).filter(|s| s.key == *key && s.tex.failed()).map(|s| s.tex.clone()) {
             self.forget_tex(&tex);
             return None;
@@ -857,10 +905,18 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
             s.back = s.back.saturating_add(1);
+            if let Some(rule) = &mut self.host.rule {
+                rule.came_back(name);
+            }
         }
         s.users += 1;
-        s.tex.is_kept(false);
-        Some(s.tex.clone())
+        let promote = s.tex.is_kept(false);
+        Some((s.tex.clone(), promote))
+    }
+
+    #[cfg(test)]
+    fn find(&mut self, name: Name, key: &Key) -> Option<Arc<Tex>> {
+        self.find_with_promote(name, key).map(|(tex, _)| tex)
     }
 
     /// The nearest whole texture of the same picture that begins at a finer level than `name`, shown or only kept, which the copy queue has been told to fill
@@ -935,6 +991,9 @@ impl Store {
 
     /// The texture of this name was brought back from the PC's memory: it came back as one that is found among the kept does.
     fn came_back(&mut self, name: Name) {
+        if let Some(rule) = &mut self.host.rule {
+            rule.came_back(name);
+        }
         if let Some(s) = self.named.get_mut(&name) {
             s.back = s.back.saturating_add(1);
         }
@@ -1004,6 +1063,8 @@ struct Change {
     name: Option<Name>,
     /// Its texture was on the card already.
     found: bool,
+    /// Finding it queued a heap priority promotion (`MINIMUM` -> `NORMAL`), so the worker must be woken even without a copy job.
+    promote: bool,
     /// Rows kept in GPU-visible system memory to fill this change without a read.
     host: Option<Arc<HostSnapshot>>,
     /// A whole texture of the same picture that begins at a finer level and lies on the card: this one is copied from it, and nothing is read
@@ -1212,6 +1273,10 @@ struct Behind {
     /// Jobs were put into the card's queue: who sends them is woken. (To wake somebody is a call into Windows, which may let him run at once in the place of
     /// the one who wakes him: with the books, everybody stood then.)
     sent: bool,
+    /// Slots to notify after a direct card-hit publication (`found_direct`), when the books are free.
+    told: Vec<(u64, Vec<Ask>)>,
+    /// At least one texture was published directly without the copy queue (`found_direct`), so waiters on `Files::done` must be woken.
+    arrived: bool,
     /// So many textures wait for a thread to lay them out.
     loads: usize,
     /// For [`Files::odd`].
@@ -1262,6 +1327,8 @@ struct Counts {
     patched: AtomicU64,
     /// Textures shown, microseconds from their first bytes until then, in all and at the most.
     shown: AtomicU64,
+    /// Of those shown: answered directly from an already-landed card texture without the copy queue (`found_direct`).
+    shown_direct: AtomicU64,
     way: AtomicU64,
     way_most: AtomicU64,
     /// File-read texture changes completed, microseconds from asked (`Change::asked`) until laid out and queued, when `ahead_measure` is on.
@@ -1438,6 +1505,7 @@ impl Files {
         let mut store = Store::default();
         store.host.allowed = host_limit;
         store.comes_back = kept_comes_back();
+        store.host.rule = host_rule::on().then(Rule::default);
         Ok(Arc::new(Files {
             card,
             books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store, leaving: VecDeque::new() }),
@@ -1550,6 +1618,13 @@ impl Files {
         if b.sent {
             self.card.wake();
         }
+        for (handle, slots) in b.told {
+            self.tell(handle, slots);
+        }
+        if b.arrived && self.card.has_waiters() {
+            *lock(&self.done.0) += 1;
+            self.done.1.notify_all();
+        }
         (0..b.loads).for_each(|_| self.loads.1.notify_one());
         b.odd.into_iter().for_each(|(what, whole)| self.odd(what, || whole));
     }
@@ -1590,7 +1665,9 @@ impl Files {
     fn open(&self, store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         let name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
         let cacheable = name.is_some() && matches!(r.kind, Kind::Whole | Kind::InPlace) && !r.cpu_read && !r.shifted && r.layout.is_some();
-        let found = name.and_then(|n| store.find(n, &r.key));
+        let found = name.and_then(|n| store.find_with_promote(n, &r.key));
+        let promote = found.as_ref().is_some_and(|&(_, promote)| promote);
+        let found = found.map(|(tex, _)| tex);
         let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
         // A whole set for a new handle, every level of which the card has in a finer set of the same picture: copied from there, and not read.
         let fresh = matches!(r.kind, Kind::Whole) && r.latest.is_none() && r.changes.is_empty() && new == (first, r.mips().max(first));
@@ -1641,6 +1718,7 @@ impl Files {
             uploads: Vec::new(),
             name,
             found: found.is_some(),
+            promote,
             host,
             from,
             since: None,
@@ -1648,21 +1726,41 @@ impl Files {
         });
     }
 
-    /// Completes what is complete, in the order it was asked for.
-    fn advance(&self, books: &mut Books, handle: u64, behind: &mut Behind) {
-        let Books { all, store, .. } = books;
-        let Some(r) = record(all, handle) else { return };
-        while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
-            let c = r.changes.pop_front().expect("just seen");
-            self.complete(store, handle, r, c, behind);
+    /// Records that `handle` now shows `tex` so compaction (`Files::moved`) refreshes its slots.
+    fn register_shown(&self, books: &mut Books, handle: u64, tex: &Arc<Tex>) {
+        // (Those that show something else by now are forgotten from time to time.)
+        let mut by = lock(&tex.by);
+        if by.len() >= 16 && by.len().is_power_of_two() {
+            by.retain(|&h| books.get(h).is_some_and(|r| r.shown.as_ref().is_some_and(|t| Arc::ptr_eq(t, tex))));
+        }
+        if !by.contains(&handle) {
+            by.push(handle);
         }
     }
 
-    fn complete(&self, store: &mut Store, handle: u64, r: &mut Record, c: Change, behind: &mut Behind) {
+    /// Completes what is complete, in the order it was asked for.
+    fn advance(&self, books: &mut Books, handle: u64, behind: &mut Behind) {
+        let mut published = None;
+        {
+            let Books { all, store, .. } = books;
+            let Some(r) = record(all, handle) else { return };
+            while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
+                let c = r.changes.pop_front().expect("just seen");
+                if let Some(tex) = self.complete(store, handle, r, c, behind) {
+                    published = Some(tex);
+                }
+            }
+        }
+        if let Some(tex) = published {
+            self.register_shown(books, handle, &tex);
+        }
+    }
+
+    fn complete(&self, store: &mut Store, handle: u64, r: &mut Record, c: Change, behind: &mut Behind) -> Option<Arc<Tex>> {
         // (What it is copied from was held by the change and is held by the job that copies from here on, as the texture before a set that lets go of
         // levels is: the store may let its name go at any time, its memory stays until the card is through with the list that reads it.)
         let from = c.from;
-        let (Some(l), Some(tex)) = (r.layout.clone(), c.tex) else { return };
+        let (Some(l), Some(tex)) = (r.layout.clone(), c.tex) else { return None };
         if crate::system::ahead_measure() && c.since.is_some() {
             let waited = c.asked.elapsed().as_micros() as u64;
             self.counts.asked_ready.fetch_add(1, Relaxed);
@@ -1709,7 +1807,7 @@ impl Files {
             if tex.failed() && r.loaded.is_none() {
                 // (It only tells those that wait. No levels are put together from it later: what was there before stays the latest. A loaded one has no other.)
                 self.counts.refused.fetch_add(1, Relaxed);
-                return;
+                return None;
             }
             let old = r.latest.take();
             if let (Some(n), Some(old)) = (r.name.take(), &old) {
@@ -1717,7 +1815,7 @@ impl Files {
             }
             behind.textures.extend(old);
             (r.latest, r.name, r.whole) = (Some(tex), name, restored);
-            return;
+            return None;
         }
         let mut name = c.name;
         let (mut whole, mut uploads, mut kept) = (true, c.uploads, None);
@@ -1726,7 +1824,30 @@ impl Files {
             if let (Some(n), Some(t)) = (c.name, &r.latest)
                 && Arc::ptr_eq(t, &tex)
             {
-                return store.leave(n, &tex);
+                store.leave(n, &tex);
+                return None;
+            }
+            if can_publish_found_direct(found_direct(), c.found, r.flying, tex.is_landed(), tex.failed(), !late_files().is_zero()) {
+                let old = r.latest.take();
+                if let (Some(n), Some(old)) = (r.name.take(), &old) {
+                    store.leave(n, old);
+                }
+                behind.textures.extend(old);
+                behind.textures.extend(r.shown.replace(tex.clone()));
+                (r.latest, r.name, r.whole) = (Some(tex.clone()), name, true);
+                r.came = r.came.wrapping_add(1);
+                if !r.slots.is_empty() {
+                    let asks = r.asks();
+                    match behind.told.iter_mut().find(|(h, _)| *h == handle) {
+                        Some((_, slot_asks)) => *slot_asks = asks,
+                        None => behind.told.push((handle, asks)),
+                    }
+                }
+                behind.sent |= c.promote || self.card.has_promotes();
+                behind.arrived = true;
+                self.counts.shown.fetch_add(1, Relaxed);
+                self.counts.shown_direct.fetch_add(1, Relaxed);
+                return Some(tex);
             }
         } else {
             let (mips, slices, volume) = (l.desc.mips, tiles::slices(&l), tiles::volume(&l));
@@ -1738,12 +1859,14 @@ impl Files {
             let lacks = c.new.1 < mips && before.is_none_or(|first| first > c.new.1);
             let nothing = !shrinks && !c.done.iter().any(|&(level, _)| (c.new.0..c.new.1).contains(&level));
             if shrinks && before == Some(c.first) {
-                return behind.rows.append(&mut uploads);
+                behind.rows.append(&mut uploads);
+                return None;
             }
             if lacks || nothing || c.first >= mips {
                 self.counts.refused.fetch_add(1, Relaxed);
                 behind.rows.append(&mut uploads);
-                return behind.odd.push(("levels that came to nothing", format!("{handle:#x} from {} on, new {:?}, it has {before:?} of {mips}", c.first, c.new)));
+                behind.odd.push(("levels that came to nothing", format!("{handle:#x} from {} on, new {:?}, it has {before:?} of {mips}", c.first, c.new)));
+                return None;
             }
             let pieces = |levels: &mut dyn Iterator<Item = u32>| -> Vec<(u32, u32)> { levels.flat_map(|level| (0..slices).map(move |s| (level, s))).collect() };
             let is_new = |level: &u32| (c.new.0..c.new.1).contains(level);
@@ -1770,12 +1893,14 @@ impl Files {
                     self.counts.refused.fetch_add(1, Relaxed);
                     behind.rows.append(&mut uploads);
                     let what = format!("{handle:#x} from {} on, new {:?}: {:?}", c.first, c.new, &missing[..missing.len().min(4)]);
-                    return behind.odd.push(("levels with pieces missing", what));
+                    behind.odd.push(("levels with pieces missing", what));
+                    return None;
                 }
                 let Some(rows) = self.card.blank(&tex, &l, &missing) else {
                     self.counts.refused.fetch_add(1, Relaxed);
                     behind.rows.append(&mut uploads);
-                    return behind.odd.push(("no room for what stands for levels that are missing", format!("{handle:#x} from {} on", c.first)));
+                    behind.odd.push(("no room for what stands for levels that are missing", format!("{handle:#x} from {} on", c.first)));
+                    return None;
                 };
                 self.counts.patched.fetch_add(1, Relaxed);
                 uploads.push(rows);
@@ -1791,6 +1916,7 @@ impl Files {
         }
         behind.textures.extend(old);
         (r.latest, r.name, r.whole) = (Some(tex), name, whole);
+        None
     }
 
     // ---- Bytes.
@@ -2133,6 +2259,9 @@ impl Files {
         if !late.is_zero() {
             std::thread::sleep(late.saturating_sub(since.elapsed()));
         }
+        if there {
+            tex.mark_landed();
+        }
         self.arrive(handle, there.then_some(&tex));
         let (c, way) = (&self.counts, since.elapsed().as_micros() as u64);
         c.shown.fetch_add(1, Relaxed);
@@ -2154,14 +2283,7 @@ impl Files {
         let told = {
             let mut books = self.books();
             if let Some(tex) = tex {
-                // (Those that show something else by now are forgotten from time to time.)
-                let mut by = lock(&tex.by);
-                if by.len() >= 16 && by.len().is_power_of_two() {
-                    by.retain(|&h| books.get(h).is_some_and(|r| r.shown.as_ref().is_some_and(|t| Arc::ptr_eq(t, tex))));
-                }
-                if !by.contains(&handle) {
-                    by.push(handle);
-                }
+                self.register_shown(&mut books, handle, tex);
             }
             books.get(handle).map_or(Vec::new(), |r| {
                 r.flying -= 1;
@@ -2196,6 +2318,9 @@ impl Files {
         }
         let mut worker = Worker::default();
         loop {
+            if crate::engine::order::stream_yield_active() && !self.card.has_waiters() && !self.card.jobs_urgent_or_full() && !worker.has_completed(&self.card) {
+                crate::engine::order::wait_for_gap_counted(crate::engine::order::YieldKind::Files);
+            }
             if worker.turn(&self.card, &mut |d| self.done(d)) {
                 self.trim();
             }
@@ -2269,6 +2394,9 @@ impl Files {
                     }
                 }
             };
+            if crate::engine::order::stream_yield_active() && !self.card.has_waiters() && self.staged.load(Relaxed) < STAGED / 2 {
+                crate::engine::order::wait_for_gap_counted(crate::engine::order::YieldKind::Files);
+            }
             match load {
                 Some(l) => self.lay(&l),
                 None => self.look_over(),
@@ -2322,6 +2450,7 @@ impl Files {
         };
         self.host_limit.store(allowed, Relaxed);
         self.card.snapshot_set_limit(allowed);
+        let roomy = host_rule::on() && host_rule::is_roomy();
         let mut released = Vec::new();
         let mut books = self.books();
         let tick = books.store.host.tick();
@@ -2332,11 +2461,29 @@ impl Files {
         let pressure = budget.is_some_and(|(room, used)| under_pressure_for(room, used, fg_unallocated));
         let want = self.want_free.load(Relaxed);
         let tight = kept_tight();
-        let most = budget.map_or(UNTOLD, |(budget, used)| trim_limit_for(budget, used, heaps, spare, kept, eased, want, beside, heap_mend() || tight || fg_active, fg_unallocated));
+        let limit = |mend| budget.map_or(UNTOLD, |(budget, used)| trim_limit_for(budget, used, heaps, spare, kept, eased, want, beside, mend, fg_unallocated));
+        let most = limit(heap_mend() || tight || fg_active);
+        // (Frame generation has what the room was held for, and nobody else asks for any: `fg_room_taken`.)
+        let taken = fg_active && fg_unallocated == 0 && !heap_mend() && !tight && want == 0 && eased == 0 && beside == 0 && fg_room_taken();
+        let most = if taken {
+            let more = taken_most(most, limit(false));
+            static TOLD: Once = Once::new();
+            if more > most && kept > most {
+                TOLD.call_once(|| {
+                    tracing::info!("PC renderer: frame generation has its memory: textures nobody shows may have {} MiB, not {} (XIAOHU_NATIVE_FG_ROOM_TAKEN=1)", more >> 20, most >> 20);
+                });
+            }
+            more
+        } else {
+            most
+        };
         // Leave room only for captures that actually still hold VRAM while waiting for their copy to finish.
         let headroom = self.counts.capture_bytes.load(Relaxed).min(CAPTURE_HEADROOM);
         let commit_limit = promise::may_stay(kept, spare);
-        let most = most.min(commit_limit).saturating_sub(headroom).min(promise::may_be_kept(kept, spare));
+        let may_be_kept = promise::may_be_kept(kept, spare);
+        // (Then it is Windows' memory they go for, and not the card's: no time to put them there.)
+        let for_windows = commit_limit.min(may_be_kept) < most;
+        let most = most.min(commit_limit).saturating_sub(headroom).min(may_be_kept);
         let (most, pressure) = if tight {
             apply_kept_tight(budget.map_or(0, |(room, _)| room), kept, most, pressure, crate::system::ram::is_careful(), commit_limit)
         } else {
@@ -2359,6 +2506,9 @@ impl Files {
         };
         // (What came back stays only where nobody asks for room, Windows has moved nothing out for want of it and still promises memory.)
         let floor = if books.store.comes_back && want == 0 && eased == 0 && !promise::is_in_doubt() { BACK_FLOOR.min(commit_limit) } else { 0 };
+        if let Some(rule) = &mut books.store.host.rule {
+            rule.begins(roomy && kept > most && !pressure && !for_windows && !promise::is_in_doubt(), Instant::now());
+        }
         let portion = if in_portions() { PORTION } else { usize::MAX };
         // (No more than there were: others may let go of some meanwhile, and those are the next round's.)
         let mut left = books.store.kept.len();
@@ -2418,6 +2568,9 @@ impl Files {
                 let n = all.len().min(ASIDE_MANY);
                 all.drain(..n).collect()
             };
+            if !some.is_empty() && crate::engine::order::stream_yield_active() {
+                crate::engine::order::wait_for_gap_counted(crate::engine::order::YieldKind::Files);
+            }
             let captures: Vec<Capture> = some.into_iter().filter_map(|a| self.set_aside(a)).collect();
             captures.into_iter().for_each(|c| self.card.send_capture(c));
             if tidied.elapsed() >= ASIDE_TIDY {
@@ -2503,7 +2656,8 @@ impl Files {
             if off {
                 continue;
             }
-            if !pressure {
+            // (Or they leave for the card's own room, with a switch of its own: `host_rule`.)
+            if !pressure && !books.store.host.rule.as_ref().is_some_and(Rule::holds) {
                 books.store.host.skip_no_pressure();
                 continue;
             }
@@ -2514,6 +2668,9 @@ impl Files {
             let held = tex.bytes();
             if held == 0 {
                 books.store.host.skip();
+                continue;
+            }
+            if !pressure && !books.store.host.rule.as_mut().is_some_and(|rule| rule.takes(name, held)) {
                 continue;
             }
             let pending = self.counts.capture_bytes.load(Relaxed).saturating_add(held);
@@ -2618,6 +2775,7 @@ impl Files {
         const LOOK: Duration = Duration::from_millis(1);
         let end = Instant::now() + limit;
         let _waits = self.card.waits();
+        let _urgent = crate::engine::order::urgent_stream_wait();
         let (mut looked, mut lent) = (None::<Instant>, None);
         loop {
             // (Without the lock below: whoever brings a texture wants both.)
@@ -2729,6 +2887,10 @@ impl Files {
             0 => String::new(),
             many => format!("; {many} coarser sets copied from finer ones on the card, and not read"),
         };
+        let shown_direct = match n(&c.shown_direct) {
+            0 => String::new(),
+            many => format!("; {many} answered directly without the copy queue"),
+        };
         let measure_line = if measure {
             let ready = n(&c.asked_ready);
             format!(
@@ -2743,7 +2905,7 @@ impl Files {
             "files: {there} handles in {slots} slots ({} whole, {} that grow, {} loaded so far; {} given up), {} times finer, {} coarser, {open} changes open, {flying} on their way; \
              {} reads with {} MiB ({} failed), {} answered from the card ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
              {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go; the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
-             forgotten; {}{}; host {host}, restores {host_restores}, errors {host_errors}{measure_line}{from_finer}{counted}",
+             forgotten; {}{}; host {host}, restores {host_restores}, errors {host_errors}{measure_line}{from_finer}{shown_direct}{counted}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -3079,6 +3241,26 @@ mod kept_by_room_tests {
         assert!(!copies_whole(2, 9, 6, |level, _| level > 2), "its first level is missing");
         assert!(!copies_whole(9, 9, 1, |_, _| true), "no level to copy");
         assert!(!copies_whole(0, 9, 0, |_, _| true), "no slice");
+    }
+
+    /// Direct publication of a card hit requires the switch, an already-landed non-failed texture, no earlier in-flight change on the handle, and no artificial delay.
+    #[test]
+    fn found_direct_requires_landed_non_failed_idle_hit_and_is_off_by_default() {
+        assert!(can_publish_found_direct(true, true, 0, true, false, false));
+        assert!(!can_publish_found_direct(false, true, 0, true, false, false), "switch off");
+        assert!(!can_publish_found_direct(true, false, 0, true, false, false), "not a card hit");
+        assert!(!can_publish_found_direct(true, true, 1, true, false, false), "earlier job in flight");
+        assert!(!can_publish_found_direct(true, true, 0, false, false, false), "texture not yet landed");
+        assert!(!can_publish_found_direct(true, true, 0, true, true, false), "texture failed");
+        assert!(!can_publish_found_direct(true, true, 0, true, false, true), "late_files delay active");
+        FOUND_DIRECT_IN_TEST.set(Some(false));
+        assert!(!found_direct());
+        FOUND_DIRECT_IN_TEST.set(Some(true));
+        assert!(found_direct());
+        FOUND_DIRECT_IN_TEST.set(None);
+        if std::env::var_os("XIAOHU_NATIVE_PC_FOUND_DIRECT").is_none() {
+            assert!(!found_direct());
+        }
     }
 }
 

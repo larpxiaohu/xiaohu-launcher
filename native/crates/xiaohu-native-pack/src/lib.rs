@@ -314,9 +314,12 @@ const GRID: u64 = 0x5ad3_a82b_1c3c_c63a;
 /// The glass and its kind, whose killed lanes leave at the kill on AMD's later cards now (`emit::set_radeon`).
 const GLASS: [u64; 3] = [0xb375_6505_5f2f_7d3b, 0x35df_f737_5942_8365, 0x1af4_a50c_7fb4_0c97];
 
-/// Whether the converter makes program `hash` otherwise than for the pack of the version before.
+/// The program that puts the marched fog together, in waves of 64 lanes on an RX 9000 now (`emit/radeon.rs`, `WHOLE_WAVES`).
+const WHOLE_WAVE: u64 = 0x982f_3ccc_d5c0_4294;
+
+/// Whether program `hash` is made otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    GLASS.contains(&hash) || ours::PROVED_ON_NVIDIA.contains(&hash) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID || emit::has_told_strands(hash)
+    radeon::is_quick(hash) || hash == WHOLE_WAVE && emit::radeon().is_some() || GLASS.contains(&hash) || ours::PROVED_ON_NVIDIA.contains(&hash) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID || emit::has_told_strands(hash)
 }
 
 /// Runs `f` with the rules for program `hash` alone.
@@ -380,6 +383,10 @@ fn form(hash: u64, container: &[u8], raw: bool, behind_mesh: bool) -> Vec<Result
             let finish = |host: HostShader, structures: &[bindings::Structure], ours| {
                 Ok(Made { hash, stage, bindings: bindings::written(&host, &native, structures)?, code: host.dxil, ours, form: USUAL })
             };
+            // (Where the renderer cannot be told what it binds, the translation is made, not nothing.)
+            if !raw && let Some(made) = radeon::quick(hash, || translated(false, true)).and_then(|host| finish(host, &[], true).ok()) {
+                return Ok(made);
+            }
             // (With the quad mask it is the translation's: ours leave no pixels out.)
             let own = match radeon::chosen(hash, native.stage) {
                 _ if stage == Stage::Quad => None,
@@ -1291,6 +1298,13 @@ mod tests {
             assert_eq!(all.iter().filter(|&&hash| ours::has(hash)).count(), there, "{card}");
             assert!(ours::has(IDLE_READS[0]) || ours::has(COUNTS[0]), "{card}: the others are ours as before");
         }
+        // What an RX 9000 alone has anew is not taken from the pack before there, and is on every other card. (The sun's tiles are in `TILES`.)
+        const QUICK: [u64; 6] = [0x3b47_1c12_2be7_9b3e, 0x4fb4_1636_9fc5_0b6e, 0x7188_3e40_620a_567a, 0x764c_a63d_aec9_c616, 0x8cb2_7ccf_2d50_c606, 0xcf7a_9d32_8289_d2a8];
+        for (card, there) in [(CARD, 0), (Card { rdna2: true, ..AMDS }, 0), (AMDS, 0), (Card { rdna2: false, rdna4: true, ..AMDS }, QUICK.len())] {
+            set_card(card);
+            assert_eq!(QUICK.iter().filter(|&&hash| anew(hash)).count(), there, "{card}");
+        }
+        assert!(anew(WHOLE_WAVE));
     }
 
     #[test]

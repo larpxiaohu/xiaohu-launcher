@@ -251,12 +251,25 @@ fn say(s: &mut State, note: String) {
     studio::set_result(s, &note);
 }
 
+/// What a run found good enough at the console's own value is not written down as a choice: a view distance that is chosen, 100% too, turns the optimised
+/// set off (`settings/mod.rs`, `draw_scale`), which draws fewer small and far things by itself, and the profile was slower than the settings before it.
+/// (GitHub issue 38, 1 January 2027.) For the best picture the 100% is what was asked for.
+fn as_it_was(goal: usize, key: &str, value: String) -> String {
+    const BEST_PICTURE: usize = 3;
+    let own = matches!(key, "draw_distance" | "crowd_density" | "traffic_density") && value == "100%";
+    if own && goal != BEST_PICTURE { "default".to_owned() } else { value }
+}
+
 /// The player's settings with the run's picks and the goal's own on top. What was fixed for measuring only stays as the player has it.
 fn profile(s: &State, job: &Job, picks: &[usize]) -> String {
     let steps = |key: &str| job.steps.iter().any(|step| step.values.iter().any(|v| v.settings.iter().any(|pair| pair.0 == key)));
     let chosen = job.settings_for(picks).into_iter().filter(|(key, _)| steps(key) || key.starts_with(['+', '~']));
     let console = (!menu::console_fixed()).then(|| ("+console".to_owned(), if job.series_s { "series-s" } else { "series-x" }.to_owned()));
     let mut entries = share::snapshot(s);
+    let chosen = chosen.map(|(key, value)| {
+        let value = as_it_was(job.goal, &key, value);
+        (key, value)
+    });
     for (key, value) in chosen.chain(job.keep.iter().cloned()).chain(console) {
         let (section, key) = match key.strip_prefix('+') {
             Some(row) => (share::MENU_SECTION, row),
@@ -303,6 +316,20 @@ mod tests {
     fn a_click_on_60_fps_that_waits_for_a_start_does_not_count_in_the_run() {
         assert_eq!(with_sixty("console = series-x\nfps60 = 1\n", false), "console = series-x\nfps60 = 0\n");
         assert_eq!(with_sixty("console = series-x\n", true), "console = series-x\nfps60 = 1\n");
+    }
+
+    #[test]
+    fn what_was_not_lowered_is_no_choice_but_for_the_best_picture() {
+        let is = |goal, key, value: &str| as_it_was(goal, key, value.to_owned());
+        for key in ["draw_distance", "crowd_density", "traffic_density"] {
+            for goal in [0, 1, 2, 5, 6] {
+                assert_eq!(is(goal, key, "100%"), "default", "{goal} {key}");
+            }
+            assert_eq!((is(3, key, "100%"), is(1, key, "60%")), ("100%".to_owned(), "60%".to_owned()), "{key}");
+            // The word is one the settings have.
+            assert_eq!(crate::settings::named(key, "default"), Ok(None), "{key}");
+        }
+        assert_eq!((is(1, "texture_detail", "full"), is(1, "upscaler_mode", "quality")), ("full".to_owned(), "quality".to_owned()));
     }
 
     #[test]

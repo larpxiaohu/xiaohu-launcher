@@ -21,6 +21,11 @@ const WEATHER_TYPE_COUNT: usize = 0x0AB4_5E80;
 const WEATHER_TYPES_PTR: usize = 0x0AB4_5EB8;
 const PREV_TYPE_IDX: usize = 0x0AB4_6190;
 const NEXT_TYPE_IDX: usize = 0x0AB4_6194;
+const OVER_TYPE_IDX: usize = 0x0AB4_61B0;
+const FORCE_TYPE_IDX: usize = 0x0AB4_61CC;
+const SCRIPT_TRANS_PREV: usize = 0x0AB4_61E8;
+const SCRIPT_TRANS_NEXT: usize = 0x0AB4_61EC;
+const OVERRIDE_TYPE_IDX: usize = 0x0AB4_6418;
 const INTERP: usize = 0x0AB4_6198;
 /// Negative values let the game sample the weather at the camera.
 const RAIN_FX_OVERRIDE: usize = 0x09E6_FFD0;
@@ -52,6 +57,35 @@ fn rainy_base(kind: u32) -> Option<usize> {
         0x606D_FA69 => 10, // thunderlightning -> thunderstorm
         _ => return None,
     })
+}
+
+const fn joaat(name: &str) -> u32 {
+    let bytes = name.as_bytes();
+    let mut n = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = if bytes[i] >= b'A' && bytes[i] <= b'Z' { bytes[i] + 32 } else { bytes[i] };
+        n = n.wrapping_add(b as u32);
+        n = n.wrapping_add(n << 10);
+        n ^= n >> 6;
+        i += 1;
+    }
+    n = n.wrapping_add(n << 3);
+    n ^= n >> 11;
+    n.wrapping_add(n << 15)
+}
+
+/// Weather kinds with heavy daytime fog or dark storm cloud where moving headlight cones remain visible in the air.
+const FOGGY_KINDS: [u32; 5] = [
+    joaat("fog"),
+    joaat("foggy"),
+    joaat("mist"),
+    joaat("smog"),
+    joaat("overcastdark"),
+];
+
+fn is_foggy_kind(kind: u32) -> bool {
+    FOGGY_KINDS.contains(&kind)
 }
 
 fn sanitize_interp(interp: f32) -> f32 {
@@ -772,6 +806,142 @@ pub(super) fn install(base: usize, weather_hooked: bool) {
     tracing::info!(enabled = asked().unwrap_or(default_on), "the engine: its rain is watched over");
 }
 
+fn is_rainy_base_idx(idx: i32) -> bool {
+    usize::try_from(idx).is_ok_and(|i| RAINY_BASE_TYPES.contains(&i))
+}
+
+fn rain_now(fx_override: f32, prev: i32, next: i32, wet_kind: bool, preset_rain: f32) -> bool {
+    (fx_override.is_finite() && fx_override > 0.0)
+        || is_rainy_base_idx(prev)
+        || is_rainy_base_idx(next)
+        || wet_kind
+        || (preset_rain.is_finite() && preset_rain > 0.0)
+}
+
+/// Whether it is raining in the title's weather state (forced rain FX, a rainy base weather, or a cycle type with wet kind/preset).
+/// Called once per frame when `enlarged_rest` is active; returns `false` if the build or table is unavailable.
+pub(super) fn is_raining(base: usize) -> bool {
+    if base == 0 || crate::title::BUILD != IMAGE {
+        return false;
+    }
+    // SAFETY: verified build image mapped at `base`; globals are aligned 4-byte scalars.
+    let (fx, active) = unsafe {
+        (
+            f32::from_bits(word(base + RAIN_FX_OVERRIDE)),
+            [
+                word(base + OVERRIDE_TYPE_IDX) as i32,
+                word(base + FORCE_TYPE_IDX) as i32,
+                word(base + OVER_TYPE_IDX) as i32,
+                word(base + SCRIPT_TRANS_PREV) as i32,
+                word(base + SCRIPT_TRANS_NEXT) as i32,
+                word(base + PREV_TYPE_IDX) as i32,
+                word(base + NEXT_TYPE_IDX) as i32,
+            ],
+        )
+    };
+    if rain_now(fx, -1, -1, false, 0.0) || active.into_iter().any(is_rainy_base_idx) {
+        return true;
+    }
+    if active.into_iter().all(|idx| idx < FIRST_CYCLE_TYPE as i32) {
+        return false;
+    }
+    // SAFETY: verified build image mapped at `base`.
+    let (count, table) = unsafe { (word(base + WEATHER_TYPE_COUNT), pointer(base + WEATHER_TYPES_PTR)) };
+    if table == 0 || (count as usize) <= FIRST_CYCLE_TYPE || count > MAX_TYPES || !table.is_multiple_of(align_of::<AtomicUsize>()) {
+        return false;
+    }
+    static CHECK: Mutex<(usize, MappedCache)> = Mutex::new((0, MappedCache::new()));
+    let mut guard = CHECK.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 != table {
+        guard.0 = table;
+        guard.1.clear();
+    }
+    if !guard.1.check(table, count as usize * TYPE_STRIDE, false) {
+        return false;
+    }
+    let types = Types { table, count: count as usize };
+    for idx in active {
+        let Ok(i) = usize::try_from(idx) else { continue };
+        if i < FIRST_CYCLE_TYPE || i >= types.count {
+            continue;
+        }
+        let wet_kind = types.kind(i, &mut guard.1).is_some_and(|k| rainy_base(k).is_some());
+        let preset = types.preset(i).and_then(|p| preset_rain_with(p, &mut guard.1)).unwrap_or(0.0);
+        if rain_now(fx, -1, -1, wet_kind, preset) {
+            return true;
+        }
+    }
+    false
+}
+
+fn safe_read<const N: usize>(at: usize) -> Option<[u8; N]> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if at < 0x10000 {
+        return None;
+    }
+    let mut bytes = [0u8; N];
+    let mut got = 0;
+    // SAFETY: local buffer of `N` bytes; an unmapped or concurrently freed target returns 0 instead of faulting.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const core::ffi::c_void, bytes.as_mut_ptr().cast(), N, &mut got) };
+    (ok != 0 && got == N).then_some(bytes)
+}
+
+fn safe_kind(table: usize, index: usize) -> Option<u32> {
+    let record = table.checked_add(index.checked_mul(TYPE_STRIDE)?)?;
+    let named = u64::from_le_bytes(safe_read(record.checked_add(TYPE_KIND)?)?) as usize;
+    if named == 0 {
+        return Some(if index < FIRST_CYCLE_TYPE {
+            u32::from_le_bytes(safe_read(record)?)
+        } else {
+            0
+        });
+    }
+    named.is_multiple_of(4).then(|| safe_read(named).map(u32::from_le_bytes)).flatten()
+}
+
+/// Whether it is raining or in heavy fog / dark overcast where daytime lamp cones remain visible in the air.
+pub(super) fn is_raining_or_foggy(base: usize) -> bool {
+    if is_raining(base) {
+        return true;
+    }
+    if base == 0 || crate::title::BUILD != IMAGE {
+        return false;
+    }
+    // SAFETY: verified build image mapped at `base`; globals are aligned 4-byte scalars.
+    let active = unsafe {
+        [
+            word(base + OVERRIDE_TYPE_IDX) as i32,
+            word(base + FORCE_TYPE_IDX) as i32,
+            word(base + OVER_TYPE_IDX) as i32,
+            word(base + SCRIPT_TRANS_PREV) as i32,
+            word(base + SCRIPT_TRANS_NEXT) as i32,
+            word(base + PREV_TYPE_IDX) as i32,
+            word(base + NEXT_TYPE_IDX) as i32,
+        ]
+    };
+    // SAFETY: verified build image mapped at `base`.
+    let (count, table) = unsafe { (word(base + WEATHER_TYPE_COUNT), pointer(base + WEATHER_TYPES_PTR)) };
+    thread_local! {
+        static FOGGY: std::cell::Cell<((usize, u32, [i32; 7]), bool)> = const { std::cell::Cell::new(((0, 0, [-1; 7]), false)) };
+    }
+    if table == 0 || count == 0 || count > MAX_TYPES || !table.is_multiple_of(align_of::<AtomicUsize>()) {
+        FOGGY.set(((0, 0, [-1; 7]), false));
+        return false;
+    }
+    let key = (table, count, active);
+    let (cached_key, cached_foggy) = FOGGY.get();
+    if cached_key == key {
+        return cached_foggy;
+    }
+    let foggy = active
+        .into_iter()
+        .filter_map(|idx| usize::try_from(idx).ok().filter(|&i| i < count as usize))
+        .any(|i| safe_kind(table, i).is_some_and(is_foggy_kind));
+    FOGGY.set((key, foggy));
+    foggy
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,6 +953,23 @@ mod tests {
         assert_eq!(sanitize_interp(-0.2), 0.0);
         assert_eq!(blend_rain(0.75, -1, 0.0, 1.0), 0.75);
         assert_eq!(blend_rain(0.75, 8, 0.25, 0.5), 0.5);
+    }
+
+    #[test]
+    fn rain_guard_flags_fx_base_and_cycle_rain() {
+        assert!(!rain_now(-1.0, 0, 1, false, 0.0));
+        assert!(!rain_now(f32::NAN, 0, -1, false, f32::NAN));
+        assert!(rain_now(0.25, 0, 1, false, 0.0), "forced rain FX");
+        assert!(rain_now(-1.0, 8, 0, false, 0.0), "base rain prev");
+        assert!(rain_now(-1.0, 0, 10, false, 0.0), "base thunderstorm next");
+        assert!(rain_now(-1.0, 17, -1, true, 0.0), "cycle wet kind");
+        assert!(rain_now(-1.0, 17, -1, false, 0.1), "cycle wet preset");
+    }
+
+    #[test]
+    fn foggy_kinds_match_title_names() {
+        assert!(is_foggy_kind(joaat("fog")) && is_foggy_kind(joaat("foggy")) && is_foggy_kind(joaat("overcastdark")));
+        assert!(!is_foggy_kind(joaat("sunny")) && !is_foggy_kind(joaat("clear")));
     }
 
     #[test]

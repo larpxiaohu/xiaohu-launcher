@@ -141,13 +141,13 @@ static const uint MAX_INDEX = 134217727u;
 static const uint STRIDE_0_260 = 48u, STRIDE_0_60 = 32u, STRIDE_0_1e0 = 32u, STRIDE_0_220 = 4u, STRIDE_1_e0 = 16u;
 
 // What the console's waves of 64 (gi >> 6) tell each other, whatever the host's waves are. `marks`: a bit for each of the two works, path and wave.
-// `meets`: the least of something (0..5) and the most of it (6..11): for each path and wave what the first look said, and for each wave the depths behind.
+// `meets`: the least of something (0..9) and the most of it (10..19): for each work, path and wave what the first look said (0..7), and for each wave the depths behind (8..9).
 groupshared uint marks;
-groupshared uint meets[12];
+groupshared uint meets[20];
 static const uint MARK_MARCH = 0u;      // the march goes on
 static const uint MARK_TINT = 8u;       // some pixel's place in the colour picture is not white
-static const uint MEETS_DEPTH = 4u;
-static const uint MOST = 6u;
+static const uint MEETS_DEPTH = 8u;
+static const uint MOST = 10u;
 
 // ---------------------------------------------------------------------------------------------------
 // Lookup tables.
@@ -522,6 +522,35 @@ void meet(uint at, uint value)
 uint in_order(float x) { uint b = asuint(x); return (b >> 31u) != 0u ? ~b : b | 0x80000000u; }
 float from_order(uint k) { return asfloat((k >> 31u) != 0u ? k & 0x7fffffffu : ~k); }
 
+// Record `first_look` for the console wave's uniformity vote (be6c 0x2420, 0xac54; 922e 0x3620, 0xd8c8).
+// Matches `v_cmp_eq_f32`: -0.0 equals +0.0, and NaN never equals anything so it forces the second look.
+void meet_look(uint at, float v)
+{
+    if (is_nan(v))
+    {
+        InterlockedMin(meets[at], 0u);
+        InterlockedMax(meets[at + MOST], 0xffffffffu);
+    }
+    else
+    {
+        meet(at, in_order(v == 0.0f ? 0.0f : v));
+    }
+}
+
+// Work 0 in the console's code converts turns to radians and back (be6c 0x13a8, 0x2468; 922e 0x1398, 0x3678).
+float work0_turns(float x)
+{
+    float rad = fmul(asfloat(0x40490fdbu), fadd(x, x));
+    return fmad(rad, asfloat(0x3e22f983u), fneg(trunc_(fmul(asfloat(0x3e22f983u), rad))));
+}
+
+// Bilateral AO angle in work 0 goes through pi * 0.15915494 (be6c 0x2de0; 922e 0x3f90).
+float work0_half_turns(float ang_v)
+{
+    float rad = fmul(asfloat(0x40490fdbu), ang_v);
+    return fmad(rad, asfloat(0x3e22f983u), fneg(trunc_(fmul(asfloat(0x3e22f983u), rad))));
+}
+
 // ---------------------------------------------------------------------------------------------------
 // The surface's normal from the depths beside the pixel (0x05ec..0x0814; be6c 0x62c..0x880, 0x8f90..0x915c). target: width, height and one over each.
 float3 geometric_normal(uint px, uint py, float4 target, float3 ray, float lin_z)
@@ -655,7 +684,7 @@ float edge_light(ShadowEdge e, float s, float c, float z, uint2 of)
     float pen = sum_w != 0.0f ? fmul(avg_z, e.z_mul) : 0.0f;
     pen = max(0.031250f, saturate(fmul(pen, rcp_(e.pen_r))));
     float pen_r2 = fmul(pen, pen);
-    float acc_lit = e.away ? asfloat(0x3a800000u) : fmul(0.000325520843f, cmp_sum);
+    float acc_lit = e.away ? asfloat(0x3a800000u) : fmul(asfloat(0x3a800000u), light);
     [loop]
     for (uint k2 = 0u; k2 < of.y; ++k2)
     {
@@ -730,7 +759,7 @@ float edge_light_tinted(ShadowEdge e, float s, float c, float z, out float3 tint
     float2 pen = select(sum_w != 0.0f, fmul2(avg_z, e.z_mul), 0.0f);
     pen = max(0.031250f, saturate(fmul2(pen, rcp_(e.pen_r))));
     float2 pen_r2 = fmul2(pen, pen);
-    float acc_lit = e.away ? asfloat(0x3a800000u) : fmul(0.000325520843f, cmp_sum);
+    float acc_lit = e.away ? asfloat(0x3a800000u) : fmul(asfloat(0x3a800000u), third);
     [loop]
     for (uint k2 = 0u; k2 < 12u; ++k2)
     {
@@ -767,7 +796,7 @@ float edge_light_tinted(ShadowEdge e, float s, float c, float z, out float3 tint
 float noise_at(uint2 at, uint frame_id)
 {
     float bn_raw = tex_0_5e0.Load(int4(uint3(at & 63u, 0u), 0)).x;
-    return fract_(fmad(0.618034f, float(frame_id & 0x3fu), bn_raw));
+    return fract_(fadd(fmul(asfloat(0x3f1e377au), float(frame_id & 0x3fu)), bn_raw));
 }
 
 // What a thread keeps of its pixel over a barrier, in one word; the stencil's eight bits lie above.
@@ -1530,12 +1559,14 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         bool looks = cascades_on && (kept & KEPT_LIGHT) != 0u;
         if (looks)
         {
-            float j_sin = sin_turns(jitter);
-            float j_cos = cos_turns(jitter);
+            float j_ang = work == 0u ? work0_turns(jitter) : jitter;
+            float j_sin = sin_turns(j_ang);
+            float j_cos = cos_turns(j_ang);
 #if SUN_TINTED
             bool tinted = (marks & (1u << (MARK_TINT + 4u * work + (kept & KEPT_SLOT)))) != 0u;
             edge.wide = wide || tinted;
-            marked = edge.wide;
+            if (work == 0u)
+                marked = edge.wide;
             [branch]
             if (tinted && work == 0u)
                 first_look = edge_light_tinted(edge, j_sin, j_cos, sm_z, tint);
@@ -1543,12 +1574,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 first_look = edge_light(edge, j_sin, j_cos, sm_z, tinted || work == 0u ? TWELVE : EIGHT);
 #else
             edge.wide = wide;
-            marked = wide;
+            if (work == 0u)
+                marked = wide;
             first_look = edge_light(edge, j_sin, j_cos, sm_z, EIGHT);
 #endif
-            // (What matters is whether all say the same, so nought has one sign.)
-            if (work == 0u)
-                meet(kept & KEPT_SLOT, first_look == 0.0f ? 0u : asuint(first_look));
+            meet_look(4u * work + (kept & KEPT_SLOT), first_look);
         }
 
         GroupMemoryBarrierWithGroupSync();
@@ -1571,17 +1601,30 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
             colour = 1.0f;
             if (cascades_on)
             {
-                // The second look (be6c 0x2420..0x2b48; 922e 0x3620..0x3d60). In the partner's own work the title looks twice as well, but the light it
-                // stores there is the first look's: of the second it only asks whether the work goes on (with the clouds, the half-size shadow and the
-                // march) where the first has no more than a ten-thousandth. Here it goes by the first alone. So where that is above nought and, with what
-                // dims it, not above a ten-thousandth, the two store another number, and both are a hundredth at the most.
-                float second_look = work == 0u ? first_look : 0.0f;
-                if (work == 0u && meets[slot] != meets[slot + MOST])
+                // The second look (be6c 0x2420..0x2b48, 0xac54..0xb37c; 922e 0x3620..0x3d60, 0xd8c8..0xe000).
+                // In work 0 light.y is stored for the partner when !apart. In work 1 light.y is never stored; it only
+                // gates cloud/AO/contact-shadow march via `any(0.0001f < light)`. Since `saturate(fade_add + second_look) <= 1`,
+                // whenever `saturate(fade_add + first_look) >= 1` we always have `light.y <= light.x` so second_look cannot
+                // flip any gate; and at `first_look == 0 && fade_add == 0` with contact-shadow mode 1 off, `light.x`
+                // stays 0 through every product and no wave mark is raised.
+                uint meet_slot = 4u * work + slot;
+                bool need_second = meets[meet_slot] != meets[meet_slot + MOST];
+                if (work == 1u && need_second)
+                {
+                    bool lit_max = saturate(fadd(fade_add, first_look)) >= 1.0f;
+                    bool mode1 = (view_dword(cbv_at(e_1_120, 252u), 0u) & 0x20u) != 0u;
+                    bool dark_dead = (first_look == 0.0f) && (fade_add == 0.0f) && !mode1;
+                    need_second = !lit_max && !dark_dead;
+                }
+                float second_look = first_look;
+                if (need_second)
                 {
                     float other = noise_at(uint2(px ^ 1u, py), frame_id);
+                    float o_ang = work == 0u ? work0_turns(other) : other;
                     edge.wide = wide;
-                    marked = wide;
-                    second_look = edge_light(edge, sin_turns(other), cos_turns(other), sm_z, EIGHT);
+                    if (work == 0u)
+                        marked = wide;
+                    second_look = edge_light(edge, sin_turns(o_ang), cos_turns(o_ang), sm_z, EIGHT);
                 }
 #if !SUN_TINTED
                 // ---- Colored shadow tint (0x2568..0x25b4; be6c 0x1d3c, 0x2b4c..0x2b94) ----
@@ -1591,7 +1634,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 float vis_s = saturate(fadd(fade_add, 1.0f));
                 light = float2(
                     mul_legacy(vis_s, saturate(fadd(fade_add, first_look))),
-                    work == 0u ? mul_legacy(vis_s, saturate(fadd(fade_add, second_look))) : 0.0f);
+                    mul_legacy(vis_s, saturate(fadd(fade_add, second_look))));
                 colour = float3(
                     saturate(fadd(fade_add, tint.x)),
                     saturate(fadd(fade_add, tint.y)),
@@ -1640,7 +1683,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             uint nib = bfe_u32(0x18476352u, ((rem9 << 2u) + 0x1cu) & 0x1cu, 4u);
                             ang_v = fmul(0.1f, float(nib & 0xffu));
                         }
-                        float half_ang = fmad(ang_v, 0.5f, fneg(trunc_(fmul(0.5f, ang_v))));
+                        float half_ang = work == 0u ? work0_half_turns(ang_v) : fmad(ang_v, 0.5f, fneg(trunc_(fmul(0.5f, ang_v))));
                         float sa = sin_turns(half_ang);
                         float ca = cos_turns(half_ang);
 

@@ -64,7 +64,7 @@ const IDLE_PRIORITY_CLASS: u32 = 0x40;
 
 /// The switches that choose the forms of an NVIDIA card's programs (`native/`'s `render/nvidia.rs`), and the one for the pipelines runs usually draw with
 /// (its `render/usual.rs`).
-const FORMS: [&str; 19] = [
+const FORMS: [&str; 25] = [
     "XIAOHU_NATIVE_GROUND_PLANTS",
     "XIAOHU_NATIVE_BONED_THINGS",
     "XIAOHU_NATIVE_LEAVES",
@@ -82,8 +82,14 @@ const FORMS: [&str; 19] = [
     "XIAOHU_NATIVE_MESH_TRIM",
     "XIAOHU_NATIVE_AS_TRANSLATED",
     "XIAOHU_NATIVE_USUAL_LIST",
-    // (No form, but another program in a pipeline all the same: `render/renewed.rs`.)
+    // (No form, but another program in a pipeline all the same: `render/renewed.rs`, `render/faster_rays.rs`, `engine/parts.rs`.)
     "XIAOHU_NATIVE_FAST_SUN_ALPHA",
+    "XIAOHU_NATIVE_FASTER_RAYLESS",
+    "XIAOHU_NATIVE_CULL_READS",
+    "XIAOHU_NATIVE_SMALL_MESHLETS",
+    "XIAOHU_NATIVE_SHORT_LEAVES",
+    "XIAOHU_NATIVE_SAVINGS",
+    "XIAOHU_NATIVE_FAST_SUN_CHEQUERED",
     // (The G-buffer's single-target form before play: `render/ahead.rs`.)
     "XIAOHU_NATIVE_PC_RENDER_SINGLE_TARGET",
 ];
@@ -125,11 +131,14 @@ pub(super) struct Job {
     pub(super) faster_rays: bool,
     /// The game will draw with what "Leaner drawing of objects on NVIDIA" asks for (`super::leaner_objects`). The program that compiles reads the same row itself.
     pub(super) leaner_objects: bool,
+    /// Ray tracing is off on an NVIDIA card, where 4.3.2 `SAVINGS` turns on rayless programs (`FASTER_RAYLESS`, `CLOSER_PLANTS`).
+    pub(super) without_rays: bool,
 }
 
 /// Say so in a job's command line; else there is a `-`.
 const FASTER_RAYS: &str = "faster-rays";
 const LEANER_OBJECTS: &str = "leaner-objects";
+const WITHOUT_RAYS: &str = "without-rays";
 
 impl Job {
     fn folder(&self) -> &Path {
@@ -142,6 +151,7 @@ impl Job {
         other.arg(what).arg(&self.program).arg(&self.threads).arg(self.log.as_deref().unwrap_or(Path::new("-"))).arg(&self.card).arg(&self.cache);
         other.arg(if self.faster_rays { FASTER_RAYS } else { "-" });
         other.arg(if self.leaner_objects { LEANER_OBJECTS } else { "-" });
+        other.arg(if self.without_rays { WITHOUT_RAYS } else { "-" });
         Ok(other)
     }
 
@@ -154,11 +164,14 @@ impl Job {
         if self.leaner_objects {
             of += &format!("\n{LEANER_OBJECTS}");
         }
+        if self.without_rays {
+            of += &format!("\n{WITHOUT_RAYS}");
+        }
         name(&of, self.folder())
     }
 
     pub(super) fn read(given: &[PathBuf]) -> Result<Job> {
-        let [program, threads, log, card, cache, faster_rays, leaner_objects] = given else { bail!("not such a job: {given:?}") };
+        let [program, threads, log, card, cache, faster_rays, leaner_objects, without_rays] = given else { bail!("not such a job: {given:?}") };
         Ok(Job {
             program: program.clone(),
             threads: threads.to_str().filter(|n| *n == "one" || n.parse::<usize>().is_ok()).context("the number of threads")?.to_owned(),
@@ -167,6 +180,7 @@ impl Job {
             cache: cache.clone(),
             faster_rays: faster_rays == Path::new(FASTER_RAYS),
             leaner_objects: leaner_objects == Path::new(LEANER_OBJECTS),
+            without_rays: without_rays == Path::new(WITHOUT_RAYS),
         })
     }
 
@@ -691,13 +705,13 @@ mod tests {
     use std::cell::RefCell;
 
     fn job(at: &Path) -> Job {
-        Job { program: at.join("native").join(super::super::PROGRAM), threads: "9".into(), log: None, card: "card one".into(), cache: at.join("cache"), faster_rays: false, leaner_objects: false }
+        Job { program: at.join("native").join(super::super::PROGRAM), threads: "9".into(), log: None, card: "card one".into(), cache: at.join("cache"), faster_rays: false, leaner_objects: false, without_rays: false }
     }
 
     #[test]
     fn a_job_comes_through_the_command_line() {
-        for (log, faster_rays, leaner_objects) in [(None, true, false), (Some(PathBuf::from("C:/logs/a b.log")), false, true), (None, true, true)] {
-            let job = Job { log, faster_rays, leaner_objects, ..job(Path::new("C:/games")) };
+        for (log, faster_rays, leaner_objects, without_rays) in [(None, true, false, false), (Some(PathBuf::from("C:/logs/a b.log")), false, true, true), (None, true, true, true)] {
+            let job = Job { log, faster_rays, leaner_objects, without_rays, ..job(Path::new("C:/games")) };
             let given: Vec<_> = job.command("native-later").unwrap().get_args().skip(1).map(PathBuf::from).collect();
             assert_eq!(Job::read(&given).unwrap(), job);
         }
@@ -763,6 +777,7 @@ mod tests {
         let faster = Job { faster_rays: true, ..job.clone() };
         let leaner = Job { leaner_objects: true, ..job.clone() };
         let both = Job { faster_rays: true, leaner_objects: true, ..job.clone() };
+        let rayless = Job { without_rays: true, ..job.clone() };
         assert!(!faster.is_done() && !leaner.is_done() && !both.is_done());
         faster.is_all_made(&faster.made_for(), 17).unwrap();
         assert!(faster.is_done() && !leaner.is_done() && !both.is_done() && !job.is_done());
@@ -770,6 +785,9 @@ mod tests {
         assert!(leaner.is_done() && !faster.is_done() && !both.is_done() && !job.is_done());
         both.is_all_made(&both.made_for(), 17).unwrap();
         assert!(both.is_done() && !faster.is_done() && !leaner.is_done() && !job.is_done());
+        assert!(!rayless.is_done());
+        rayless.is_all_made(&rayless.made_for(), 17).unwrap();
+        assert!(rayless.is_done() && !faster.is_done() && !leaner.is_done() && !both.is_done() && !job.is_done());
         job.is_all_made(&job.made_for(), 17).unwrap();
         assert!(job.is_done());
         assert!(!Job { card: "card two".into(), ..job }.is_done());
@@ -978,5 +996,12 @@ mod tests {
         stop_later(&folder);
         other.join().unwrap();
         assert!(held(&folder.join(LOCK)).is_some() && !folder.join(STOP).exists());
+    }
+
+    #[test]
+    fn forms_watch_the_432_savings_switches() {
+        for switch in ["XIAOHU_NATIVE_SAVINGS", "XIAOHU_NATIVE_FASTER_RAYLESS", "XIAOHU_NATIVE_SHORT_LEAVES", "XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS"] {
+            assert!(FORMS.contains(&switch), "{switch}");
+        }
     }
 }

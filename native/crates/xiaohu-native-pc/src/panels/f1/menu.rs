@@ -12,7 +12,7 @@ use crate::panels::f1::base::gpu::overlay;
 
 use crate::panels::f1::base::modules::gameinput::mouse;
 
-use super::{Pick, State, share, state};
+use super::{Pick, State, i18n, share, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -219,7 +219,7 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     s.menu.values = Some(v);
     super::fits::refresh_fg_tip(s);
     if s.menu.unread {
-        s.menu.note = Some("Not kept yet: another program holds the menu's file.".to_owned());
+        s.menu.note = Some(i18n::text("look.note.not_kept").to_owned());
         return;
     }
     if let Err(e) = super::save(&super::menu_path(&s.path), &text) {
@@ -438,9 +438,9 @@ fn move_menu(s: &mut State, keys: &[u8], fresh: &[u8], pad: u32, before_pad: u32
     crate::panels::f1::base::gpu::overlay::set_menu_position(x, y);
     set_value(s, "menu_position", Some(&format!("{x},{y}")));
     s.menu.note = Some(if (x, y) == (50, 50) {
-        "Menu in the middle. Ctrl + arrows (pad: View + d-pad) move it.".to_owned()
+        i18n::text("look.note.menu_middle").to_owned()
     } else {
-        format!("Menu moved ({x}% across, {y}% down). Ctrl + Home puts it back in the middle.")
+        i18n::format("look.note.menu_moved", &[&x, &y])
     });
     true
 }
@@ -580,26 +580,23 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
             let meta = mouse::CONTROLS[rb.control_idx.min(mouse::CONTROLS.len() - 1)];
+            let name_of_it = i18n::lookup(&mouse::name_key(meta.key)).unwrap_or(meta.label);
             // Esc cancels, except on the Menu and Pause rows, where it is the key asked for.
             if vk == 0x1B && !matches!(meta.key, "menu" | "pause") {
-                s.menu.note = Some("Rebind cancelled.".to_owned());
+                s.menu.note = Some(i18n::text("look.note.rebind_cancelled").to_owned());
             } else if vk == 0x2E {
                 match mouse::clear_control(meta.key) {
                     Ok(path) => {
-                        s.menu.note = Some(format!(
-                            "Cleared {} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
+                        s.menu.note = Some(i18n::format("look.note.rebind_cleared", &[&name_of_it, &path.file_name().unwrap_or_default().to_string_lossy()]));
                     }
                     Err(e) => {
-                        s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
+                        s.menu.note = Some(i18n::format("look.note.rebind_clear_failed", &[&name_of_it, &e]));
                     }
                 }
             } else {
                 let bound = if rb.add { mouse::add_control_key(meta.key, vk) } else { mouse::rebind_control(meta.key, vk) };
                 let shared = mouse::rows_sharing_key(meta.key, vk);
-                let also = if shared.is_empty() { String::new() } else { format!(" Also on: {}.", shared.join(", ")) };
+                let also = if shared.is_empty() { String::new() } else { format!(" {}", i18n::format("look.note.rebound_also", &[&shared.join(", ")])) };
                 match bound {
                     Ok((name, path)) => {
                         tracing::info!(
@@ -608,17 +605,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             name,
                             path.display()
                         );
-                        s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).{also}",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
+                        let says = i18n::format("look.note.rebound", &[&name_of_it, &name, &path.file_name().unwrap_or_default().to_string_lossy()]);
+                        s.menu.note = Some(format!("{says}{also}"));
                     }
                     Err(e) => {
-                        s.menu.note = Some(format!(
-                            "Bound {} live, but could not save controls.ini ({e}).",
-                            meta.label
-                        ));
+                        s.menu.note = Some(i18n::format("look.note.rebound_unsaved", &[&name_of_it, &e]));
                     }
                 }
             }

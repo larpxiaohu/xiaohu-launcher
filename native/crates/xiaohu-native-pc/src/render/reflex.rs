@@ -382,7 +382,7 @@ fn api() -> Option<Way> {
     let lead_on = lead_always();
     let asked = || lifted(meant(WANTED.load(Relaxed), needed(streamline::needs_reflex(), generates, CHOSEN.load(Relaxed))), LIGHT.load(Relaxed), ACTIVE.load(Relaxed), generates || own || lead_on);
     let wanted = if RESTS.load(Relaxed) { OFF } else { waited(asked(), generates, own, lead_on) };
-    let wanted = plain(within(wanted, MIN_QUEUE.on() && !NOT_WITHIN.load(Relaxed)), UNMARKED.on());
+    let wanted = plain(within(wanted, (MIN_QUEUE.on() || super::lead_depth::gave_up()) && !NOT_WITHIN.load(Relaxed)), UNMARKED.on());
     if GIVEN.load(Acquire) != wanted {
         give(wanted);
     }

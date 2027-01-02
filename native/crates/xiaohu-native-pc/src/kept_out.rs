@@ -155,8 +155,12 @@ fn every_program_that_comes_compiled_has_its_source() {
     for entry in std::fs::read_dir(&programs).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         let Some(name) = name.strip_suffix(".dxil") else { continue };
-        let source = format!("{}.compute.hlsl", name.trim_end_matches(".tabled"));
-        assert!(programs.join(&source).is_file() || replaced.join(&source).is_file(), "{name}.dxil: there is no {source}");
+        let stem = name.trim_end_matches(".tabled");
+        let has_source = ["compute", "mesh", "pixel"].iter().any(|stage| {
+            let source = format!("{stem}.{stage}.hlsl");
+            programs.join(&source).is_file() || replaced.join(&source).is_file()
+        });
+        assert!(has_source, "{name}.dxil: there is no {stem}.compute/mesh/pixel.hlsl");
         looked_at += 1;
     }
     assert!(looked_at >= 13, "only {looked_at}");
