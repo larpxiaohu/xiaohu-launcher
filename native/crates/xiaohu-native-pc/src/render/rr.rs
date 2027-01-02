@@ -133,6 +133,13 @@ pub(super) fn raw_wanted() -> bool {
     on() && (RAW.load(Relaxed) || own_numbers())
 }
 
+/// `XIAOHU_NATIVE_RR_PACK=1` (off by default): the programs that come out otherwise with Ray Reconstruction on, which `render.rr.pack` holds, stand
+/// before the pack's own ([`super::pack::Pack::with_rr`]). Only with the pictures it makes; to see it change what is drawn, those programs need a place to
+/// write to and DLSS its guides, which is not here yet.
+pub(super) fn rr_pack_wanted() -> bool {
+    on() && xiaohu_native_core::switch::on("XIAOHU_NATIVE_RR_PACK")
+}
+
 pub(super) fn raw_is_there(there: bool) {
     RAW_THERE.store(there, Relaxed);
     if raw_wanted() && !RAW.load(Relaxed) {

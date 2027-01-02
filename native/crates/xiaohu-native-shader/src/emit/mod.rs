@@ -175,15 +175,26 @@ pub(crate) struct SampleCycle {
 }
 
 static NO_RR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// On for a pack made for Ray Reconstruction ([`set_rr`]), whatever the environment says.
+static RR_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_no_rr() {
     NO_RR.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Turns it on for a pack made anew with Ray Reconstruction's programs (`render.rr.pack`), after [`set_no_rr`] of the card.
+pub fn set_rr() {
+    NO_RR.store(false, std::sync::atomic::Ordering::Relaxed);
+    RR_FORCED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `XIAOHU_NATIVE_RR=1`: Ray Reconstruction is active.
 pub fn rr_enabled() -> bool {
     if NO_RR.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
+    }
+    if RR_FORCED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
     }
     static RR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *RR.get_or_init(|| std::env::var_os("XIAOHU_NATIVE_RR").is_some_and(|v| v == "1"))

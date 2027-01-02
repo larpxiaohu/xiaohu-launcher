@@ -180,6 +180,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     if super::rr::raw_wanted() {
         pack = pack.with_raw(&places.programs.with_file_name("render.raw.pack"));
     }
+    if super::rr::rr_pack_wanted() {
+        pack = pack.with_rr(&places.programs.with_file_name("render.rr.pack"));
+    }
     let pack = Arc::new(pack.with_more(&places.more()));
     super::rr::raw_is_there(pack.any_raw());
     let most = std::env::var("XIAOHU_NATIVE_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);

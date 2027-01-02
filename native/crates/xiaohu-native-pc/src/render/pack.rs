@@ -167,6 +167,8 @@ pub struct Pack {
     others: Option<PathBuf>,
     /// See [`Self::with_raw`].
     raw: Option<Box<Pack>>,
+    /// See [`Self::with_rr`].
+    rr: Option<Box<Pack>>,
     /// See [`Self::with_more`].
     more: Option<Box<Pack>>,
     /// It is such a pack of raw forms.
@@ -199,7 +201,25 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, more: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false) })
+        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, rr: None, more: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false) })
+    }
+
+    /// With the programs of `file` that come out otherwise with Ray Reconstruction (`render.rr.pack`, `XIAOHU_NATIVE_RR_PACK=1`), which stand before
+    /// this pack's own of the same hash: `xiaohu-native.exe` makes them for players who ask for them. Without the file it is this pack.
+    pub(crate) fn with_rr(self, file: &Path) -> Self {
+        if !file.is_file() {
+            return self;
+        }
+        match Self::open(file) {
+            Ok(rr) => {
+                tracing::info!("PC renderer: {} programs of Ray Reconstruction stand before the pack's (render.rr.pack)", rr.programs.len());
+                Self { rr: Some(Box::new(Self { is_raw: true, ..rr })), ..self }
+            }
+            Err(why) => {
+                tracing::warn!("PC renderer: no programs of Ray Reconstruction: {why}");
+                self
+            }
+        }
     }
 
     /// With the programs of `file` as the raw forms of its own ([`raw_of`]), if it is there: `xiaohu-native.exe` makes one for players who want raw
@@ -281,6 +301,10 @@ impl Pack {
     pub fn program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
         if let Some(raw) = self.raw.as_ref().filter(|raw| raw.has(raw_of(hash), stage)) {
             return raw.program(raw_of(hash), stage);
+        }
+        // (The same hash, of the small pack that stands before this one: a pack of its own, so no key of the usual one can be taken for it.)
+        if let Some(rr) = self.rr.as_ref().filter(|rr| rr.has(hash, stage)) {
+            return rr.program(hash, stage);
         }
         if let Some(more) = self.behind((hash, stage, USUAL)) {
             return more.program(hash, stage);
@@ -377,13 +401,13 @@ impl Pack {
     /// Whether `code` is out of the file and not what was written there: then a refusal says nothing of the program. (Its name would not tell: a container
     /// has the sum of its bytes in front, and that may be as it was.)
     pub(super) fn came_to_harm(&self, code: &Code) -> bool {
-        let mut packs = [Some(self), self.raw.as_deref(), self.more.as_deref()].into_iter().flatten().filter(|pack| Arc::ptr_eq(&pack.map, &code.map));
+        let mut packs = [Some(self), self.raw.as_deref(), self.rr.as_deref(), self.more.as_deref()].into_iter().flatten().filter(|pack| Arc::ptr_eq(&pack.map, &code.map));
         packs.any(|pack| pack.programs.iter().any(|e| e.at + e.bindings == code.at && e.code == code.len && !pack.is_as_written(e)))
     }
 
     /// [`Self::look`] for a code the card refuses. (One that is not out of the file has nothing to do with it.)
     pub(super) fn look_at(&self, code: &Code) {
-        for pack in [Some(self), self.raw.as_deref(), self.more.as_deref()].into_iter().flatten().filter(|pack| Arc::ptr_eq(&pack.map, &code.map) && !pack.damaged.load(Relaxed)) {
+        for pack in [Some(self), self.raw.as_deref(), self.rr.as_deref(), self.more.as_deref()].into_iter().flatten().filter(|pack| Arc::ptr_eq(&pack.map, &code.map) && !pack.damaged.load(Relaxed)) {
             pack.programs.iter().filter(|e| e.at + e.bindings == code.at && e.code == code.len).for_each(|e| pack.look(e));
         }
     }
@@ -641,6 +665,29 @@ pub(crate) mod tests {
         drop(both);
         std::fs::write(&file, [1; 64]).unwrap();
         assert!(!pack("raw-broken", &[one(OF, b"usual")]).with_raw(&file).any_raw());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_program_of_ray_reconstruction_stands_before_the_usual_one() {
+        const OF: u64 = 0x11;
+        const ALONE: u64 = 0x22;
+        let one = |hash: u64, code: &[u8]| (hash, 2u8, USUAL, Data::of(PIXEL).written(), code.to_vec());
+        let file = std::env::temp_dir().join(format!("xiaohu-native-rr-{}.pack", std::process::id()));
+        std::fs::write(&file, written(&[one(OF, b"rr")])).unwrap();
+        let both = pack("rr", &[one(OF, b"usual"), one(ALONE, b"alone")]).with_rr(&file);
+        let code = |hash| both.program(hash, Stage::Pixel).map(|p| p.code.to_vec());
+        // (The same hash, from the small pack: what is not there stays the pack's own.)
+        assert_eq!([code(OF), code(ALONE)], [Ok(b"rr".to_vec()), Ok(b"alone".to_vec())]);
+        assert!(code(0x33).is_err());
+        // (It stands before a form of the pack's own too: another stage of the program is not touched.)
+        let with_plain = pack("rr-plain", &[(OF, 2u8, USUAL, Data::of(PIXEL).written(), b"usual".to_vec()), (OF, 2u8, PLAIN, vec![], b"plain".to_vec())]).with_rr(&file);
+        assert_eq!((with_plain.program(OF, Stage::Pixel).unwrap().code.to_vec(), with_plain.plain(OF, Stage::Pixel).unwrap().to_vec()), (b"rr".to_vec(), b"plain".to_vec()));
+        drop((both, with_plain));
+        // (A pack that is not there, or no pack, changes nothing.)
+        assert_eq!(pack("rr-none", &[one(OF, b"usual")]).with_rr(Path::new(r"C:\there is no such pack")).program(OF, Stage::Pixel).unwrap().code.to_vec(), b"usual".to_vec());
+        std::fs::write(&file, [1; 64]).unwrap();
+        assert_eq!(pack("rr-broken", &[one(OF, b"usual")]).with_rr(&file).program(OF, Stage::Pixel).unwrap().code.to_vec(), b"usual".to_vec());
         let _ = std::fs::remove_file(&file);
     }
 

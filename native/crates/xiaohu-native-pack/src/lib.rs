@@ -709,6 +709,12 @@ impl Before {
         Ok(Self { file: Mutex::new(file), list })
     }
 
+    /// Whether program `m` is as it stands there: the same code and what it binds.
+    fn same(&self, m: &Made) -> bool {
+        let Some(entry) = self.list.get(&(m.hash, m.stage)).copied() else { return false };
+        self.one(m.hash, m.stage, entry).is_some_and(|there| there.code == m.code && there.bindings == m.bindings)
+    }
+
     /// Program `hash` as it stands there, if it is whole and would come out the same.
     fn has(&self, hash: u64) -> Option<Vec<Made>> {
         // (Ours are only copied: always as this version has them.)
@@ -872,7 +878,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     let around = if card.nvidia { Some(nvidia::Around::look(all, &behind, threads).map_err(of)?) } else { None };
     let taken = |hash| before.as_ref().and_then(|before| before.has(hash));
     let refused: &[u64] = if card.nvidia { &REFUSED } else { &[] };
-    make_of(containers, card, &taken, refused, around.as_ref(), work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
+    make_of(containers, card, &taken, refused, around.as_ref(), work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)), false)
 }
 
 /// [`make`] of programs that did not come with the game's own: what a pixel program of these stands behind cannot be told from them alone (a mod
@@ -890,7 +896,7 @@ pub fn make_others<C: AsRef<[u8]> + Sync>(
     let pixel = |container: &[u8]| guarded(|| native(container)).is_ok_and(|native| native.stage == HwStage::Ps);
     make_of(containers, card, &|_| None, refused, None, work, out, threads, check, tell, &|hash, container| {
         program(hash, container, card.nvidia && pixel(container))
-    })
+    }, false)
 }
 
 /// [`make`] of the raw forms ([`raw_program`]), each under the program's own hash: a pack to stand beside the other.
@@ -903,7 +909,37 @@ pub fn make_raw<C: AsRef<[u8]> + Sync>(
     check: Check<'_>,
     tell: &dyn Fn(u64, u64),
 ) -> Result<Went, String> {
-    make_of(containers, card, &|_| None, &[], None, work, out, threads, check, tell, &raw_program)
+    make_of(containers, card, &|_| None, &[], None, work, out, threads, check, tell, &raw_program, false)
+}
+
+/// [`make`] of the programs that come out otherwise with Ray Reconstruction on (`emit::set_rr`), each under the program's own hash: a small pack to
+/// stand before the pack the renderer has. `normal`: that pack, whose file is read for what it holds: only what differs from it goes in (all, where it
+/// cannot be read).
+pub fn make_rr<C: AsRef<[u8]> + Sync>(
+    containers: &[(u64, C)],
+    card: Card,
+    normal: Option<&Path>,
+    work: &Path,
+    out: &Path,
+    threads: usize,
+    check: Check<'_>,
+    tell: &dyn Fn(u64, u64),
+) -> Result<Went, String> {
+    let of = |e: std::io::Error| format!("{}: {e}", out.display());
+    let (with, _) = wanted(containers);
+    let all: &[(u64, &[u8])] = if card.nvidia { &with } else { &[] };
+    let behind = behind_meshes(all, threads).map_err(of)?;
+    let there = normal.and_then(|path| Before::open(path).ok());
+    let make = move |hash: u64, container: &[u8]| -> Vec<Result<Made, Missing>> {
+        program(hash, container, behind.contains(&hash))
+            .into_iter()
+            .filter(|made| match made {
+                Ok(m) => there.as_ref().is_none_or(|there| !there.same(m)),
+                Err(_) => true,
+            })
+            .collect()
+    };
+    make_of(containers, card, &|_| None, &[], None, work, out, threads, check, tell, &make, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -919,8 +955,13 @@ fn make_of<C: AsRef<[u8]> + Sync>(
     check: Check<'_>,
     tell: &dyn Fn(u64, u64),
     of_container: &(dyn Fn(u64, &[u8]) -> Vec<Result<Made, Missing>> + Sync),
+    rr: bool,
 ) -> Result<Went, String> {
     set_card(card);
+    // (With the card's rule of no Ray Reconstruction undone: a pack made with it on, `render.rr.pack`.)
+    if rr {
+        emit::set_rr();
+    }
     let of = |e: std::io::Error| format!("{}: {e}", out.display());
     let mut seen = HashSet::new();
     let (mut containers, left_out) = wanted(containers);
@@ -1242,6 +1283,30 @@ mod tests {
         // No pack at all, or something else: everything is made.
         std::fs::write(&old, b"something else").unwrap();
         assert!(Before::open(&old).is_err() && Before::open(&at.0.join("none")).is_err());
+    }
+
+    /// What a pack holds of a program: only what differs from it goes into the pack made for Ray Reconstruction.
+    #[test]
+    fn ray_reconstructions_pack_takes_only_what_differs() {
+        let at = Folder::new("rr");
+        let out = at.0.join("render.pack");
+        let mut pack = Pack::open(&at.0, CARD).unwrap();
+        for m in [one(3, Stage::Pixel, b"three"), one(3, Stage::Quad, b"three, masked"), one(4, Stage::Compute, b"four")] {
+            pack.put(m.hash, &m).unwrap();
+        }
+        pack.finish(&out).unwrap();
+        let before = Before::open(&out).unwrap();
+        assert!(before.same(&one(3, Stage::Pixel, b"three")) && before.same(&one(3, Stage::Quad, b"three, masked")) && before.same(&one(4, Stage::Compute, b"four")));
+        assert!(!before.same(&one(3, Stage::Pixel, b"three, as Ray Reconstruction makes it")));
+        assert!(!before.same(&Made { bindings: vec![8; 5], ..one(4, Stage::Compute, b"four") }));
+        assert!(!before.same(&one(5, Stage::Compute, b"five")));
+        // (Nothing that converts is left out of a pack of nothing, and it is still a pack.)
+        let (work, rr) = (at.0.join("work"), at.0.join("render.rr.pack"));
+        std::fs::create_dir_all(&work).unwrap();
+        let went = make_rr(&[(1, b"no container"), (2, b"no container")], CARD, Some(&out), &work, &rr, 2, &|_| Ok(()), &|_, _| ()).unwrap();
+        assert_eq!(went.missing.iter().map(|m| m.hash).collect::<Vec<_>>(), [1, 2]);
+        let bytes = std::fs::read(&rr).unwrap();
+        assert_eq!((&bytes[..8], &bytes[8..16]), (&TAG[..], &[0; 8][..]));
     }
 
     #[test]

@@ -110,7 +110,9 @@ Our HLSL has no content of the game in it, so its compiled form may be handed ou
 
 `crates/xiaohu-native-pack`, called by the first start (`apps/start/src/native/programs.rs`) or by itself:
 `make-pack <the game's folder> <render.pack> [--check] [--against <a pack>] [--before <a pack>]`. With `--raw` it makes `render.raw.pack` alone: the raw forms of five programs
-of the reflections and twenty-one of the light for Ray Reconstruction (PC_RENDER.md), in a file of the same kind and under the same hashes.
+of the reflections and twenty-one of the light for Ray Reconstruction (PC_RENDER.md), in a file of the same kind and under the same hashes. With `--rr` it makes
+`render.rr.pack` alone: the programs that come out otherwise with Ray Reconstruction on (the same converter, with it on), each under its own hash, and of them
+only those that differ from the pack `--against` names (all, where none does or it cannot be read). The first start makes it with `XIAOHU_NATIVE_RR_PACK=1`.
 
 Programs that are in none of the game's files, because a mod brings them, come one start later: the renderer writes down each it was asked for and does
 not have (`render/met.rs`, `programs-wanted.bin` in the cache), and what is drawn or computed with it is left out in that session. The next start takes

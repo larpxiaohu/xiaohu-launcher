@@ -93,6 +93,26 @@ pub(super) fn raw(game: &Path, folder: &Path, build: &str) -> Result<()> {
     all(game, folder, build, &RAW)
 }
 
+/// The programs that come out otherwise with Ray Reconstruction on, for players who ask for them (`XIAOHU_NATIVE_RR_PACK=1`): a small pack beside the
+/// other, which stays as it is. Only those that differ from `render.pack` go in. (Room for the 151 pixel programs of the note and more.)
+const RR: [Step; 1] =
+    [Step { file: "render.rr.pack", tag: b"XNATIVE2", version: STEPS[0].version, nvidia: STEPS[0].nvidia, label: "native.step.programs", room: 256 << 20, make: Some(super::programs::make_rr) }];
+
+/// Whether the programs for Ray Reconstruction are still to be made.
+pub(super) fn wants_rr(folder: &Path, build: &str) -> bool {
+    !missing(folder, build, &RR).is_empty()
+}
+
+/// That there is for something else.
+pub(super) fn forget_rr(folder: &Path) {
+    let _ = std::fs::remove_file(folder.join(RR[0].file));
+}
+
+/// Makes them.
+pub(super) fn rr(game: &Path, folder: &Path, build: &str) -> Result<()> {
+    all(game, folder, build, &RR)
+}
+
 /// The programs mods bring, which the game's own files do not have ([`super::programs::gather`]): a small pack beside the big one, of the same converter.
 const MORE: [Step; 1] =
     [Step { file: "render.more.pack", tag: b"XNATIVE2", version: STEPS[0].version, nvidia: STEPS[0].nvidia, label: "native.step.programs", room: 64 << 20, make: Some(super::programs::make_more) }];
@@ -140,7 +160,7 @@ fn so_often(step: &Step, folder: &Path, build: &str) -> (PathBuf, String, Option
 
 /// The small pack `file` was made now, `without` some for a crash or with all. Without its note it serves as it is, and the next start makes it again.
 pub(super) fn once_more(folder: &Path, build: &str, file: &str, without: bool) {
-    let Some(step) = RAW.iter().chain(&MORE).find(|step| step.file == file) else { return };
+    let Some(step) = RAW.iter().chain(&RR).chain(&MORE).find(|step| step.file == file) else { return };
     let (word, of, times) = so_often(step, folder, build);
     let times = times.unwrap_or(0);
     if !without {
@@ -222,7 +242,7 @@ const ARCHIVE: &str = "shaders.rpf";
 /// from before it was written down gets the word.)
 pub(super) fn of_this_archive(game: &Path, folder: &Path) {
     let Some(now) = archive(game) else { return };
-    for step in STEPS.iter().chain(&RAW) {
+    for step in STEPS.iter().chain(&RAW).chain(&RR) {
         let Ok(note) = std::fs::read_to_string(step.note(folder)) else { continue };
         match note.lines().nth(1).map(str::trim) {
             Some(was) if was == now => {}
@@ -446,6 +466,23 @@ mod tests {
         std::fs::write(RAW[0].note(&folder), RAW[0].from(GAME, 8)).unwrap();
         assert!(!wants_raw(&folder, GAME) && wants_raw(&folder, OTHER));
         assert!(missing(&folder, GAME, &STEPS).is_empty());
+    }
+
+    /// The pack of the programs that differ with Ray Reconstruction stands beside the other, which stays.
+    #[test]
+    fn the_programs_of_ray_reconstruction_are_made_beside_a_pack_that_stays() {
+        let at = Scratch::new("rr");
+        let folder = at.0.join("native");
+        std::fs::create_dir_all(&folder).unwrap();
+        for step in &STEPS {
+            std::fs::write(folder.join(step.file), b"XNATIVE2").unwrap();
+            std::fs::write(step.note(&folder), step.from(GAME, 8)).unwrap();
+        }
+        assert!(missing(&folder, GAME, &STEPS).is_empty() && wants_rr(&folder, GAME));
+        std::fs::write(folder.join(RR[0].file), b"XNATIVE2").unwrap();
+        std::fs::write(RR[0].note(&folder), RR[0].from(GAME, 8)).unwrap();
+        assert!(!wants_rr(&folder, GAME) && wants_rr(&folder, OTHER));
+        assert!(missing(&folder, GAME, &STEPS).is_empty() && !wants_rr(&folder, GAME));
     }
 
     /// The pack for mods is made where there is something for it, again when more came, and with the big one's version.

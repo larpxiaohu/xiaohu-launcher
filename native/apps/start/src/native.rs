@@ -6,6 +6,7 @@
 //!   `D3D12\D3D12Core.dll` is put there from the package's own;
 //! - `render.pack` is made there once from the game's files ([`making`]);
 //! - `render.raw.pack` is made there for players who want raw reflections (`rr_raw`), beside the other, which stays as it is ([`raw`]);
+//! - `render.rr.pack` is made there for players who ask for the programs of Ray Reconstruction (`XIAOHU_NATIVE_RR_PACK=1`), beside the other, which stays as it is ([`rr_pack`]);
 //! - `render.more.pack` is made there of programs the game asked for that its own files do not have, as mods bring them ([`more`]);
 //! - `render.pipelines`, the list of the engine's pipelines, is no part of the game's files: only the game having run says it. It is joined of what the
 //!   engine created here and what Classic wrote down ([`making::list`], `XIAOHU_NATIVE_LISTS`). Without any, only what needs no list is made before
@@ -278,6 +279,13 @@ fn ready(place: &Place) -> Result<Ready> {
         });
     }
     // (Nor does it need these.)
+    if wants_rr_pack(&place.settings, |var| std::env::var(var).ok()) && making::wants_rr(folder, &made_for) {
+        rr_pack(game, folder, &made_for).unwrap_or_else(|why| {
+            println!("native         the programs for Ray Reconstruction are left out: {why:#}");
+            // (One for another card or game would be taken for them.)
+            making::forget_rr(folder);
+        });
+    }
     more(game, folder, &made_for, &config.cache_dir.join("pipelines/pc/programs-wanted.bin"))
         .unwrap_or_else(|why| println!("native         programs of mods are left out: {why:#}"));
     let made = Command::new(folder.join(parts::MAKER)).arg("pc-program").args([game, program]).arg(crate::build_name()).output().context("making the game's Windows program")?;
@@ -574,6 +582,14 @@ fn wants_raw(settings: &Path, asked: impl Fn(&str) -> Option<String>) -> bool {
         && (on("rr_raw", "XIAOHU_NATIVE_RR_RAW") || is_on(asked("XIAOHU_NATIVE_RR_OWN_NUMBERS").as_deref(), None))
 }
 
+/// Whether the programs for Ray Reconstruction are wanted (`XIAOHU_NATIVE_RR_PACK=1`, off by default): ray tracing is on, and Ray Reconstruction is on by
+/// the environment or in the settings. They are a small pack of their own (`render.rr.pack`), beside the other, which stays as it is.
+fn wants_rr_pack(settings: &Path, asked: impl Fn(&str) -> Option<String>) -> bool {
+    let kept = |key: &str| crate::host::setting(settings, key);
+    let on = |key: &str, var: &str| is_on(asked(var).as_deref(), kept(key).as_deref());
+    rays_on(&asked, kept) && on("ray_reconstruction", "XIAOHU_NATIVE_RR") && is_on(asked("XIAOHU_NATIVE_RR_PACK").as_deref(), None)
+}
+
 /// How the native program has the raw forms made if it finds them missing (`render/rr/made.rs` there): this program, the game's and what they are made
 /// for, with a sign between them that no path has.
 const RAW_BY: &str = "XIAOHU_NATIVE_RAW_BY";
@@ -586,6 +602,12 @@ fn raw_by(own: &Path, game: &Path, build: &str) -> Option<String> {
 fn raw(game: &Path, folder: &Path, build: &str) -> Result<()> {
     println!("native         made from the game's files now: the programs for raw reflections");
     unseen("native-raw", game, folder, build).map(|some| making::once_more(folder, build, "render.raw.pack", some))
+}
+
+/// Has the programs that come out otherwise with Ray Reconstruction made.
+fn rr_pack(game: &Path, folder: &Path, build: &str) -> Result<()> {
+    println!("native         made from the game's files now: the programs for Ray Reconstruction");
+    unseen("native-rr", game, folder, build).map(|some| making::once_more(folder, build, "render.rr.pack", some))
 }
 
 /// Has the programs converted that the game asked for in vain in earlier runs, if there are new ones: its own files do not have them, so mods brought
@@ -612,6 +634,10 @@ fn unseen(what: &str, game: &Path, folder: &Path, build: &str) -> Result<bool> {
         crashed::forget(folder);
         let mut other = Command::new(std::env::current_exe()?);
         tries.tell(&mut other);
+        // (The pack for Ray Reconstruction is converted with Ray Reconstruction on: the converter reads it of the environment.)
+        if what == "native-rr" {
+            other.env("XIAOHU_NATIVE_RR", "1");
+        }
         let ended = other.arg(what).args([game, folder]).arg(build).stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()?;
         let said = String::from_utf8_lossy(&ended.stdout);
         said.lines().filter(|line| line.starts_with("native ")).for_each(|line| println!("{line}"));
@@ -692,6 +718,10 @@ pub(crate) fn helper() -> Option<i32> {
         ("native-raw", [game, folder, build]) => {
             crashed::begin(folder, "render.raw.pack", &build.to_string_lossy());
             making::raw(game, folder, &build.to_string_lossy()).map(|()| 0)
+        }
+        ("native-rr", [game, folder, build]) => {
+            crashed::begin(folder, "render.rr.pack", &build.to_string_lossy());
+            making::rr(game, folder, &build.to_string_lossy()).map(|()| 0)
         }
         ("native-more", [game, folder, build]) => {
             // (What a mod brings may be anything: the game does not wait for ever for it.)
@@ -838,6 +868,23 @@ mod tests {
         // Their random numbers alone.
         assert!(wants("ray_reconstruction = on\nrr_raw = off\n", &[("XIAOHU_NATIVE_RR_OWN_NUMBERS", "1")]));
         assert!(!wants("ray_reconstruction = off\n", &[("XIAOHU_NATIVE_RR_OWN_NUMBERS", "1")]) && !wants("ray_reconstruction = on\n", &[("XIAOHU_NATIVE_RR_OWN_NUMBERS", "0")]));
+    }
+
+    /// Off by itself, and only with rays and Ray Reconstruction on.
+    #[test]
+    fn the_programs_of_ray_reconstruction_are_wanted_with_its_switch() {
+        let at = Scratch::new("wants-rr-pack");
+        let settings = at.0.join("settings.ini");
+        let wants = |text: &str, set: &'static [(&str, &str)]| {
+            std::fs::write(&settings, text).unwrap();
+            wants_rr_pack(&settings, |var| set.iter().find(|(name, _)| *name == var).map(|(_, value)| (*value).to_owned()))
+        };
+        // (Off by itself: neither the menu's row nor the environment of Ray Reconstruction asks for it.)
+        assert!(!wants("ray_reconstruction = on\n", &[]) && !wants("ray_reconstruction = on\n", &[("XIAOHU_NATIVE_RR", "1")]));
+        assert!(wants("ray_reconstruction = on\n", &[("XIAOHU_NATIVE_RR_PACK", "1"), ("XIAOHU_NATIVE_RR", "1")]));
+        assert!(wants("ray_reconstruction = default\n", &[("XIAOHU_NATIVE_RR_PACK", "1"), ("XIAOHU_NATIVE_RR", "1")]));
+        assert!(!wants("ray_reconstruction = on\n", &[("XIAOHU_NATIVE_RR_PACK", "0"), ("XIAOHU_NATIVE_RR", "1")]));
+        assert!(!wants("ray_tracing = off\nray_reconstruction = on\n", &[("XIAOHU_NATIVE_RR_PACK", "1"), ("XIAOHU_NATIVE_RR", "1")]));
     }
 
     #[test]

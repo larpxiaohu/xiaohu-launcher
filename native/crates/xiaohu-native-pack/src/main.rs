@@ -1,15 +1,17 @@
-//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--amd | --rdna2 | --rdna4 | --other] [--raw] [--before <a pack>]`: makes the pack from
-//! the game's files or collected containers. `--raw` makes the raw forms alone, for Ray Reconstruction (`render.raw.pack`). `--check` has each program looked at by Microsoft's validator (of the Windows SDK), `--against` says what a
-//! ready pack has and ours has not (it is only looked at for its list).
+//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--amd | --rdna2 | --rdna4 | --other] [--raw] [--rr] [--before <a pack>]`: makes the pack from
+//! the game's files or collected containers. `--raw` makes the raw forms alone, for Ray Reconstruction (`render.raw.pack`). `--rr` makes the programs that
+//! come out otherwise with Ray Reconstruction on, only those that differ from `--against` (`render.rr.pack`). `--check` has each program looked at by
+//! Microsoft's validator (of the Windows SDK), `--against` says what a ready pack has and ours has not (it is only looked at for its list; with `--rr`,
+//! also for what it holds, which is left out of the small pack).
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use xiaohu_native_shader::emit::validator::Validator;
-use xiaohu_native_pack::{Card, Made, has_raw, hash, make, make_raw, of_game, of_game_raw};
+use xiaohu_native_pack::{Card, Made, has_raw, hash, make, make_raw, make_rr, of_game, of_game_raw};
 
 /// The containers of Xiaohu Native's file: `VICPSHD1`, then each behind its length.
 fn collected(data: &[u8]) -> Result<Vec<&[u8]>, String> {
@@ -45,13 +47,14 @@ fn validator() -> Option<PathBuf> {
 
 fn run() -> Result<(), String> {
     let (mut files, mut check, mut against, mut threads) = (Vec::new(), false, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let (mut raw, mut before) = (false, None);
+    let (mut raw, mut rr, mut before) = (false, false, None);
     let mut card = Card { nvidia: true, amd: false, rdna2: false, lanes: 32, rays: true, rdna4: false, other: xiaohu_native_shader::emit::radeon::otherwise(false, |name| std::env::var(name).ok()) };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
         match a.as_str() {
             "--check" => check = true,
             "--raw" => raw = true,
+            "--rr" => rr = true,
             "--against" => against = arguments.next(),
             // (The pack of the version before, for the same card: what has not changed comes from it.)
             "--before" => before = arguments.next().map(PathBuf::from),
@@ -64,7 +67,10 @@ fn run() -> Result<(), String> {
             _ => files.push(a),
         }
     }
-    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--threads n] [--amd | --rdna2 | --rdna4 | --other] [--no-rays] [--raw]".to_owned()) };
+    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--threads n] [--amd | --rdna2 | --rdna4 | --other] [--no-rays] [--raw] [--rr]".to_owned()) };
+    if raw && rr {
+        return Err("--raw and --rr make two different packs: one at a time".to_owned());
+    }
     let of = |e: std::io::Error| format!("{from}: {e}");
     let containers = if std::path::Path::new(from).is_dir() {
         if raw { of_game_raw(from.as_ref(), threads) } else { of_game(from.as_ref(), threads) }.map_err(of)?
@@ -95,7 +101,9 @@ fn run() -> Result<(), String> {
             eprintln!("{done} of {all}, {:.0} s", began.elapsed().as_secs_f64());
         }
     };
-    let went = if raw {
+    let went = if rr {
+        make_rr(&containers, card, against.as_deref().map(Path::new), &work, out, threads, &looked_at, &tell)?
+    } else if raw {
         make_raw(&containers, card, &work, out, threads, &looked_at, &tell)?
     } else {
         make(&containers, card, before.as_deref(), &work, out, threads, &looked_at, &tell)?

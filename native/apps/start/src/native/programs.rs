@@ -118,6 +118,24 @@ pub(super) fn make_raw(task: &Task) -> Result<()> {
     Ok(())
 }
 
+/// The step that makes `render.rr.pack`: the programs that come out otherwise with Ray Reconstruction on (`XIAOHU_NATIVE_RR=1` in the converter), those
+/// alone that differ from `render.pack` beside it, each under its own hash.
+pub(super) fn make_rr(task: &Task) -> Result<()> {
+    crate::host::mind_memory();
+    let card = task.card.parse().map_err(|()| anyhow!("no kind of card to make programs for: `{}`", task.card))?;
+    let threads = threads();
+    let containers = xiaohu_native_pack::of_game(task.game.parent().context("the game's folder")?, threads).context("reading the game's shaders")?;
+    let normal = task.made.join("render.pack");
+    let went = xiaohu_native_pack::make_rr(&containers, card, Some(&normal), task.work, task.out, threads, &|_| Ok(()), task.tell).map_err(|why| anyhow!(why))?;
+    for m in &went.missing {
+        println!("native         program {:016x} comes out otherwise with Ray Reconstruction and is left out: {}", m.hash, m.why);
+    }
+    let made: usize = went.made.iter().sum();
+    ensure!(made > 0, "none of the game's {} shaders came out otherwise with Ray Reconstruction", containers.len());
+    println!("native         {made} programs come out otherwise with Ray Reconstruction, made for {card}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::Scratch;
