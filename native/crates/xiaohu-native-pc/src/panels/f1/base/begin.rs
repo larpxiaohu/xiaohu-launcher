@@ -199,7 +199,10 @@ const CHOOSE_PROGRAMS: [&str; 8] = [
 /// "Extra fps" since 4.3.1, with "Fastest" ([`extra_by_itself`]).
 ///
 /// "Reflex timing" since 4.3.1, with "More fps" on NVIDIA's cards.
-pub(crate) const BY_THEMSELVES: [&str; 8] = ["more_shaders", "faster_rays", "shorter_waits", "light_halves", SIMPLER, RAYLESS, super::extra_fps::ROW, TIMING];
+///
+/// "Crisp shadows" since 2 Jan 2027, on every card: the engine's own bundle sizes the sun's maps by the card's memory and ray-tracing state
+/// (`engine/crisp_shadows.rs`), so what the row gives at the start is `=1` and its Off is given as `=0` ([`early`]).
+pub(crate) const BY_THEMSELVES: [&str; 9] = ["more_shaders", "faster_rays", "shorter_waits", "light_halves", SIMPLER, RAYLESS, super::extra_fps::ROW, TIMING, "crisp_shadows"];
 
 /// The row "Reflex timing": more frames, or NVIDIA's own sleep with the quickest controls. (Until 4.3.0 it was "Our own lead (Reflex)", Off and On.
 /// An Off of then left no line in the file, so it is not known, and is "More fps" now.)
@@ -258,6 +261,8 @@ fn is_by_itself(row: &str, here: Here) -> bool {
         SIMPLER => SIMPLER_HERE.load(Relaxed),
         super::extra_fps::ROW => extra_by_itself(),
         TIMING => here.nvidia,
+        // (Every card: the engine keeps it inside what the card and its free memory can take.)
+        "crisp_shadows" => true,
         _ => false,
     }
 }
@@ -721,6 +726,7 @@ fn early(row: &str, value: &str) -> Option<&'static str> {
         ("optimised", "2") => Some("2"),
         // (On by itself, so an Off has to be said.)
         (TIMING, "0") => Some("0"),
+        ("crisp_shadows", "0") => Some("0"),
         _ => None,
     }
 }
@@ -1113,6 +1119,10 @@ mod tests {
             // (With every card: what it brings runs only where ray tracing is off.)
             assert_eq!(is_by_itself(RAYLESS, here), crate::engine::parts::RAYLESS_LIGHT_BY_ITSELF);
             assert_eq!(is_by_itself(TIMING, here), here.nvidia);
+            // ("Crisp shadows" on every card: what it is worth is kept by the engine's own memory tiers.)
+            assert!(is_by_itself("crisp_shadows", here) && value_by_itself("crisp_shadows") == "1");
+            assert_eq!(early("crisp_shadows", "0"), Some("0"), "an Off of the player's has to be said, for it is on by itself");
+            assert_eq!(early("crisp_shadows", "1"), Some("1"));
             assert!(["second_queue", "far_detail", "leaner_objects", "rt_faster"].iter().all(|row| !is_by_itself(row, here)));
         }
         // Their rows are Off and On, and name what the parts read.

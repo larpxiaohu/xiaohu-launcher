@@ -51,6 +51,7 @@ const WITHOUT: &[(&str, &str)] = &[
     ("XIAOHU_NATIVE_RAYLESS_LEAN", "0"),
     ("XIAOHU_NATIVE_ESTIMATE_QUICK", "0"),
     (crate::engine::parts::SAVINGS_SWITCH, "0"),
+    ("XIAOHU_NATIVE_CRISP_SHADOWS", "0"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,5 +1,5 @@
-//! The sun's shadows near the eye have sharper edges (`XIAOHU_NATIVE_SHADOW_SHARPNESS=1`, or 5 to 50 for how much; off by itself, and then not one byte of
-//! the title changes).
+//! The sun's shadows near the eye have sharper edges (`XIAOHU_NATIVE_SHADOW_SHARPNESS=1`, or 5 to 50 for how much; turned on at 30 by Crisp shadows,
+//! which is on by itself since 2 Jan 2027, and `=0` or an off word turns it off again; without either, not one byte of the title changes).
 //!
 //! How soft the edge of a shadow is goes by how wide the sun is in the sky, which the title has as half a degree ([`SUN`]) and multiplies by in two places
 //! ([`AT`]). Over the finest of its shadow maps that makes a wide soft rim round people, cars and railings close by. Both places read a number of ours
@@ -16,7 +16,7 @@ use xiaohu_native_loader::{DetourError, near_data, patch};
 use super::parts::SHADOW_SHARPNESS;
 
 const SWITCH: &str = "XIAOHU_NATIVE_SHADOW_SHARPNESS";
-/// With `=1`: four times as narrow. And the least and the most a number can ask for.
+/// With `=1`: `100^0.30`, about twice as narrow. And the least and the most a number can ask for (`50`: ten times as narrow).
 const USUAL: f32 = 30.0;
 const LEAST: f32 = 5.0;
 const MOST: f32 = 50.0;
