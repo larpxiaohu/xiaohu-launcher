@@ -816,11 +816,11 @@ pub(crate) static CONTIGUOUS_TILES: Part = Part::new("contiguous_tiles", "XIAOHU
 
 /// Writes transient ring views to the shader-visible descriptor heap alone, backfilling the plain heap lazily only if a run copies from the slot
 /// (`render/views.rs`, `render/recorder.rs`). Off by itself until measured.
-pub(crate) static RING_SEEN_ONLY: Part = Part::new("ring_seen_only", "XIAOHU_NATIVE_PC_RING_SEEN_ONLY", When::Never);
+pub(crate) static RING_SEEN_ONLY: Part = Part::new("ring_seen_only", "XIAOHU_NATIVE_PC_RING_SEEN_ONLY", When::Always);
 
 /// Coalesces back-to-back `ExecuteCommandLists` submissions on each queue until a wait, write, signal, present, idle drain, or batch cap
 /// (`render/submit.rs`, `render/objects.rs`). Off by itself until measured.
-pub(crate) static SUBMIT_BATCH: Part = Part::new("submit_batch", "XIAOHU_NATIVE_PC_SUBMIT_BATCH", When::Never);
+pub(crate) static SUBMIT_BATCH: Part = Part::new("submit_batch", "XIAOHU_NATIVE_PC_SUBMIT_BATCH", When::Always);
 
 /// Keeps what the archives give most often unpacked in memory (`system/hot_rpf.rs`), and lets what is asked for seldom go first. Held off, nothing is given
 /// out of it, but it is filled all the same. Off by itself until measured.
@@ -835,15 +835,15 @@ pub(crate) static FOUND_DIRECT: Part = Part::new("found_direct", "XIAOHU_NATIVE_
 /// The shift and the stride of a view go to the card's two lists only where the slot had others before (`render/views.rs`, `list`). Each such word is a
 /// write into the card's memory, past the processor's cache, that the next locked instruction waits for; and most slots are given what they had. Off by
 /// itself until measured, by the processor's time and not the frame's.
-pub(crate) static LISTS_ONCE: Part = Part::new("lists_once", "XIAOHU_NATIVE_PC_LISTS_ONCE", When::Never);
+pub(crate) static LISTS_ONCE: Part = Part::new("lists_once", "XIAOHU_NATIVE_PC_LISTS_ONCE", When::Always);
 
 /// Buffer views that draws describe themselves keep a slot from frame to frame, found again by what they show (`render/kept_views.rs`), in place of a
 /// slot of the ring that is written for each draw. Not by itself until a run has shown the same pictures and what it is worth.
-pub(crate) static KEPT_VIEWS: Part = Part::new("kept_views", "XIAOHU_NATIVE_PC_KEPT_VIEWS", When::Never);
+pub(crate) static KEPT_VIEWS: Part = Part::new("kept_views", "XIAOHU_NATIVE_PC_KEPT_VIEWS", When::Always);
 
 /// Multi-view descriptor runs of persistent slots keep their copied run from frame to frame across all recorders, validated by per-slot
 /// descriptor revisions (`render/kept_runs.rs`, `render/views.rs`, `render/recorder.rs`). Off by itself until a driving run shows what it saves.
-pub(crate) static KEPT_RUNS: Part = Part::new("kept_runs", "XIAOHU_NATIVE_PC_KEPT_RUNS", When::Never);
+pub(crate) static KEPT_RUNS: Part = Part::new("kept_runs", "XIAOHU_NATIVE_PC_KEPT_RUNS", When::Always);
 
 /// Within one open list, when a non-ready descriptor table is rebuilt, unchanged non-persistent buffer and constant entries keep their resolved
 /// `Cell` and ring slot after verifying the 32-byte record and live GPU VA (`render/recorder.rs`). Off by itself until a driving run shows what it saves.
@@ -855,11 +855,11 @@ pub(crate) static COLD_DOUBLES: Part = Part::new("cold_doubles", "XIAOHU_NATIVE_
 
 /// Of a frame's last recording jobs, those that would end it behind the lighting go ahead of their turn too, as soon as they need not stand in their middle
 /// ([`super::order`]). Off by itself until measured: one that goes ahead takes spare blocks of the engine's memory, which the lighting may want.
-pub(crate) static TAIL_FIRST: Part = Part::new("tail_first", "XIAOHU_NATIVE_PC_TAIL_FIRST", When::Never);
+pub(crate) static TAIL_FIRST: Part = Part::new("tail_first", "XIAOHU_NATIVE_PC_TAIL_FIRST", When::Always);
 
 /// Recording jobs of 1 ms and more across the whole frame go ahead of their turn once they can run without standing, with up to `threads - 2` threads ahead,
 /// a wider balance gate, skipping an unready head of the ring, and a spare-block floor ([`super::order`]). Same picture. Off by itself until measured.
-pub(crate) static EARLY_LONG: Part = Part::new("early_long", "XIAOHU_NATIVE_PC_EARLY_LONG", When::Never);
+pub(crate) static EARLY_LONG: Part = Part::new("early_long", "XIAOHU_NATIVE_PC_EARLY_LONG", When::Always);
 
 /// Half of the blocks for commands that the places behind a frame's first job have are spare ones, for whichever recording job asks first
 /// ([`super::wide_spare`]): here the long jobs go ahead of their turn, and those live on spare ones. Off by itself until measured: a job near the front can
@@ -882,7 +882,7 @@ pub(crate) static YOUNG_LIGHT: Part = Part::new("young_light", "XIAOHU_NATIVE_YO
 
 /// While the 112-job serial graph between two frames runs (`engine/gap.rs`, `engine/jobs.rs`), all recording threads stand idle, so the engine's workers
 /// stay awake longer (`250 us`) to avoid kernel wake-ups between interdependent jobs. Off by itself until measured.
-pub(crate) static GAP_AWAKE: Part = Part::new("gap_awake", "XIAOHU_NATIVE_PC_GAP_AWAKE", When::Never);
+pub(crate) static GAP_AWAKE: Part = Part::new("gap_awake", "XIAOHU_NATIVE_PC_GAP_AWAKE", When::Always);
 
 #[cfg(test)]
 thread_local! {
@@ -1933,11 +1933,15 @@ mod tests {
 
     #[test]
     fn what_no_run_has_shown_is_not_there_by_itself() {
-        for part in [&STILL_REST, &GI_CHECK_REST, &MIRROR_TURN, &REFL_RAYS, &ALPHA_GI_RAYS, &TREES_AT_SPEED, &POST_AT_SPEED, &MIRROR_DRY_AT_SPEED, &SMALL_CULL_AT_SPEED, &DETAIL_AT_SPEED, &STREAM_YIELD, &RAY_SIMPLER, &SHADOW_SIMPLER, &FACES_AT_SPEED, &DAY_LAMPS_AT_SPEED, &SMALL_PARTS_AT_SPEED, &MIRROR_DECALS_AT_SPEED, &MOTION_REST, &PUDDLE_AT_SPEED, &BODY_AT_SPEED, &DRAWN_WARM, &WATER_CALM, &MESHLET_CULL_LAZY, &GRASS_DEPTH, &WATER_HIDDEN, &PIPELINE_KEYS, &FOUND_DIRECT, &CACHED_SLOTS, &RANK_CACHE, &CALM_PIPELINES, &FACE_REACH, &PROBES_SHINE, &FG_FINE_SLEEP, &ALPHA_GI_REST, &WATER_FAR, &SUN_PROP_CULL, &BEATS_EVEN, &EXPOSURE_REST, &DEPTH_COPY_DIRECT, &LAMPS_HIDDEN, &RAYLESS_REFL, &POST_REST, &SKY_REST, &HITS_REST, &MIRROR_REST_RAYLESS, &MIRROR_DRIVE, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &SKY_GUARD, &SKY_SHADE, &SKY_WITH_REST, &AIR_LAMPS, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WAKES, &SAME_VIEWS, &EXACT_WAITS, &COMPUTE_WAITS, &WAITS_SPARED, &RAY_BUILDS_FAST, &DISCARDS, &RINGS, &CHANGED_BYTES, &FG_SLEEPS, &FG_OWN_WAITS, &FIGHT_CARS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &WATER_REST, &CLOSER_THINGS, &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &FOG_DRIVE, &CUTOUT_SHADOWS_NEAR, &IMPOSTER_SHADOWS_NEAR, &NO_IMPOSTER_SHADOWS, &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &FINE_HAIR, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS, &FEWER_LOCKS, &FAST_TABLES, &FAST_STAGE, &CARS_BY_DRAWN, &HIDDEN_WIDE, &EMPTY_EFFECTS, &ANISO_CAP, &CALM_MIP, &SLOT_INDEX, &TEX_SHARDS, &SHADER_KIN, &CHANGED_AVX512, &REPORT_APART, &CONTIGUOUS_TILES, &RING_SEEN_ONLY, &SUBMIT_BATCH, &RPF_OFTEN, &TEXTURES_AGAIN, &NOTED_SLOTS, &LASTING_WATCH, &LISTS_ONCE, &KEPT_VIEWS, &KEPT_RUNS, &KEEP_TABLE_CELLS, &RAY_LENGTHS_KEPT, &EMPTY_DISPATCH, &COLD_DOUBLES, &FEW_AWAKE, &LOOK_FREE, &TAIL_FIRST, &EARLY_LONG, &FULL_PC, &FAR_BEAT, &FAR_RATES, &SUN_BIAS_HIGH, &WIDE_SPARE, &PIPELINES_BY_PLACE, &CASCADE_REST, &CASCADE_REST_FAST, &CASCADE_REST_STILL, &CASCADE_SPEED, &CASCADE_RAYS_REST, &SUN_CHEQUERED, &CULL_READS, &SMALL_MESHLETS, &FEWER_LAMP_MAPS, &WRITTEN_LATE, &ENLARGED_REST, &DLSS_LIGHTER, &BESIDE_YIELDS, &SORTS_REST, &SHINE_ONCE, &ESTIMATE_HALF, &HALF_GATHER_RAYLESS, &GATHER_REST_RAYLESS, &GATHER_DRIVE, &GATHER_PACE, &ROOM_BY_SIGHT, &LOCAL_COVER, &HISTORY_REST, &BACKDROP_NEAR, &TABLES_REST, &RAY_FAR_BEAT, &RAY_STILL_TRACE, &CROWD_BODIES, &PUDDLE_REST, &SMOKE_LIGHT, &REST_TURN, &WRITTEN_NAMED, &SHORT_FIRST, &ANISO_SEEN, &ANISO_AT_SPEED, &BEATS_APART, &FEWER_CLOCKS, &TWIN_PLANES, &TWIN_ANEW, &LAMP_SQUARES, &REST_BY_ROOMS, &YOUNG_LIGHT, &REST_SLOW, &ENLARGED_WHOLE, &REST_SLOW_LESS, &ROOM_GRAINS, &LAMP_MAPS_WHOLE, &PROBES_SLOW, &ESTIMATE_REST, &FG_SHARPEN_LAST, &PROBES_16, &FAR_LIT, &GAP_AWAKE, &ESTIMATE_HIER, &ESTIMATE_RAISE_FAST, &REST_LEAN, &MODELS_BY_PIXELS] {
+        for part in [&STILL_REST, &GI_CHECK_REST, &MIRROR_TURN, &REFL_RAYS, &ALPHA_GI_RAYS, &TREES_AT_SPEED, &POST_AT_SPEED, &MIRROR_DRY_AT_SPEED, &SMALL_CULL_AT_SPEED, &DETAIL_AT_SPEED, &STREAM_YIELD, &RAY_SIMPLER, &SHADOW_SIMPLER, &FACES_AT_SPEED, &DAY_LAMPS_AT_SPEED, &SMALL_PARTS_AT_SPEED, &MIRROR_DECALS_AT_SPEED, &MOTION_REST, &PUDDLE_AT_SPEED, &BODY_AT_SPEED, &DRAWN_WARM, &WATER_CALM, &MESHLET_CULL_LAZY, &GRASS_DEPTH, &WATER_HIDDEN, &PIPELINE_KEYS, &FOUND_DIRECT, &CACHED_SLOTS, &RANK_CACHE, &CALM_PIPELINES, &FACE_REACH, &PROBES_SHINE, &FG_FINE_SLEEP, &ALPHA_GI_REST, &WATER_FAR, &SUN_PROP_CULL, &BEATS_EVEN, &EXPOSURE_REST, &DEPTH_COPY_DIRECT, &LAMPS_HIDDEN, &RAYLESS_REFL, &POST_REST, &SKY_REST, &HITS_REST, &MIRROR_REST_RAYLESS, &MIRROR_DRIVE, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &SKY_GUARD, &SKY_SHADE, &SKY_WITH_REST, &AIR_LAMPS, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WAKES, &SAME_VIEWS, &EXACT_WAITS, &COMPUTE_WAITS, &WAITS_SPARED, &RAY_BUILDS_FAST, &DISCARDS, &RINGS, &CHANGED_BYTES, &FG_SLEEPS, &FG_OWN_WAITS, &FIGHT_CARS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &WATER_REST, &CLOSER_THINGS, &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &FOG_DRIVE, &CUTOUT_SHADOWS_NEAR, &IMPOSTER_SHADOWS_NEAR, &NO_IMPOSTER_SHADOWS, &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &FINE_HAIR, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS, &FEWER_LOCKS, &FAST_TABLES, &FAST_STAGE, &CARS_BY_DRAWN, &HIDDEN_WIDE, &EMPTY_EFFECTS, &ANISO_CAP, &CALM_MIP, &SLOT_INDEX, &TEX_SHARDS, &SHADER_KIN, &CHANGED_AVX512, &REPORT_APART, &CONTIGUOUS_TILES, &RPF_OFTEN, &TEXTURES_AGAIN, &NOTED_SLOTS, &LASTING_WATCH, &KEEP_TABLE_CELLS, &RAY_LENGTHS_KEPT, &EMPTY_DISPATCH, &COLD_DOUBLES, &FEW_AWAKE, &LOOK_FREE, &FULL_PC, &FAR_BEAT, &FAR_RATES, &SUN_BIAS_HIGH, &WIDE_SPARE, &PIPELINES_BY_PLACE, &CASCADE_REST, &CASCADE_REST_FAST, &CASCADE_REST_STILL, &CASCADE_SPEED, &CASCADE_RAYS_REST, &SUN_CHEQUERED, &CULL_READS, &SMALL_MESHLETS, &FEWER_LAMP_MAPS, &WRITTEN_LATE, &ENLARGED_REST, &DLSS_LIGHTER, &BESIDE_YIELDS, &SORTS_REST, &SHINE_ONCE, &ESTIMATE_HALF, &HALF_GATHER_RAYLESS, &GATHER_REST_RAYLESS, &GATHER_DRIVE, &GATHER_PACE, &ROOM_BY_SIGHT, &LOCAL_COVER, &HISTORY_REST, &BACKDROP_NEAR, &TABLES_REST, &RAY_FAR_BEAT, &RAY_STILL_TRACE, &CROWD_BODIES, &PUDDLE_REST, &SMOKE_LIGHT, &REST_TURN, &WRITTEN_NAMED, &SHORT_FIRST, &ANISO_SEEN, &ANISO_AT_SPEED, &BEATS_APART, &FEWER_CLOCKS, &TWIN_PLANES, &TWIN_ANEW, &LAMP_SQUARES, &REST_BY_ROOMS, &YOUNG_LIGHT, &REST_SLOW, &ENLARGED_WHOLE, &REST_SLOW_LESS, &ROOM_GRAINS, &LAMP_MAPS_WHOLE, &PROBES_SLOW, &ESTIMATE_REST, &FG_SHARPEN_LAST, &PROBES_16, &FAR_LIT, &ESTIMATE_HIER, &ESTIMATE_RAISE_FAST, &REST_LEAN, &MODELS_BY_PIXELS] {
             assert!(matches!(part.when, When::Never), "{}", part.word);
         }
         // ("More fps" of the row "Reflex timing" is the first of these; standing in the city, 1 January 2027: 1.07 ms a frame, give or take 0.28.)
         assert_eq!([&OWN_LEAD, &MIN_QUEUE].map(|part| matches!(part.when, When::Always)), [true, false]);
+        // (W100_ALL enabled by default; see PR #1 benchmarks on RX 9060 XT / gfx1200.)
+        for part in [&RING_SEEN_ONLY, &SUBMIT_BATCH, &LISTS_ONCE, &KEPT_VIEWS, &KEPT_RUNS, &TAIL_FIRST, &EARLY_LONG, &GAP_AWAKE] {
+            assert!(matches!(part.when, When::Always), "{}", part.word);
+        }
         // (Five minute drives on an RTX 4070, 31 Dec 2026: 54.4 frames a second without, 55.1 and 56.0 with them.)
         for part in [&ROWS_ASKED, &WRITES_THROUGH, &EMPTY_MESH, &RAY_GATHER] {
             assert!(matches!(part.when, When::Always), "{}", part.word);
